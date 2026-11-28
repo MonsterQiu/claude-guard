@@ -1,0 +1,29 @@
+name: Build Desktop Releases
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+      - name: Run unit tests
+        run: go test -v ./...
+      - name: Package macOS Universal & Windows x64
+        run: |
+          chmod +x scripts/package.sh
+          ./scripts/package.sh
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: claude-guard-packages
+          path: |
+            dist/ClaudeGuard-macOS-Universal.zip
+            dist/ClaudeGuard-Windows-x64.zip

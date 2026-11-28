@@ -1,0 +1,13 @@
+# Build outputs & binaries
+dist/
+build/
+*.exe
+*.app/
+*.zip
+*.dmg
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp

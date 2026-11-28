@@ -1,0 +1,12 @@
+{
+  "name": "Claude Guard",
+  "identifier": "com.claudeguard.desktop",
+  "version": "1.0.0",
+  "out": "dist",
+  "macos": {
+    "minimumSystemVersion": "13.0",
+    "infoPlist": {
+      "LSUIElement": true
+    }
+  }
+}
