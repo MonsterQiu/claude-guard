@@ -32,19 +32,20 @@ func IsLocalPortOpen(port int, timeout time.Duration) bool {
 	return true
 }
 
-// DetectProxyPort finds the active local proxy port using user settings, OS proxy config, and common ports.
+// DetectProxyPort finds the active local proxy port (excluding Claude Guard's own relay port range)
+// using user settings, OS proxy config, and common proxy ports.
 func DetectProxyPort(cfg Config, sysPortFn func() int) (int, bool) {
-	if !cfg.AutoPort && cfg.CustomPort > 0 {
+	if !cfg.AutoPort && cfg.CustomPort > 0 && !IsGuardRelayPort(cfg.CustomPort) {
 		return cfg.CustomPort, IsLocalPortOpen(cfg.CustomPort, 300*time.Millisecond)
 	}
 
 	if sysPortFn != nil {
-		if sp := sysPortFn(); sp > 0 && IsLocalPortOpen(sp, 300*time.Millisecond) {
+		if sp := sysPortFn(); sp > 0 && !IsGuardRelayPort(sp) && IsLocalPortOpen(sp, 300*time.Millisecond) {
 			return sp, true
 		}
 	}
 
-	if cfg.CustomPort > 0 && IsLocalPortOpen(cfg.CustomPort, 250*time.Millisecond) {
+	if cfg.CustomPort > 0 && !IsGuardRelayPort(cfg.CustomPort) && IsLocalPortOpen(cfg.CustomPort, 250*time.Millisecond) {
 		return cfg.CustomPort, true
 	}
 
@@ -54,7 +55,7 @@ func DetectProxyPort(cfg Config, sysPortFn func() int) (int, bool) {
 		}
 	}
 
-	if cfg.CustomPort > 0 {
+	if cfg.CustomPort > 0 && !IsGuardRelayPort(cfg.CustomPort) {
 		return cfg.CustomPort, false
 	}
 	return 7890, false
@@ -106,6 +107,30 @@ func IsRestrictedCountry(cc string) (bool, string) {
 	return false, ""
 }
 
+// ClassifyASNOrg distinguishes datacenter/cloud hosting ASNs from residential/telecom ISP networks.
+func ClassifyASNOrg(org string) (nodeType, label string) {
+	s := strings.ToLower(strings.TrimSpace(org))
+	if s == "" {
+		return "", ""
+	}
+	hostingKeywords := []string{
+		"amazon", "aws", "ec2", "google", "gcp", "microsoft", "azure",
+		"digitalocean", "vultr", "choopa", "constant company", "linode", "akamai connected cloud",
+		"hetzner", "ovh", "contabo", "leaseweb", "oracle", "alibaba", "aliyun", "tencent", "huawei",
+		"cloudflare", "m247", "tzulo", "psychz", "sharktech", "multacom", "zenlayer", "datacamp",
+		"cdn77", "racknerd", "colocrossing", "frantech", "buyvm", "hostinger", "kamatera",
+		"scaleway", "upcloud", "ionos", "equinix", "velia", "dedipath", "teraswitch",
+		"dmit", "cloud", "vps", "hosting", "datacenter", "data center", "server",
+		"bandwagon", "it7", "lightnode", "clawcloud",
+	}
+	for _, kw := range hostingKeywords {
+		if strings.Contains(s, kw) {
+			return "hosting", "机房节点"
+		}
+	}
+	return "isp", "ISP 住宅"
+}
+
 // DefaultTimezoneForCountry returns a canonical IANA timezone for a given ISO country code.
 func DefaultTimezoneForCountry(cc string) string {
 	cc = strings.ToUpper(strings.TrimSpace(cc))
@@ -125,7 +150,6 @@ func ResolveEffectiveTimezone(cfg Config, exit ExitInfo) string {
 	if mode != "" && mode != TimezoneAuto {
 		return mode
 	}
-	// Auto-match exit node
 	if exit.Reachable && !exit.Restricted {
 		if tz := strings.TrimSpace(exit.Timezone); tz != "" && !isMainlandTimezoneName(tz) {
 			return tz
@@ -161,7 +185,7 @@ func TimezoneOptionLabel(mode string) string {
 }
 
 // ProbeExitViaProxy queries non-Anthropic public endpoints strictly through 127.0.0.1:port.
-// Prefers ipinfo.io/json for exact city-level IANA timezone, with Cloudflare trace fallback.
+// Prefers ipinfo.io/json for exact city-level IANA timezone and ASN/ISP metadata, with Cloudflare trace fallback.
 func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 	if !IsLocalPortOpen(port, 300*time.Millisecond) {
 		return ExitInfo{
@@ -178,19 +202,19 @@ func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 	transport := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DisableKeepAlives:     true,
-		TLSHandshakeTimeout:   2800 * time.Millisecond,
-		ResponseHeaderTimeout: 3000 * time.Millisecond,
+		TLSHandshakeTimeout:   3200 * time.Millisecond,
+		ResponseHeaderTimeout: 3500 * time.Millisecond,
 	}
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   3600 * time.Millisecond,
+		Timeout:   4200 * time.Millisecond,
 	}
 	defer transport.CloseIdleConnections()
 
 	start := time.Now()
 
-	// 1. Try ipinfo.io/json first to capture exact city-level IANA timezone (e.g. America/Los_Angeles vs America/New_York)
-	ipinfoCtx, cancelIpinfo := context.WithTimeout(ctx, 2600*time.Millisecond)
+	// 1. Try ipinfo.io/json first to capture exact city-level IANA timezone and ASN org
+	ipinfoCtx, cancelIpinfo := context.WithTimeout(ctx, 3000*time.Millisecond)
 	req, err := http.NewRequestWithContext(ipinfoCtx, http.MethodGet, "https://ipinfo.io/json", nil)
 	if err == nil {
 		req.Header.Set("User-Agent", "curl/8.7.1")
@@ -202,10 +226,11 @@ func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 					IP       string `json:"ip"`
 					Country  string `json:"country"`
 					Timezone string `json:"timezone"`
+					Org      string `json:"org"`
 				}
 				if json.Unmarshal(body, &parsed) == nil && parsed.IP != "" {
 					cancelIpinfo()
-					return buildExitInfo(parsed.IP, parsed.Country, parsed.Timezone, time.Since(start))
+					return buildExitInfo(parsed.IP, parsed.Country, parsed.Timezone, parsed.Org, time.Since(start))
 				}
 			}
 		}
@@ -231,25 +256,64 @@ func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 		if resp.StatusCode == http.StatusOK {
 			ip, cc := parseCdnCgiTrace(string(body))
 			if ip != "" {
-				return buildExitInfo(ip, cc, DefaultTimezoneForCountry(cc), time.Since(start))
+				return buildExitInfo(ip, cc, DefaultTimezoneForCountry(cc), "", time.Since(start))
 			}
 		}
 	}
 
 	return ExitInfo{
 		Reachable: false,
-		Message:   "代理端口已开启，但无法连通海外网络",
+		Message:   "代理通道不可用或无法连通海外网络",
 	}
 }
 
-func buildExitInfo(ip, cc, tz string, elapsed time.Duration) ExitInfo {
+// ProbeDomainExitTrace checks the actual exit IP & country used when routing to a target domain's
+// Cloudflare edge (/cdn-cgi/trace) via 127.0.0.1:port, detecting proxy split-routing mismatches.
+func ProbeDomainExitTrace(ctx context.Context, port int, traceURL string) (rawIP, country string, ok bool) {
+	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	if err != nil {
+		return "", "", false
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyURL(proxyURL),
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   3000 * time.Millisecond,
+		ResponseHeaderTimeout: 3200 * time.Millisecond,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 3800 * time.Millisecond}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
+	if err != nil {
+		return "", "", false
+	}
+	req.Header.Set("User-Agent", "curl/8.7.1")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", false
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", false
+	}
+	ip, loc := parseCdnCgiTrace(string(body))
+	if ip == "" || loc == "" {
+		return "", "", false
+	}
+	return ip, loc, true
+}
+
+func buildExitInfo(ip, cc, tz, org string, elapsed time.Duration) ExitInfo {
 	cc = strings.ToUpper(strings.TrimSpace(cc))
 	tz = strings.TrimSpace(tz)
+	org = strings.TrimSpace(org)
 	restricted, restName := IsRestrictedCountry(cc)
 	if tz == "" && cc != "" && !restricted {
 		tz = DefaultTimezoneForCountry(cc)
 	}
 	cName := CountryDisplayName(cc)
+	nodeType, nodeLabel := ClassifyASNOrg(org)
 	msg := "出口地区受支持"
 	if restricted {
 		msg = fmt.Sprintf("高危受限地区：%s (%s)", restName, cc)
@@ -261,6 +325,9 @@ func buildExitInfo(ip, cc, tz string, elapsed time.Duration) ExitInfo {
 		CountryCode:   cc,
 		CountryName:   cName,
 		Timezone:      tz,
+		Org:           org,
+		NodeType:      nodeType,
+		NodeLabel:     nodeLabel,
 		Restricted:    restricted,
 		Message:       msg,
 		LatencyMillis: elapsed.Milliseconds(),

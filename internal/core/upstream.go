@@ -1,0 +1,356 @@
+package core
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+const (
+	PresetTrailerStart = "__CG_PRESET_START__"
+	PresetTrailerEnd   = "__CG_PRESET_END__"
+)
+
+// IsValid reports whether the upstream configuration has a usable host and port.
+func (u UpstreamConfig) IsValid() bool {
+	return strings.TrimSpace(u.Host) != "" && u.Port > 0 && u.Port <= 65535
+}
+
+// Key returns a deterministic hash of the upstream endpoint & credentials to detect config changes.
+func (u UpstreamConfig) Key() string {
+	raw := fmt.Sprintf("%s|%s|%d|%s|%s|%s",
+		strings.ToLower(strings.TrimSpace(u.Protocol)),
+		strings.ToLower(strings.TrimSpace(u.Host)),
+		u.Port,
+		u.Username,
+		u.Password,
+		strings.ToLower(strings.TrimSpace(u.DialMode)),
+	)
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:8])
+}
+
+// MaskedSummary formats a screenshot-safe summary of the upstream node without exposing credentials.
+func (u UpstreamConfig) MaskedSummary() string {
+	if !u.IsValid() {
+		return "未配置专属 IP"
+	}
+	host := u.Host
+	if net.ParseIP(host) != nil {
+		host = MaskIP(host)
+	}
+	endpoint := fmt.Sprintf("%s:%d", host, u.Port)
+	if label := strings.TrimSpace(u.Label); label != "" {
+		return fmt.Sprintf("%s · %s", label, endpoint)
+	}
+	proto := strings.ToUpper(strings.TrimSpace(u.Protocol))
+	if proto == "" || proto == "AUTO" {
+		return "专属节点 · " + endpoint
+	}
+	return fmt.Sprintf("%s · %s", proto, endpoint)
+}
+
+// FormatRedactedLine formats the upstream for pre-filling non-password fields in the editor.
+func (u UpstreamConfig) HostPortString() string {
+	if !u.IsValid() {
+		return ""
+	}
+	return net.JoinHostPort(u.Host, strconv.Itoa(u.Port))
+}
+
+// ParseProxyLine parses any mainstream proxy delivery string into UpstreamConfig:
+//   - socks5://user:pass@host:port  /  http://user:pass@host:port  /  https://user:pass@host:port
+//   - user:pass@host:port
+//   - host:port:user:pass  (Decodo / IPRoyal / Oxylabs / Webshare / 922 residential format)
+//   - [ipv6]:port:user:pass
+//   - host:port
+func ParseProxyLine(raw string) (UpstreamConfig, error) {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	if s == "" {
+		return UpstreamConfig{}, fmt.Errorf("代理内容为空")
+	}
+
+	proto := UpstreamProtoAuto
+	rest := s
+
+	if schemeIdx := strings.Index(rest, "://"); schemeIdx > 0 {
+		scheme := strings.ToLower(strings.TrimSpace(rest[:schemeIdx]))
+		rest = strings.TrimSpace(rest[schemeIdx+3:])
+		switch scheme {
+		case "http":
+			proto = UpstreamProtoHTTP
+		case "https":
+			proto = UpstreamProtoHTTPS
+		case "socks5", "socks5h", "socks":
+			proto = UpstreamProtoSOCKS5
+		default:
+			return UpstreamConfig{}, fmt.Errorf("暂不支持的代理协议 %q（支持 HTTP / HTTPS / SOCKS5）", scheme)
+		}
+	}
+
+	// Strip trailing path or slash if someone pasted a URL with "/"
+	if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
+		rest = rest[:slashIdx]
+	}
+
+	// Case 1: user:pass@host:port (only if the segment after the last '@' is a valid host:port,
+	// so raw '@' characters inside host:port:user:p@ss passwords fall through cleanly to Case 3)
+	if atIdx := strings.LastIndexByte(rest, '@'); atIdx > 0 {
+		userInfo := rest[:atIdx]
+		hostPort := rest[atIdx+1:]
+		if host, port, err := splitHostPortStrict(hostPort); err == nil {
+			var user, pass string
+			if colon := strings.IndexByte(userInfo, ':'); colon >= 0 {
+				uDec, errU := url.PathUnescape(userInfo[:colon])
+				pDec, errP := url.PathUnescape(userInfo[colon+1:])
+				if errU == nil {
+					user = uDec
+				} else {
+					user = userInfo[:colon]
+				}
+				if errP == nil {
+					pass = pDec
+				} else {
+					pass = userInfo[colon+1:]
+				}
+			} else {
+				user = userInfo
+			}
+			return UpstreamConfig{
+				Protocol: proto,
+				Host:     host,
+				Port:     port,
+				Username: user,
+				Password: pass,
+				DialMode: DialAuto,
+			}, nil
+		}
+	}
+
+	// Case 2: Bracketed IPv6 [addr]:port or [addr]:port:user:pass
+	if strings.HasPrefix(rest, "[") {
+		endBracket := strings.IndexByte(rest, ']')
+		if endBracket <= 1 || endBracket+2 > len(rest) || rest[endBracket+1] != ':' {
+			return UpstreamConfig{}, fmt.Errorf("IPv6 代理地址格式无效")
+		}
+		host := rest[1:endBracket]
+		after := rest[endBracket+2:]
+		parts := strings.SplitN(after, ":", 3)
+		port, err := parsePort(parts[0])
+		if err != nil {
+			return UpstreamConfig{}, err
+		}
+		cfg := UpstreamConfig{Protocol: proto, Host: host, Port: port, DialMode: DialAuto}
+		if len(parts) >= 2 {
+			cfg.Username = parts[1]
+		}
+		if len(parts) == 3 {
+			cfg.Password = parts[2]
+		}
+		return cfg, nil
+	}
+
+	// Case 3: host:port or host:port:user:pass
+	parts := strings.SplitN(rest, ":", 4)
+	switch len(parts) {
+	case 2:
+		port, err := parsePort(parts[1])
+		if err != nil {
+			return UpstreamConfig{}, err
+		}
+		host := strings.TrimSpace(parts[0])
+		if host == "" {
+			return UpstreamConfig{}, fmt.Errorf("代理主机地址不能为空")
+		}
+		return UpstreamConfig{
+			Protocol: proto,
+			Host:     host,
+			Port:     port,
+			DialMode: DialAuto,
+		}, nil
+	case 4:
+		port, err := parsePort(parts[1])
+		if err != nil {
+			// Also handle user:pass:host:port if someone reversed the order
+			if pAlt, errAlt := parsePort(parts[3]); errAlt == nil && strings.TrimSpace(parts[2]) != "" {
+				return UpstreamConfig{
+					Protocol: proto,
+					Host:     strings.TrimSpace(parts[2]),
+					Port:     pAlt,
+					Username: parts[0],
+					Password: parts[1],
+					DialMode: DialAuto,
+				}, nil
+			}
+			return UpstreamConfig{}, err
+		}
+		host := strings.TrimSpace(parts[0])
+		if host == "" {
+			return UpstreamConfig{}, fmt.Errorf("代理主机地址不能为空")
+		}
+		return UpstreamConfig{
+			Protocol: proto,
+			Host:     host,
+			Port:     port,
+			Username: parts[2],
+			Password: parts[3],
+			DialMode: DialAuto,
+		}, nil
+	default:
+		return UpstreamConfig{}, fmt.Errorf("无法识别格式，支持 host:port:账号:密码 或 socks5://账号:密码@host:port")
+	}
+}
+
+func splitHostPortStrict(hp string) (string, int, error) {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(hp))
+	if err != nil {
+		return "", 0, fmt.Errorf("主机与端口格式无效: %s", hp)
+	}
+	port, err := parsePort(portStr)
+	if err != nil {
+		return "", 0, err
+	}
+	if strings.TrimSpace(host) == "" {
+		return "", 0, fmt.Errorf("代理主机地址不能为空")
+	}
+	return strings.TrimSpace(host), port, nil
+}
+
+func parsePort(s string) (int, error) {
+	p, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || p <= 0 || p > 65535 {
+		return 0, fmt.Errorf("端口号无效 (%s)，需在 1~65535 之间", s)
+	}
+	return p, nil
+}
+
+// ApplyPresetIfNeeded checks for a distributor-packaged preset (inside macOS .app Resources,
+// sibling preset.json, or appended binary trailer on Windows) and imports it once per BundleID.
+func ApplyPresetIfNeeded(selfExe string) (applied bool, preset PresetBundle) {
+	preset, ok := DiscoverPresetBundle(selfExe)
+	if !ok || !preset.Upstream.IsValid() {
+		return false, PresetBundle{}
+	}
+	if preset.BundleID == "" {
+		preset.BundleID = preset.Upstream.Key()
+	}
+
+	cfg := LoadConfig()
+	if cfg.AppliedBundleID == preset.BundleID {
+		return false, preset
+	}
+
+	cfg.AppliedBundleID = preset.BundleID
+	cfg.ChannelMode = ChannelUpstream
+	if preset.ChannelMode == ChannelLocal {
+		cfg.ChannelMode = ChannelLocal
+	}
+	cfg.Upstream = preset.Upstream
+	cfg.Upstream.Bundled = true
+	if cfg.Upstream.Protocol == "" {
+		cfg.Upstream.Protocol = UpstreamProtoAuto
+	}
+	if cfg.Upstream.DialMode == "" {
+		cfg.Upstream.DialMode = DialAuto
+	}
+	if preset.AutoEnable {
+		cfg.Enabled = true
+	}
+	if preset.TimezoneMode != "" {
+		cfg.TimezoneMode = preset.TimezoneMode
+	}
+	if preset.LocaleAlign != nil {
+		cfg.LocaleAlign = *preset.LocaleAlign
+	}
+	if preset.AutoStart != nil {
+		cfg.AutoStart = *preset.AutoStart
+	}
+	if preset.GuardDesktopLaunch != nil {
+		cfg.GuardDesktopLaunch = *preset.GuardDesktopLaunch
+	}
+	if preset.ProtectIDEExtensions != nil {
+		cfg.ProtectIDEExtensions = *preset.ProtectIDEExtensions
+	}
+	_ = SaveConfig(cfg)
+	return true, preset
+}
+
+// DiscoverPresetBundle locates a distributor preset from Resources/preset.json, sibling preset.json, or executable trailer.
+func DiscoverPresetBundle(selfExe string) (PresetBundle, bool) {
+	if selfExe == "" {
+		selfExe, _ = os.Executable()
+	}
+	if selfExe == "" {
+		return PresetBundle{}, false
+	}
+	realExe, err := filepath.EvalSymlinks(selfExe)
+	if err == nil && realExe != "" {
+		selfExe = realExe
+	}
+	exeDir := filepath.Dir(selfExe)
+
+	candidates := []string{
+		filepath.Join(exeDir, "..", "Resources", "preset.json"),
+		filepath.Join(exeDir, "preset.json"),
+		filepath.Join(exeDir, "..", "..", "..", "preset.json"), // Sibling to "Claude Guard.app"
+	}
+	for _, p := range candidates {
+		if data, err := os.ReadFile(p); err == nil {
+			var b PresetBundle
+			if json.Unmarshal(data, &b) == nil && b.Upstream.IsValid() {
+				return b, true
+			}
+		}
+	}
+
+	// Fallback: inspect last 16 KB of selfExe for single-file Windows .exe trailer
+	if b, ok := readTrailerPreset(selfExe); ok {
+		return b, true
+	}
+	return PresetBundle{}, false
+}
+
+func readTrailerPreset(exePath string) (PresetBundle, bool) {
+	f, err := os.Open(exePath)
+	if err != nil {
+		return PresetBundle{}, false
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil || st.Size() < int64(len(PresetTrailerStart)+len(PresetTrailerEnd)+2) {
+		return PresetBundle{}, false
+	}
+	readSize := int64(16384)
+	if st.Size() < readSize {
+		readSize = st.Size()
+	}
+	buf := make([]byte, readSize)
+	if _, err := f.ReadAt(buf, st.Size()-readSize); err != nil && err != io.EOF {
+		return PresetBundle{}, false
+	}
+
+	startIdx := bytes.LastIndex(buf, []byte(PresetTrailerStart))
+	endIdx := bytes.LastIndex(buf, []byte(PresetTrailerEnd))
+	if startIdx < 0 || endIdx <= startIdx {
+		return PresetBundle{}, false
+	}
+	payload := bytes.TrimSpace(buf[startIdx+len(PresetTrailerStart) : endIdx])
+	var b PresetBundle
+	if json.Unmarshal(payload, &b) != nil || !b.Upstream.IsValid() {
+		return PresetBundle{}, false
+	}
+	return b, true
+}

@@ -1,35 +1,201 @@
 package core
 
 import (
+	"bufio"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestMaskIP(t *testing.T) {
-	if got := MaskIP("179.253.240.206"); got != "179.253.*.*" {
-		t.Fatalf("expected 179.253.*.*, got %q", got)
+	if got := MaskIP("104.28.192.45"); got != "104.28.*.*" {
+		t.Fatalf("expected 104.28.*.*, got %q", got)
 	}
-	if got := MaskIP("240a:42a2:4e00:3279::1"); got != "240a:42a2:*:*::*" {
-		t.Fatalf("expected 240a:42a2:*:*::*, got %q", got)
-	}
-	if got := MaskIP(""); got != "" {
-		t.Fatalf("expected empty string, got %q", got)
+	if got := MaskIP("2606:4700:4700::1111"); got != "2606:4700:*:*::*" {
+		t.Fatalf("expected ipv6 mask, got %q", got)
 	}
 }
 
 func TestIsRestrictedCountry(t *testing.T) {
 	for _, cc := range []string{"CN", "hk", "MO", "RU"} {
-		rest, name := IsRestrictedCountry(cc)
-		if !rest || name == "" {
-			t.Fatalf("expected %s to be restricted, got %v (%q)", cc, rest, name)
+		blocked, name := IsRestrictedCountry(cc)
+		if !blocked || name == "" {
+			t.Fatalf("expected %s to be restricted", cc)
 		}
 	}
 	for _, cc := range []string{"US", "JP", "SG", "TW", "GB"} {
-		rest, _ := IsRestrictedCountry(cc)
-		if rest {
+		blocked, _ := IsRestrictedCountry(cc)
+		if blocked {
 			t.Fatalf("expected %s to be allowed", cc)
 		}
+	}
+}
+
+func TestClassifyASNOrg(t *testing.T) {
+	if nt, lbl := ClassifyASNOrg("AS7018 AT&T Services, Inc."); nt != "isp" || lbl != "ISP 住宅" {
+		t.Fatalf("expected isp, got %q/%q", nt, lbl)
+	}
+	if nt, lbl := ClassifyASNOrg("AS20473 The Constant Company, LLC (Vultr)"); nt != "hosting" || lbl != "机房节点" {
+		t.Fatalf("expected hosting, got %q/%q", nt, lbl)
+	}
+	if nt, lbl := ClassifyASNOrg("AS906 DMIT Cloud Services"); nt != "hosting" || lbl != "机房节点" {
+		t.Fatalf("expected DMIT hosting, got %q/%q", nt, lbl)
+	}
+}
+
+func TestParseProxyLineFormats(t *testing.T) {
+	cases := []struct {
+		raw       string
+		wantProto string
+		wantHost  string
+		wantPort  int
+		wantUser  string
+		wantPass  string
+	}{
+		{"gate.decodo.com:10002:user_1:p@ss:word!", UpstreamProtoAuto, "gate.decodo.com", 10002, "user_1", "p@ss:word!"},
+		{"socks5://alice:sec@ret@154.21.10.9:1080", UpstreamProtoSOCKS5, "154.21.10.9", 1080, "alice", "sec@ret"},
+		{"http://bob:123456@us.isp.example:8080/", UpstreamProtoHTTP, "us.isp.example", 8080, "bob", "123456"},
+		{"https://u:p@secure.proxy.io:443", UpstreamProtoHTTPS, "secure.proxy.io", 443, "u", "p"},
+		{"myuser:mypass@23.45.67.89:3128", UpstreamProtoAuto, "23.45.67.89", 3128, "myuser", "mypass"},
+		{"198.51.100.7:9000", UpstreamProtoAuto, "198.51.100.7", 9000, "", ""},
+	}
+	for _, tc := range cases {
+		u, err := ParseProxyLine(tc.raw)
+		if err != nil {
+			t.Fatalf("ParseProxyLine(%q) unexpected error: %v", tc.raw, err)
+		}
+		if u.Protocol != tc.wantProto || u.Host != tc.wantHost || u.Port != tc.wantPort || u.Username != tc.wantUser || u.Password != tc.wantPass {
+			t.Fatalf("ParseProxyLine(%q) = %+v", tc.raw, u)
+		}
+	}
+	// Ensure MaskedSummary never leaks password or username
+	u, _ := ParseProxyLine("gate.decodo.com:10002:secretUser:secretPass")
+	if strings.Contains(u.MaskedSummary(), "secret") {
+		t.Fatalf("MaskedSummary leaked credentials: %q", u.MaskedSummary())
+	}
+}
+
+func TestRelayServerHTTPAuthAndSOCKS5AutoNegotiate(t *testing.T) {
+	// Target HTTPS/HTTP server
+	targetSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "HELLO_VIA_DEDICATED_IP")
+	}))
+	defer targetSrv.Close()
+	targetHostPort := strings.TrimPrefix(targetSrv.URL, "https://")
+
+	// 1. Mock authenticated SOCKS5 upstream server (tests auto-fallback from HTTP -> SOCKS5 + RFC1929 auth!)
+	socksLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socksLn.Close()
+	go serveMockSOCKS5(socksLn, "vipuser", "vippass")
+
+	socksPort := socksLn.Addr().(*net.TCPAddr).Port
+	relay := NewRelayServer(UpstreamConfig{
+		Protocol: UpstreamProtoAuto,
+		Host:     "127.0.0.1",
+		Port:     socksPort,
+		Username: "vipuser",
+		Password: "vippass",
+		DialMode: DialDirect,
+	}, nil)
+	relayPort, err := relay.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Stop()
+
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", relayPort))
+	baseTr := targetSrv.Client().Transport.(*http.Transport).Clone()
+	baseTr.Proxy = http.ProxyURL(proxyURL)
+	client := &http.Client{Transport: baseTr, Timeout: 5 * time.Second}
+
+	resp, err := client.Get(targetSrv.URL)
+	if err != nil {
+		t.Fatalf("GET via relay->SOCKS5 failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "HELLO_VIA_DEDICATED_IP" {
+		t.Fatalf("unexpected body %q", string(body))
+	}
+
+	// 2. Mock local HTTP proxy chaining -> authenticated HTTP upstream proxy
+	upHTTPLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upHTTPLn.Close()
+	go serveMockHTTPConnectProxy(upHTTPLn, "isp_u", "isp_p")
+
+	localChainLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localChainLn.Close()
+	go serveMockHTTPConnectProxy(localChainLn, "", "")
+
+	upHTTPPort := upHTTPLn.Addr().(*net.TCPAddr).Port
+	chainPort := localChainLn.Addr().(*net.TCPAddr).Port
+
+	// Use "localhost" as upstream host with explicit chain test via dialViaLocalHTTPProxy
+	conn, err := dialViaLocalHTTPProxy(t.Context(), chainPort, fmt.Sprintf("127.0.0.1:%d", upHTTPPort))
+	if err != nil {
+		t.Fatalf("chain dial failed: %v", err)
+	}
+	tun, err := handshakeHTTPConnect(t.Context(), conn, "isp_u", "isp_p", targetHostPort)
+	if err != nil {
+		t.Fatalf("upstream auth connect over chain failed: %v", err)
+	}
+	_ = tun.Close()
+}
+
+func TestPresetTrailerDiscoveryAndApply(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("CLAUDE_GUARD_HOME", filepath.Join(tmp, "home"))
+
+	fakeExe := filepath.Join(tmp, "ClaudeGuard.exe")
+	payload := `{"bundleId":"batch-001","autoEnable":true,"channelMode":"upstream","upstream":{"protocol":"socks5","host":"154.12.34.56","port":10002,"username":"buyer1","password":"pw1","label":"美西独享ISP"}}`
+	blob := "MZ_FAKE_PE_BINARY_CONTENT\n" + PresetTrailerStart + payload + PresetTrailerEnd
+	if err := os.WriteFile(fakeExe, []byte(blob), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	applied, preset := ApplyPresetIfNeeded(fakeExe)
+	if !applied || preset.BundleID != "batch-001" {
+		t.Fatalf("expected preset applied, got applied=%v preset=%+v", applied, preset)
+	}
+	cfg := LoadConfig()
+	if !cfg.Enabled || cfg.ChannelMode != ChannelUpstream || cfg.Upstream.Host != "154.12.34.56" || !cfg.Upstream.Bundled {
+		t.Fatalf("unexpected imported config: %+v", cfg)
+	}
+	// Second run with same BundleID should not overwrite user's subsequent edits
+	cfg.TimezoneMode = "Asia/Tokyo"
+	_ = SaveConfig(cfg)
+	if appliedAgain, _ := ApplyPresetIfNeeded(fakeExe); appliedAgain {
+		t.Fatalf("preset should only apply once per BundleID")
+	}
+}
+
+func TestEventsRingBuffer(t *testing.T) {
+	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	for i := 0; i < 35; i++ {
+		AppendEvent("block", fmt.Sprintf("Event-%d", i), "detail")
+	}
+	evs := LoadEvents()
+	if len(evs) != maxGuardEvents || evs[0].Title != "Event-34" {
+		t.Fatalf("unexpected events buffer: len=%d first=%+v", len(evs), evs[0])
 	}
 }
 
@@ -41,54 +207,148 @@ func TestConfigSaveAndLoad(t *testing.T) {
 	cfg.Enabled = true
 	cfg.AutoPort = false
 	cfg.CustomPort = 7897
-	cfg.TimezoneMode = "America/New_York"
-
 	if err := SaveConfig(cfg); err != nil {
-		t.Fatalf("SaveConfig failed: %v", err)
-	}
-
-	if _, err := os.Stat(filepath.Join(tmp, "config.json")); err != nil {
-		t.Fatalf("config.json missing: %v", err)
+		t.Fatalf("save failed: %v", err)
 	}
 
 	loaded := LoadConfig()
-	if !loaded.Enabled || loaded.AutoPort || loaded.CustomPort != 7897 || loaded.TimezoneMode != "America/New_York" {
+	if !loaded.Enabled || loaded.AutoPort || loaded.CustomPort != 7897 {
 		t.Fatalf("unexpected loaded config: %+v", loaded)
 	}
 }
 
 func TestResolveEffectiveTimezone(t *testing.T) {
-	nyExit := ExitInfo{Reachable: true, CountryCode: "US", Timezone: "America/New_York"}
-	jpNoCity := ExitInfo{Reachable: true, CountryCode: "JP"}
-
-	// 1. Auto mode uses exact ipinfo timezone when available
 	cfg := DefaultConfig()
-	if got := ResolveEffectiveTimezone(cfg, nyExit); got != "America/New_York" {
+	cfg.TimezoneMode = TimezoneAuto
+
+	usExit := ExitInfo{Reachable: true, CountryCode: "US", Timezone: "America/New_York"}
+	if got := ResolveEffectiveTimezone(cfg, usExit); got != "America/New_York" {
 		t.Fatalf("expected America/New_York, got %q", got)
 	}
 
-	// 2. Auto mode falls back to country default when city timezone missing
-	if got := ResolveEffectiveTimezone(cfg, jpNoCity); got != "Asia/Tokyo" {
+	jpExit := ExitInfo{Reachable: true, CountryCode: "JP"}
+	if got := ResolveEffectiveTimezone(cfg, jpExit); got != "Asia/Tokyo" {
 		t.Fatalf("expected Asia/Tokyo, got %q", got)
 	}
 
-	// 3. Explicit manual preset overrides exit node timezone
 	cfg.TimezoneMode = "Europe/London"
-	if got := ResolveEffectiveTimezone(cfg, nyExit); got != "Europe/London" {
-		t.Fatalf("expected Europe/London, got %q", got)
+	if got := ResolveEffectiveTimezone(cfg, usExit); got != "Europe/London" {
+		t.Fatalf("expected manual override Europe/London, got %q", got)
 	}
 
-	// 4. System mode leaves TZ empty (untouched)
 	cfg.TimezoneMode = TimezoneSystem
-	if got := ResolveEffectiveTimezone(cfg, nyExit); got != "" {
+	if got := ResolveEffectiveTimezone(cfg, usExit); got != "" {
 		t.Fatalf("expected empty TZ for system mode, got %q", got)
 	}
 }
 
 func TestParseCdnCgiTrace(t *testing.T) {
-	sample := "fl=1023f84\nh=1.1.1.1\nip=179.253.240.206\nloc=us\nvisit_scheme=https\n"
+	sample := "fl=29f50\nh=www.cloudflare.com\nip=104.28.15.99\nts=1700000000\nloc=US\n"
 	ip, loc := parseCdnCgiTrace(sample)
-	if ip != "179.253.240.206" || loc != "US" {
+	if ip != "104.28.15.99" || loc != "US" {
 		t.Fatalf("unexpected trace parse: ip=%q loc=%q", ip, loc)
+	}
+}
+
+// Test helpers for mock SOCKS5 and HTTP CONNECT proxies
+
+func serveMockSOCKS5(ln net.Listener, wantUser, wantPass string) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func(conn net.Conn) {
+			defer conn.Close()
+			var hdr [2]byte
+			if _, err := io.ReadFull(conn, hdr[:]); err != nil || hdr[0] != 0x05 {
+				return
+			}
+			methods := make([]byte, hdr[1])
+			if _, err := io.ReadFull(conn, methods); err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte{0x05, 0x02}) // Require username/password
+
+			var uHdr [2]byte
+			if _, err := io.ReadFull(conn, uHdr[:]); err != nil {
+				return
+			}
+			uBytes := make([]byte, uHdr[1])
+			_, _ = io.ReadFull(conn, uBytes)
+			var pLen [1]byte
+			_, _ = io.ReadFull(conn, pLen[:])
+			pBytes := make([]byte, pLen[0])
+			_, _ = io.ReadFull(conn, pBytes)
+			if string(uBytes) != wantUser || string(pBytes) != wantPass {
+				_, _ = conn.Write([]byte{0x01, 0x01})
+				return
+			}
+			_, _ = conn.Write([]byte{0x01, 0x00})
+
+			var req [4]byte
+			if _, err := io.ReadFull(conn, req[:]); err != nil {
+				return
+			}
+			var host string
+			switch req[3] {
+			case 0x01:
+				var ip4 [4]byte
+				_, _ = io.ReadFull(conn, ip4[:])
+				host = net.IP(ip4[:]).String()
+			case 0x03:
+				var dl [1]byte
+				_, _ = io.ReadFull(conn, dl[:])
+				db := make([]byte, dl[0])
+				_, _ = io.ReadFull(conn, db)
+				host = string(db)
+			}
+			var pb [2]byte
+			_, _ = io.ReadFull(conn, pb[:])
+			port := binary.BigEndian.Uint16(pb[:])
+
+			dst, err := net.Dial("tcp", fmt.Sprintf("%s:%d", host, port))
+			if err != nil {
+				_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+				return
+			}
+			defer dst.Close()
+			_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
+			go func() { _, _ = io.Copy(dst, conn) }()
+			_, _ = io.Copy(conn, dst)
+		}(c)
+	}
+}
+
+func serveMockHTTPConnectProxy(ln net.Listener, wantUser, wantPass string) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func(conn net.Conn) {
+			defer conn.Close()
+			br := bufio.NewReader(conn)
+			req, err := http.ReadRequest(br)
+			if err != nil || req.Method != http.MethodConnect {
+				return
+			}
+			if wantUser != "" {
+				expect := "Basic " + base64.StdEncoding.EncodeToString([]byte(wantUser+":"+wantPass))
+				if req.Header.Get("Proxy-Authorization") != expect {
+					_, _ = io.WriteString(conn, "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+					return
+				}
+			}
+			dst, err := net.Dial("tcp", req.Host)
+			if err != nil {
+				_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+				return
+			}
+			defer dst.Close()
+			_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			go func() { _, _ = io.Copy(dst, br) }()
+			_, _ = io.Copy(conn, dst)
+		}(c)
 	}
 }

@@ -1,10 +1,35 @@
 package core
 
-const Version = "1.1.0"
+const Version = "1.2.0"
 
 const (
 	TimezoneAuto   = "auto"
 	TimezoneSystem = "system"
+)
+
+const (
+	ChannelLocal    = "local"
+	ChannelUpstream = "upstream"
+)
+
+const (
+	UpstreamProtoAuto   = "auto"
+	UpstreamProtoHTTP   = "http"
+	UpstreamProtoHTTPS  = "https"
+	UpstreamProtoSOCKS5 = "socks5"
+)
+
+const (
+	DialAuto   = "auto"   // 智能兼容：检测到本地代理则借道前置中转，无本地代理或失败则直连
+	DialChain  = "chain"  // 仅借道本地代理中转（适合纯海外静态住宅 IP）
+	DialDirect = "direct" // 强制直连（适合国内中转专线静态 IP）
+)
+
+// RelayPortStart defines the non-conflicting loopback port range (17890..17899)
+// used by Claude Guard's built-in upstream relay so it never collides with Clash/Shadowrocket/v2rayN/dev servers.
+const (
+	RelayPortStart = 17890
+	RelayPortEnd   = 17899
 )
 
 // TimezoneOption defines a selectable timezone mode for the UI and config.
@@ -82,27 +107,73 @@ var RegionNames = map[string]string{
 	"RU": "俄罗斯",
 }
 
+// UpstreamConfig stores dedicated static IP / proxy credentials (never exposed in plain text on the main panel).
+type UpstreamConfig struct {
+	Protocol string `json:"protocol"` // "auto" | "http" | "https" | "socks5"
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+	Label    string `json:"label,omitempty"`
+	DialMode string `json:"dialMode"` // "auto" | "chain" | "direct"
+	Bundled  bool   `json:"bundled,omitempty"`
+}
+
+// PresetBundle represents an out-of-the-box IP bundle packaged by a distributor into preset.json or binary trailer.
+type PresetBundle struct {
+	BundleID             string         `json:"bundleId"`
+	AutoEnable           bool           `json:"autoEnable"`
+	ChannelMode          string         `json:"channelMode"`
+	Upstream             UpstreamConfig `json:"upstream"`
+	TimezoneMode         string         `json:"timezoneMode,omitempty"`
+	LocaleAlign          *bool          `json:"localeAlign,omitempty"`
+	AutoStart            *bool          `json:"autoStart,omitempty"`
+	GuardDesktopLaunch   *bool          `json:"guardDesktopLaunch,omitempty"`
+	ProtectIDEExtensions *bool          `json:"protectIdeExtensions,omitempty"`
+}
+
 // Config represents persisted user preferences stored in ~/.claude-guard/config.json.
 type Config struct {
-	Enabled                bool   `json:"enabled"`
-	AutoPort               bool   `json:"autoPort"`
-	CustomPort             int    `json:"customPort"`
-	BlockRestrictedRegions bool   `json:"blockRestrictedRegions"`
-	TimezoneMode           string `json:"timezoneMode"`
-	SafeTimezone           string `json:"safeTimezone,omitempty"`
+	Enabled                bool           `json:"enabled"`
+	ChannelMode            string         `json:"channelMode"` // "local" | "upstream"
+	Upstream               UpstreamConfig `json:"upstream"`
+	AutoPort               bool           `json:"autoPort"`
+	CustomPort             int            `json:"customPort"`
+	BlockRestrictedRegions bool           `json:"blockRestrictedRegions"`
+	TimezoneMode           string         `json:"timezoneMode"`
+	LocaleAlign            bool           `json:"localeAlign"`
+	AutoStart              bool           `json:"autoStart"`
+	GuardDesktopLaunch     bool           `json:"guardDesktopLaunch"`
+	ProtectIDEExtensions   bool           `json:"protectIdeExtensions"`
+	AppliedBundleID        string         `json:"appliedBundleId,omitempty"`
+	SafeTimezone           string         `json:"safeTimezone,omitempty"`
 }
 
 func DefaultConfig() Config {
 	return Config{
 		Enabled:                false,
+		ChannelMode:            ChannelLocal,
+		Upstream:               UpstreamConfig{Protocol: UpstreamProtoAuto, DialMode: DialAuto},
 		AutoPort:               true,
 		CustomPort:             7890,
 		BlockRestrictedRegions: true,
 		TimezoneMode:           TimezoneAuto,
+		LocaleAlign:            true,
+		AutoStart:              false,
+		GuardDesktopLaunch:     true,
+		ProtectIDEExtensions:   true,
 	}
 }
 
-// ExitInfo holds the result of a read-only outbound probe via the local proxy port.
+// GuardEvent records an interception, emergency freeze, bare-launch takeover, or self-test event.
+type GuardEvent struct {
+	Time   string `json:"time"`
+	Level  string `json:"level"` // "info" | "warn" | "block"
+	Title  string `json:"title"`
+	Detail string `json:"detail"`
+}
+
+// ExitInfo holds the result of a read-only outbound probe via the active local proxy/relay port.
 type ExitInfo struct {
 	Reachable     bool   `json:"reachable"`
 	RawIP         string `json:"-"`
@@ -110,6 +181,9 @@ type ExitInfo struct {
 	CountryCode   string `json:"countryCode"`
 	CountryName   string `json:"countryName"`
 	Timezone      string `json:"timezone"`
+	Org           string `json:"org,omitempty"`
+	NodeType      string `json:"nodeType,omitempty"`  // "isp" | "hosting" | ""
+	NodeLabel     string `json:"nodeLabel,omitempty"` // "ISP 住宅" | "机房节点" | ""
 	Restricted    bool   `json:"restricted"`
 	Message       string `json:"message"`
 	LatencyMillis int64  `json:"latencyMs"`
@@ -117,43 +191,66 @@ type ExitInfo struct {
 
 // StatusSnapshot represents the full runtime state exposed to Tray, UI, and --json CLI.
 type StatusSnapshot struct {
-	Version            string `json:"version"`
-	Platform           string `json:"platform"`
-	Enabled            bool   `json:"enabled"`
-	WatchdogActive     bool   `json:"watchdogActive"`
-	KernelLockMode     string `json:"kernelLockMode"`
-	ProxyPort          int    `json:"proxyPort"`
-	ProxyPortOpen      bool   `json:"proxyPortOpen"`
-	AutoPort           bool   `json:"autoPort"`
-	TunInterface       string `json:"tunInterface"`
-	TunActive          bool   `json:"tunActive"`
-	ExitReachable      bool   `json:"exitReachable"`
-	ExitIPMasked       string `json:"exitIpMasked"`
-	ExitCountry        string `json:"exitCountry"`
-	ExitCountryName    string `json:"exitCountryName"`
-	ExitTimezone       string `json:"exitTimezone"`
-	TimezoneMode       string `json:"timezoneMode"`
-	EffectiveTimezone  string `json:"effectiveTimezone"`
-	ExitRestricted     bool   `json:"exitRestricted"`
-	StatusNote         string `json:"statusNote"`
-	ClaudeCLIPath      string `json:"claudeCliPath"`
-	ClaudeAppPath      string `json:"claudeAppPath"`
-	ClaudeAppInstalled bool   `json:"claudeAppInstalled"`
-	ClaudeAppRunning   bool   `json:"claudeAppRunning"`
-	ClaudeAppFrozen    bool   `json:"claudeAppFrozen"`
-	UpdatedAt          string `json:"updatedAt"`
+	Version              string   `json:"version"`
+	Platform             string   `json:"platform"`
+	Enabled              bool     `json:"enabled"`
+	ChannelMode          string   `json:"channelMode"`
+	UpstreamConfigured   bool     `json:"upstreamConfigured"`
+	UpstreamSummary      string   `json:"upstreamSummary"`
+	UpstreamDialMode     string   `json:"upstreamDialMode"`
+	RelayPort            int      `json:"relayPort"`
+	RelayActive          bool     `json:"relayActive"`
+	LocalChainPort       int      `json:"localChainPort"`
+	WatchdogActive       bool     `json:"watchdogActive"`
+	KernelLockMode       string   `json:"kernelLockMode"`
+	ProxyPort            int      `json:"proxyPort"`
+	ProxyPortOpen        bool     `json:"proxyPortOpen"`
+	AutoPort             bool     `json:"autoPort"`
+	TunInterface         string   `json:"tunInterface"`
+	TunActive            bool     `json:"tunActive"`
+	ExitReachable        bool     `json:"exitReachable"`
+	ExitIPMasked         string   `json:"exitIpMasked"`
+	ExitCountry          string   `json:"exitCountry"`
+	ExitCountryName      string   `json:"exitCountryName"`
+	ExitTimezone         string   `json:"exitTimezone"`
+	ExitOrg              string   `json:"exitOrg,omitempty"`
+	ExitNodeType         string   `json:"exitNodeType,omitempty"`
+	ExitNodeLabel        string   `json:"exitNodeLabel,omitempty"`
+	TimezoneMode         string   `json:"timezoneMode"`
+	EffectiveTimezone    string   `json:"effectiveTimezone"`
+	LocaleAlign          bool     `json:"localeAlign"`
+	AutoStart            bool     `json:"autoStart"`
+	GuardDesktopLaunch   bool     `json:"guardDesktopLaunch"`
+	ProtectIDEExtensions bool     `json:"protectIdeExtensions"`
+	ProtectedIDEs        []string `json:"protectedIdes,omitempty"`
+	ExitRestricted       bool     `json:"exitRestricted"`
+	StatusNote           string   `json:"statusNote"`
+	ClaudeCLIPath        string   `json:"claudeCliPath"`
+	ClaudeAppPath        string   `json:"claudeAppPath"`
+	ClaudeAppInstalled   bool     `json:"claudeAppInstalled"`
+	ClaudeAppRunning     bool     `json:"claudeAppRunning"`
+	ClaudeAppFrozen      bool     `json:"claudeAppFrozen"`
+	LastEventSummary     string   `json:"lastEventSummary,omitempty"`
+	EventCount           int      `json:"eventCount"`
+	UpdatedAt            string   `json:"updatedAt"`
 }
 
-// SelfTestResult holds the result of an active non-Anthropic leak drill.
+// SelfTestResult holds the result of a comprehensive 4-point anti-leak check.
 type SelfTestResult struct {
 	DirectLeakBlocked bool   `json:"directLeakBlocked"`
+	IPv6LeakBlocked   bool   `json:"ipv6LeakBlocked"`
 	ProxyPassOK       bool   `json:"proxyPassOk"`
+	RouteConsistent   bool   `json:"routeConsistent"`
+	ChannelMode       string `json:"channelMode"`
 	ProxyPort         int    `json:"proxyPort"`
 	ExitCountry       string `json:"exitCountry"`
 	ExitCountryName   string `json:"exitCountryName"`
 	ExitIPMasked      string `json:"exitIpMasked"`
+	ExitNodeLabel     string `json:"exitNodeLabel,omitempty"`
 	EffectiveTimezone string `json:"effectiveTimezone"`
 	ExitRestricted    bool   `json:"exitRestricted"`
 	DirectDetail      string `json:"directDetail"`
+	IPv6Detail        string `json:"ipv6Detail"`
 	ProxyDetail       string `json:"proxyDetail"`
+	RouteDetail       string `json:"routeDetail"`
 }

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -21,7 +23,7 @@ import (
 func main() {
 	selfExe, _ := os.Executable()
 
-	// Fast CLI / Shim dispatch before initializing desktop runtime
+	// Fast CLI / Shim / IDE Wrapper dispatch before initializing desktop runtime
 	if len(os.Args) > 1 {
 		sub := os.Args[1]
 		rest := os.Args[2:]
@@ -29,7 +31,10 @@ func main() {
 		case "__shim":
 			ctrl := platform.NewController(selfExe, nil)
 			os.Exit(ctrl.RunCLIShim(rest))
-		case "on", "off", "status", "test", "uninstall", "--help", "-h", "help":
+		case "__wrap":
+			ctrl := platform.NewController(selfExe, nil)
+			os.Exit(ctrl.RunIDEWrapper(rest))
+		case "on", "off", "status", "test", "uninstall", "gen-preset", "--help", "-h", "help":
 			os.Exit(runCLI(selfExe, sub, rest))
 		case "--render-preview":
 			outDir := "."
@@ -95,6 +100,11 @@ func runCLI(selfExe, sub string, args []string) int {
 	customPort := 0
 	autoPort := true
 	tzMode := ""
+	upstreamRaw := ""
+	upstreamLabel := ""
+	dialMode := ""
+	outFile := ""
+
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--json":
@@ -110,15 +120,56 @@ func runCLI(selfExe, sub string, args []string) int {
 				i++
 				tzMode = args[i]
 			}
+		case "--proxy", "--set-upstream":
+			if i+1 < len(args) {
+				i++
+				upstreamRaw = args[i]
+			}
+		case "--label":
+			if i+1 < len(args) {
+				i++
+				upstreamLabel = args[i]
+			}
+		case "--dial":
+			if i+1 < len(args) {
+				i++
+				dialMode = args[i]
+			}
+		case "--out":
+			if i+1 < len(args) {
+				i++
+				outFile = args[i]
+			}
 		}
 	}
 
+	if sub == "gen-preset" {
+		return generatePresetBundle(upstreamRaw, upstreamLabel, dialMode, tzMode, outFile)
+	}
+
 	ctrl := platform.NewController(selfExe, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	if tzMode != "" {
 		_, _ = ctrl.UpdateTimezoneMode(ctx, tzMode)
+	}
+	if upstreamRaw != "" {
+		u, err := core.ParseProxyLine(upstreamRaw)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "专属 IP 格式错误:", err)
+			return 1
+		}
+		if upstreamLabel != "" {
+			u.Label = upstreamLabel
+		}
+		if dialMode != "" {
+			u.DialMode = dialMode
+		}
+		if _, err := ctrl.SaveUpstream(ctx, u, true); err != nil {
+			fmt.Fprintln(os.Stderr, "保存专属 IP 失败:", err)
+			return 1
+		}
 	}
 
 	switch sub {
@@ -145,8 +196,10 @@ func runCLI(selfExe, sub string, args []string) int {
 			enc, _ := json.MarshalIndent(res, "", "  ")
 			fmt.Println(string(enc))
 		} else {
-			fmt.Printf("[1/2] 直连阻断测试: %v — %s\n", res.DirectLeakBlocked, res.DirectDetail)
-			fmt.Printf("[2/2] 代理通道测试: %v — %s\n", res.ProxyPassOK, res.ProxyDetail)
+			fmt.Printf("[1/4] IPv4 直连阻断: %v — %s\n", res.DirectLeakBlocked, res.DirectDetail)
+			fmt.Printf("[2/4] IPv6 旁路阻断: %v — %s\n", res.IPv6LeakBlocked, res.IPv6Detail)
+			fmt.Printf("[3/4] 代理出口核验: %v — %s\n", res.ProxyPassOK, res.ProxyDetail)
+			fmt.Printf("[4/4] 分流路由一致: %v — %s\n", res.RouteConsistent, res.RouteDetail)
 		}
 	case "uninstall":
 		if err := ctrl.UninstallAll(); err != nil {
@@ -155,8 +208,58 @@ func runCLI(selfExe, sub string, args []string) int {
 		}
 		fmt.Println("已彻底还原并清理 Claude Guard 配置。")
 	default:
-		fmt.Println("用法: claude-guard [on|off|status|test|uninstall] [--port PORT] [--json]")
+		fmt.Println("用法: claude-guard [on|off|status|test|uninstall|gen-preset] [--proxy LINE] [--port PORT] [--tz MODE] [--json]")
 	}
+	return 0
+}
+
+func generatePresetBundle(proxyLine, label, dialMode, tzMode, outFile string) int {
+	u, err := core.ParseProxyLine(proxyLine)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "代理格式校验失败:", err)
+		return 1
+	}
+	if label != "" {
+		u.Label = label
+	} else if u.Label == "" {
+		u.Label = "专属静态 IP"
+	}
+	if dialMode != "" {
+		u.DialMode = dialMode
+	}
+	u.Bundled = true
+
+	var rnd [4]byte
+	_, _ = rand.Read(rnd[:])
+	bundleID := fmt.Sprintf("bundle-%s-%s", time.Now().Format("20060102"), hex.EncodeToString(rnd[:]))
+	if tzMode == "" {
+		tzMode = core.TimezoneAuto
+	}
+	tr := true
+	bundle := core.PresetBundle{
+		BundleID:             bundleID,
+		AutoEnable:           true,
+		ChannelMode:          core.ChannelUpstream,
+		Upstream:             u,
+		TimezoneMode:         tzMode,
+		LocaleAlign:          &tr,
+		AutoStart:            &tr,
+		GuardDesktopLaunch:   &tr,
+		ProtectIDEExtensions: &tr,
+	}
+	data, err := json.Marshal(bundle)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if outFile != "" {
+		if err := os.WriteFile(outFile, data, 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
+	fmt.Println(string(data))
 	return 0
 }
 
@@ -170,63 +273,79 @@ func printOutput(snap core.StatusSnapshot, asJSON bool) {
 	if snap.Enabled {
 		state = "ON (防直连保护中)"
 	}
-	fmt.Printf("Claude Guard v%s [%s]\n", snap.Version, state)
-	fmt.Printf("  本地端口 : 127.0.0.1:%d (监听=%v)\n", snap.ProxyPort, snap.ProxyPortOpen)
-	fmt.Printf("  出口地区 : %s (%s) — %s\n", snap.ExitCountryName, snap.ExitIPMasked, snap.StatusNote)
+	fmt.Printf("Claude Guard v%s [%s] 模式=%s\n", snap.Version, state, snap.ChannelMode)
+	fmt.Printf("  本地通道 : 127.0.0.1:%d (就绪=%v)\n", snap.ProxyPort, snap.ProxyPortOpen)
+	fmt.Printf("  出口地区 : %s (%s %s) — %s\n", snap.ExitCountryName, snap.ExitIPMasked, snap.ExitNodeLabel, snap.StatusNote)
 }
 
 func renderPreviewFiles(outDir string) int {
 	_ = os.MkdirAll(outDir, 0o755)
-	snapOn := core.StatusSnapshot{
-		Version:            core.Version,
-		Platform:           "darwin",
-		Enabled:            true,
-		WatchdogActive:     true,
-		ProxyPort:          7890,
-		ProxyPortOpen:      true,
-		AutoPort:           true,
-		TunInterface:       "utun5",
-		TunActive:          true,
-		ExitReachable:      true,
-		ExitIPMasked:       "179.253.*.*",
-		ExitCountry:        "US",
-		ExitCountryName:    "美国",
-		ExitTimezone:       "America/Los_Angeles",
-		TimezoneMode:       core.TimezoneAuto,
-		EffectiveTimezone:  "America/Los_Angeles",
-		ExitRestricted:     false,
-		StatusNote:         "出口地区受支持",
-		ClaudeCLIPath:      "/Users/user/.local/bin/claude",
-		ClaudeAppInstalled: true,
-		UpdatedAt:          "21:42:00",
+	snapLocalOn := core.StatusSnapshot{
+		Version:              core.Version,
+		Platform:             "darwin",
+		Enabled:              true,
+		ChannelMode:          core.ChannelLocal,
+		WatchdogActive:       true,
+		ProxyPort:            7890,
+		ProxyPortOpen:        true,
+		AutoPort:             true,
+		TunInterface:         "utun5",
+		TunActive:            true,
+		ExitReachable:        true,
+		ExitIPMasked:         "179.253.*.*",
+		ExitCountry:          "US",
+		ExitCountryName:      "美国",
+		ExitNodeType:         "isp",
+		ExitNodeLabel:        "ISP 住宅",
+		ExitTimezone:         "America/Los_Angeles",
+		TimezoneMode:         core.TimezoneAuto,
+		EffectiveTimezone:    "America/Los_Angeles",
+		LocaleAlign:          true,
+		AutoStart:            true,
+		GuardDesktopLaunch:   true,
+		ProtectIDEExtensions: true,
+		ProtectedIDEs:        []string{"Cursor", "VS Code"},
+		StatusNote:           "出口地区受支持",
+		ClaudeCLIPath:        "/Users/user/.local/bin/claude",
+		ClaudeAppInstalled:   true,
+		LastEventSummary:     "00:18 · 四合一防漏自检通过",
+		EventCount:           3,
+		UpdatedAt:            "00:18:20",
 	}
-	snapOff := snapOn
-	snapOff.Enabled = false
-	snapOff.AutoPort = false
-	snapOff.TimezoneMode = "America/New_York"
-	snapOff.EffectiveTimezone = "America/New_York"
 
-	snapBlocked := snapOn
-	snapBlocked.ProxyPortOpen = false
-	snapBlocked.ExitReachable = false
-	snapBlocked.TunActive = false
+	snapUpstream := snapLocalOn
+	snapUpstream.ChannelMode = core.ChannelUpstream
+	snapUpstream.UpstreamConfigured = true
+	snapUpstream.UpstreamSummary = "美西原生 ISP · gate.decodo.com:10002"
+	snapUpstream.UpstreamDialMode = core.DialAuto
+	snapUpstream.RelayPort = 17890
+	snapUpstream.RelayActive = true
+	snapUpstream.LocalChainPort = 7890
+	snapUpstream.ProxyPort = 17890
+
+	snapManualOff := snapLocalOn
+	snapManualOff.Enabled = false
+	snapManualOff.AutoPort = false
+	snapManualOff.TimezoneMode = "America/New_York"
+	snapManualOff.EffectiveTimezone = "America/New_York"
 
 	previews := []struct {
-		name     string
-		snap     core.StatusSnapshot
-		portMode int
-		feedback string
-		level    int
-		dark     bool
+		name      string
+		snap      core.StatusSnapshot
+		portMode  int
+		feedback  string
+		level     int
+		dark      bool
+		openModal bool
 	}{
-		{"panel_on", snapOn, 0, "✓ 裸连已阻断 · 经 127.0.0.1:7890 正常出网 → 美国 (179.253.*.*)", 1, false},
-		{"panel_off_manual", snapOff, 1, "代理未运行或已手动指定端口", 0, false},
-		{"panel_blocked", snapBlocked, 0, "已阻止启动：未检测到本地代理端口", 2, false},
-		{"panel_on_dark", snapOn, 0, "✓ 裸连已阻断 · 经 127.0.0.1:7890 正常出网 → 美国 (179.253.*.*)", 1, true},
-		{"panel_off_dark", snapOff, 1, "", 0, true},
+		{"panel_on", snapLocalOn, 0, "✓ 裸连已阻断 · 美国 (179.253.*.* · ISP 住宅) · America/Los_Angeles", 1, false, false},
+		{"panel_upstream", snapUpstream, 0, "✓ 专属 IP 已就绪：美国 (179.253.*.*) · 仅接管 Claude 零冲突", 1, false, false},
+		{"panel_modal", snapUpstream, 0, "", 0, false, true},
+		{"panel_on_dark", snapUpstream, 0, "✓ 裸连已阻断 · 美国 (179.253.*.* · ISP 住宅) · IPv6防漏通过", 1, true, false},
+		{"panel_off_manual", snapManualOff, 1, "已切换为手动指定端口", 0, false, false},
 	}
 	for _, p := range previews {
-		img := uiapp.RenderPreview(p.snap, p.portMode, p.feedback, p.level, p.dark)
+		img := uiapp.RenderPreview(p.snap, p.portMode, p.feedback, p.level, p.dark, p.openModal)
 		if err := savePNG(outDir+"/"+p.name+".png", img); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1

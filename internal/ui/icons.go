@@ -26,9 +26,13 @@ var (
 	// Settings-style tile glyphs
 	PlugSVG     = glyph(`<path d="M9 2.5v5"/><path d="M15 2.5v5"/><path d="M6.5 7.5h11v3.2a5.5 5.5 0 0 1-11 0z"/><path d="M12 16.2v5.3"/>`)
 	LinkSVG     = glyph(`<path d="M10 13.5a4.6 4.6 0 0 0 6.9.5l2.8-2.8a4.6 4.6 0 0 0-6.5-6.5L11.6 6.3"/><path d="M14 10.5a4.6 4.6 0 0 0-6.9-.5l-2.8 2.8a4.6 4.6 0 0 0 6.5 6.5l1.6-1.6"/>`)
+	ServerSVG   = glyph(`<rect x="3" y="4" width="18" height="6.5" rx="1.8"/><rect x="3" y="13.5" width="18" height="6.5" rx="1.8"/><path d="M7 7.25h.01"/><path d="M7 16.75h.01"/>`)
 	GlobeSVG    = glyph(`<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.4 2.5 3.6 5.5 3.6 9s-1.2 6.5-3.6 9c-2.4-2.5-3.6-5.5-3.6-9S9.6 5.5 12 3z"/>`)
 	ClockSVG    = glyph(`<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/>`)
+	SlidersSVG  = glyph(`<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/><circle cx="9" cy="6" r="2.2" fill="currentColor"/><circle cx="15" cy="12" r="2.2" fill="currentColor"/><circle cx="10" cy="18" r="2.2" fill="currentColor"/>`)
+	ListSVG     = glyph(`<path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/><path d="M4.5 6h.01"/><path d="M4.5 12h.01"/><path d="M4.5 18h.01"/>`)
 	UpDownSVG   = glyph(`<path d="m8.2 9.2 3.8-3.8 3.8 3.8"/><path d="m15.8 14.8-3.8 3.8-3.8-3.8"/>`)
+	ChevronSVG  = glyph(`<path d="m9.5 6.5 5.5 5.5-5.5 5.5"/>`)
 	NetworkSVG  = glyph(`<rect x="9" y="2.5" width="6" height="5.5" rx="1.2"/><rect x="2.5" y="16" width="6" height="5.5" rx="1.2"/><rect x="15.5" y="16" width="6" height="5.5" rx="1.2"/><path d="M12 8v4"/><path d="M5.5 16v-2.5a1.5 1.5 0 0 1 1.5-1.5h10a1.5 1.5 0 0 1 1.5 1.5V16"/>`)
 	TerminalSVG = glyph(`<path d="m5 7.5 4.5 4.5L5 16.5"/><path d="M12.5 17h6.5"/>`)
 
@@ -52,11 +56,10 @@ func TrayIconPNG(enabled bool) []byte {
 		baseColor = color.NRGBA{R: 142, G: 142, B: 147, A: 255} // systemGray
 	}
 	if runtime.GOOS == "darwin" {
-		// Template icon uses black channel; macOS tints automatically for light/dark menu bars.
 		baseColor = color.NRGBA{R: 0, G: 0, B: 0, A: 255}
 	}
 
-	const ss = 4 // 4×4 supersampling
+	const ss = 4
 	const stroke = 1.9
 	for y := 0; y < size; y++ {
 		for x := 0; x < size; x++ {
@@ -88,8 +91,7 @@ func TrayIconPNG(enabled bool) []byte {
 }
 
 // AppIconPNG renders an Apple-style application icon: a continuous-corner squircle
-// (superellipse) on the macOS icon grid, filled with a soft blue gradient and a
-// white shield whose checkmark is knocked out, with a gentle drop shadow.
+// filled with a soft blue gradient and a white shield whose checkmark is knocked out.
 func AppIconPNG(size int) []byte {
 	if size <= 0 {
 		size = 256
@@ -98,14 +100,14 @@ func AppIconPNG(size int) []byte {
 
 	s := float64(size)
 	half := s / 2
-	a := s * 824.0 / 1024.0 / 2.0 // macOS Big Sur+ icon grid: 824pt body on a 1024pt canvas
+	a := s * 824.0 / 1024.0 / 2.0
 	cy := half - s*0.008
-	glyphBox := a * 1.62 // the shield takes about half the body's width
+	glyphBox := a * 1.62
 
 	top := [3]float64{0x5A, 0xA6, 0xFF}
 	bot := [3]float64{0x0F, 0x55, 0xE0}
 
-	const ss = 4 // 4×4 supersampling
+	const ss = 4
 	for y := 0; y < size; y++ {
 		for x := 0; x < size; x++ {
 			var pr, pg, pb, pa float64
@@ -134,7 +136,6 @@ func AppIconPNG(size int) []byte {
 						continue
 					}
 
-					// Soft shadow below the body
 					d := squircle(dx, dy-s*0.012, a)
 					if d < s*0.05 {
 						f := 1 - math.Max(d, 0)/(s*0.05)
@@ -160,17 +161,12 @@ func AppIconPNG(size int) []byte {
 	return buf.Bytes()
 }
 
-// squircle returns an approximate signed distance from (dx, dy) to a superellipse
-// of radius a (exponent 5, close to Apple's continuous corner curve).
 func squircle(dx, dy, a float64) float64 {
 	const n = 5.0
 	q := math.Pow(math.Pow(math.Abs(dx)/a, n)+math.Pow(math.Abs(dy)/a, n), 1/n)
 	return (q - 1) * a
 }
 
-// Shield geometry on the 24×24 glyph grid, matching shieldPath: a crest from
-// (12, 2.6) down to the shoulders at (4.5|19.5, 5.4), straight sides to y = 11.9,
-// then cubic curves (4.5,11.9)→(4.5,17.9)→(12,21.5)→(12,21.5) meeting at the tip.
 const (
 	shieldCX       = 12.0
 	shieldHalfW    = 7.5
@@ -185,10 +181,9 @@ func cubic(p0, p1, p2, p3, t float64) float64 {
 	return u*u*u*p0 + 3*u*u*t*p1 + 3*u*t*t*p2 + t*t*t*p3
 }
 
-// shieldHalfWidthAt returns the half width of the shield's lower curve at y.
 func shieldHalfWidthAt(y float64) float64 {
 	lo, hi := 0.0, 1.0
-	for i := 0; i < 28; i++ { // the curve's y rises monotonically with t
+	for i := 0; i < 28; i++ {
 		mid := (lo + hi) / 2
 		if cubic(shieldWaist, shieldWaist+6, shieldTip, shieldTip, mid) < y {
 			lo = mid
@@ -200,7 +195,6 @@ func shieldHalfWidthAt(y float64) float64 {
 	return shieldCX - x
 }
 
-// shieldInside reports whether (px, py) lies inside the filled shield.
 func shieldInside(px, py float64) bool {
 	dx := math.Abs(px - shieldCX)
 	if py < shieldTop || py > shieldTip || dx > shieldHalfW {
@@ -216,8 +210,6 @@ func shieldInside(px, py float64) bool {
 	}
 }
 
-// shieldOutline is the right half of the shield's boundary as a polyline,
-// from the crest down to the tip; the left half mirrors it.
 var shieldOutline = func() [][2]float64 {
 	pts := [][2]float64{
 		{shieldCX, shieldTop},
@@ -234,9 +226,8 @@ var shieldOutline = func() [][2]float64 {
 	return pts
 }()
 
-// shieldDistance returns the signed distance to the shield's edge: negative inside.
 func shieldDistance(px, py float64) float64 {
-	mx := shieldCX + math.Abs(px-shieldCX) // fold onto the right half
+	mx := shieldCX + math.Abs(px-shieldCX)
 	best := math.Inf(1)
 	for i := 1; i < len(shieldOutline); i++ {
 		a, b := shieldOutline[i-1], shieldOutline[i]
@@ -249,8 +240,6 @@ func shieldDistance(px, py float64) float64 {
 }
 
 func inCheckmark(px, py float64) bool {
-	// Segment 1: (8.8, 12.2) -> (11.1, 14.5)
-	// Segment 2: (11.1, 14.5) -> (15.4, 9.8)
 	return distToSeg(px, py, 8.8, 12.2, 11.1, 14.5) <= 1.05 ||
 		distToSeg(px, py, 11.1, 14.5, 15.4, 9.8) <= 1.05
 }

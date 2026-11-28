@@ -9,10 +9,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"claude-guard-desktop/internal/core"
 )
@@ -25,6 +27,8 @@ const darwinSeatbeltProfile = `(version 1)
 (allow network-inbound (local ip "localhost:*"))
 (allow network-bind (local ip "localhost:*"))
 `
+
+const darwinLaunchAgentLabel = "com.claudeguard.desktop"
 
 type darwinAdapter struct{}
 
@@ -61,10 +65,10 @@ func (d *darwinAdapter) DetectSystemProxyPort() int {
 			httpsPort, _ = strconv.Atoi(v)
 		}
 	}
-	if httpsEn && httpsPort > 0 {
+	if httpsEn && httpsPort > 0 && !core.IsGuardRelayPort(httpsPort) {
 		return httpsPort
 	}
-	if httpEn && httpPort > 0 {
+	if httpEn && httpPort > 0 && !core.IsGuardRelayPort(httpPort) {
 		return httpPort
 	}
 	return 0
@@ -148,8 +152,62 @@ func (d *darwinAdapter) IsClaudeDesktopRunning() bool {
 	return len(d.claudeDesktopPIDs()) > 0
 }
 
+// IsClaudeDesktopUnprotected reports whether the main Claude.app browser process was launched
+// directly (e.g. from Dock/Spotlight) without Claude Guard's --proxy-server protection flag.
+func (d *darwinAdapter) IsClaudeDesktopUnprotected() bool {
+	out, err := exec.Command("/bin/ps", "-ax", "-o", "pid=,command=").Output()
+	if err != nil {
+		return false
+	}
+	selfPID := os.Getpid()
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil || pid <= 1 || pid == selfPID {
+			continue
+		}
+		cmdStr := strings.TrimSpace(line[len(fields[0]):])
+		if !strings.Contains(cmdStr, "/Claude.app/Contents/MacOS/Claude") {
+			continue
+		}
+		// Ignore Electron child helpers (--type=renderer / gpu-process / utility / crashpad)
+		if strings.Contains(cmdStr, "--type=") || strings.Contains(cmdStr, "crashpad") {
+			continue
+		}
+		if !strings.Contains(cmdStr, "--proxy-server=http://127.0.0.1:") {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *darwinAdapter) TerminateClaudeDesktop() bool {
+	pids := d.claudeDesktopPIDs()
+	if len(pids) == 0 {
+		return false
+	}
+	for _, pid := range pids {
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+	}
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if len(d.claudeDesktopPIDs()) == 0 {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return true
+}
+
 func (d *darwinAdapter) claudeDesktopPIDs() []int {
-	out, err := exec.Command("/usr/bin/pgrep", "-f", `/Applications/Claude\.app/Contents/`).Output()
+	out, err := exec.Command("/usr/bin/pgrep", "-f", `/Claude\.app/Contents/`).Output()
 	if err != nil {
 		return nil
 	}
@@ -193,6 +251,10 @@ func (d *darwinAdapter) EnableKernelFirewall(_ []string, _ int) bool {
 
 func (d *darwinAdapter) DisableKernelFirewall() {}
 
+func (d *darwinAdapter) IDEWrapperPath() string {
+	return filepath.Join(core.BinDir(), "claude-ide-wrapper")
+}
+
 func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 	binDir := core.BinDir()
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -213,6 +275,12 @@ func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 	shimPath := filepath.Join(binDir, "claude")
 	shimScript := fmt.Sprintf("#!/bin/zsh\nexec %q __shim \"$@\"\n", coreBin)
 	if err := os.WriteFile(shimPath, []byte(shimScript), 0o755); err != nil {
+		return err
+	}
+
+	ideWrapper := d.IDEWrapperPath()
+	wrapScript := fmt.Sprintf("#!/bin/zsh\nexec %q __wrap \"$@\"\n", coreBin)
+	if err := os.WriteFile(ideWrapper, []byte(wrapScript), 0o755); err != nil {
 		return err
 	}
 
@@ -288,11 +356,113 @@ func (d *darwinAdapter) UninstallCLIShim() error {
 	return nil
 }
 
-func (d *darwinAdapter) ExecProtectedClaudeCLI(realClaude string, args []string, proxyPort int, safeTZ string) int {
-	env := buildProtectedEnv(proxyPort, safeTZ)
-	sbArgs := append([]string{"sandbox-exec", "-p", darwinSeatbeltProfile, realClaude}, args...)
-	if err := syscall.Exec("/usr/bin/sandbox-exec", sbArgs, env); err != nil {
+func launchAgentPlistPath() string {
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, "Library", "LaunchAgents", darwinLaunchAgentLabel+".plist")
+}
+
+func (d *darwinAdapter) SetAutoStart(enable bool, selfExe string) error {
+	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+		return nil
+	}
+	plistPath := launchAgentPlistPath()
+	if plistPath == "" {
+		return nil
+	}
+	if !enable {
+		_ = os.Remove(plistPath)
+		return nil
+	}
+	if selfExe == "" {
+		selfExe, _ = os.Executable()
+	}
+	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+		return err
+	}
+	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>%s</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>--tray-only</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>
+`, darwinLaunchAgentLabel, selfExe)
+	return os.WriteFile(plistPath, []byte(plist), 0o644)
+}
+
+func (d *darwinAdapter) IsAutoStartEnabled() bool {
+	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+		return core.LoadConfig().AutoStart
+	}
+	p := launchAgentPlistPath()
+	if p == "" {
+		return false
+	}
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// ExecProtectedClaudeCLI launches realClaude inside macOS Seatbelt.
+// When keepAliveProcess is true (e.g. an in-process Dedicated IP relay is serving this CLI invocation
+// because the tray app is closed), it supervises the child process until exit instead of replacing PID.
+func (d *darwinAdapter) ExecProtectedClaudeCLI(realClaude string, args []string, proxyPort int, effectiveTZ string, localeAlign bool, keepAliveProcess bool) int {
+	env := buildProtectedEnv(proxyPort, effectiveTZ, localeAlign)
+	if !keepAliveProcess {
+		sbArgs := append([]string{"sandbox-exec", "-p", darwinSeatbeltProfile, realClaude}, args...)
+		if err := syscall.Exec("/usr/bin/sandbox-exec", sbArgs, env); err != nil {
+			fmt.Fprintf(os.Stderr, "⛔ [Claude Guard] 启动内核防直连沙盒失败: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	cmdArgs := append([]string{"-p", darwinSeatbeltProfile, realClaude}, args...)
+	cmd := exec.Command("/usr/bin/sandbox-exec", cmdArgs...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Env = env
+	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "⛔ [Claude Guard] 启动内核防直连沙盒失败: %v\n", err)
+		return 1
+	}
+
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGWINCH)
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case sig := <-sigCh:
+				if cmd.Process != nil {
+					_ = cmd.Process.Signal(sig)
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	err := cmd.Wait()
+	signal.Stop(sigCh)
+	close(done)
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return exitErr.ExitCode()
+		}
 		return 1
 	}
 	return 0
@@ -306,7 +476,7 @@ func execPassthrough(realClaude string, args []string) int {
 	return 0
 }
 
-func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, effectiveTZ string) error {
+func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, effectiveTZ string, localeAlign bool) error {
 	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
 	openArgs := []string{
 		"-a", appPath,
@@ -317,6 +487,9 @@ func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, e
 	}
 	if effectiveTZ != "" {
 		openArgs = append(openArgs, "--env", "TZ="+effectiveTZ)
+	}
+	if localeAlign {
+		openArgs = append(openArgs, "--env", "LANG=en_US.UTF-8", "--env", "LC_TIME=en_US.UTF-8")
 	}
 	openArgs = append(openArgs,
 		"--args",
@@ -357,12 +530,21 @@ func (d *darwinAdapter) TestDirectLeakBlocked(ctx context.Context, _ int) (bool,
 		"/usr/bin/curl", "-4", "-sS", "--noproxy", "*", "--max-time", "2", "https://1.1.1.1/cdn-cgi/trace")
 	err := cmd.Run()
 	if err != nil {
-		return true, "macOS Seatbelt 内核毫秒级拒绝裸连 (0 真实 IP 暴露)"
+		return true, "macOS Seatbelt 内核毫秒级拒绝 IPv4 裸连"
 	}
-	return false, "警告：沙盒内直连测试未被阻断"
+	return false, "警告：沙盒内 IPv4 直连测试未被阻断"
 }
 
-func buildProtectedEnv(proxyPort int, effectiveTZ string) []string {
+func (d *darwinAdapter) TestIPv6LeakBlocked(ctx context.Context) (bool, string) {
+	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", darwinSeatbeltProfile,
+		"/usr/bin/curl", "-6", "-sS", "--noproxy", "*", "--max-time", "2", "https://[2606:4700:4700::1111]/cdn-cgi/trace")
+	if err := cmd.Run(); err != nil {
+		return true, "IPv6 旁路直连已被内核沙盒完全阻断"
+	}
+	return false, "警告：检测到 IPv6 旁路裸连风险"
+}
+
+func buildProtectedEnv(proxyPort int, effectiveTZ string, localeAlign bool) []string {
 	var env []string
 	skipKeys := map[string]bool{
 		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
@@ -370,6 +552,11 @@ func buildProtectedEnv(proxyPort int, effectiveTZ string) []string {
 	}
 	if effectiveTZ != "" {
 		skipKeys["TZ"] = true
+	}
+	if localeAlign {
+		skipKeys["LANG"] = true
+		skipKeys["LC_ALL"] = true
+		skipKeys["LC_TIME"] = true
 	}
 
 	for _, kv := range os.Environ() {
@@ -396,6 +583,9 @@ func buildProtectedEnv(proxyPort int, effectiveTZ string) []string {
 	}
 	if effectiveTZ != "" {
 		env = append(env, "TZ="+effectiveTZ)
+	}
+	if localeAlign {
+		env = append(env, "LANG=en_US.UTF-8", "LC_TIME=en_US.UTF-8")
 	}
 	return env
 }

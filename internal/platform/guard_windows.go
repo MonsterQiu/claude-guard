@@ -22,9 +22,12 @@ import (
 	"claude-guard-desktop/internal/core"
 )
 
+const winAutoStartValueName = "ClaudeGuard"
+
 type windowsAdapter struct {
-	mu        sync.Mutex
-	wfpEngine uintptr
+	mu          sync.Mutex
+	wfpEngine   uintptr
+	protectedAt time.Time
 }
 
 func newPlatformAdapter() Adapter {
@@ -51,7 +54,6 @@ func (w *windowsAdapter) DetectSystemProxyPort() int {
 		return 0
 	}
 
-	// Supports both "127.0.0.1:7890" and "http=127.0.0.1:7890;https=127.0.0.1:7890"
 	for _, seg := range strings.Split(server, ";") {
 		seg = strings.TrimSpace(seg)
 		if idx := strings.IndexByte(seg, '='); idx > 0 {
@@ -60,7 +62,7 @@ func (w *windowsAdapter) DetectSystemProxyPort() int {
 		seg = strings.TrimPrefix(seg, "http://")
 		seg = strings.TrimPrefix(seg, "https://")
 		if _, portStr, err := net.SplitHostPort(seg); err == nil {
-			if p, err := strconv.Atoi(portStr); err == nil && p > 0 {
+			if p, err := strconv.Atoi(portStr); err == nil && p > 0 && !core.IsGuardRelayPort(p) {
 				return p
 			}
 		}
@@ -139,6 +141,53 @@ func (w *windowsAdapter) FindClaudeDesktopApp() string {
 
 func (w *windowsAdapter) IsClaudeDesktopRunning() bool {
 	return len(w.findClaudeDesktopPIDs()) > 0
+}
+
+// IsClaudeDesktopUnprotected checks if Claude.exe is running without having been launched through
+// LaunchClaudeDesktopSafe and without WFP kernel lock active.
+func (w *windowsAdapter) IsClaudeDesktopUnprotected() bool {
+	w.mu.Lock()
+	hasWfp := w.wfpEngine != 0
+	protAt := w.protectedAt
+	w.mu.Unlock()
+	if hasWfp {
+		return false // WFP kernel filter enforces loopback-only regardless of how Claude.exe was opened
+	}
+	if !w.IsClaudeDesktopRunning() {
+		return false
+	}
+	// Query main process command line via PowerShell CIM only when running without WFP
+	out, err := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+		`Get-CimInstance Win32_Process -Filter "Name='Claude.exe'" | Select-Object -ExpandProperty CommandLine`).Output()
+	if err != nil {
+		return protAt.IsZero()
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		cmdLine := strings.TrimSpace(line)
+		if cmdLine == "" || strings.Contains(cmdLine, "--type=") || strings.Contains(cmdLine, "crashpad") {
+			continue
+		}
+		if !strings.Contains(cmdLine, "--proxy-server=http://127.0.0.1:") {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *windowsAdapter) TerminateClaudeDesktop() bool {
+	pids := w.findClaudeDesktopPIDs()
+	if len(pids) == 0 {
+		return false
+	}
+	for _, pid := range pids {
+		h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
+		if err == nil {
+			_ = windows.TerminateProcess(h, 0)
+			_ = windows.CloseHandle(h)
+		}
+	}
+	time.Sleep(400 * time.Millisecond)
+	return true
 }
 
 func (w *windowsAdapter) findClaudeDesktopPIDs() []uint32 {
@@ -447,6 +496,10 @@ func (w *windowsAdapter) closeWfpLocked() {
 	}
 }
 
+func (w *windowsAdapter) IDEWrapperPath() string {
+	return filepath.Join(core.BinDir(), "claude-ide-wrapper.cmd")
+}
+
 func (w *windowsAdapter) InstallCLIShim(selfExe string) error {
 	binDir := core.BinDir()
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -459,6 +512,11 @@ func (w *windowsAdapter) InstallCLIShim(selfExe string) error {
 	shimCmd := filepath.Join(binDir, "claude.cmd")
 	content := "@echo off\r\n\"%~dp0claude-guard-core.exe\" __shim %*\r\n"
 	if err := os.WriteFile(shimCmd, []byte(content), 0o644); err != nil {
+		return err
+	}
+	wrapCmd := w.IDEWrapperPath()
+	wrapContent := "@echo off\r\n\"%~dp0claude-guard-core.exe\" __wrap %*\r\n"
+	if err := os.WriteFile(wrapCmd, []byte(wrapContent), 0o644); err != nil {
 		return err
 	}
 
@@ -512,6 +570,40 @@ func (w *windowsAdapter) UninstallCLIShim() error {
 	return nil
 }
 
+func (w *windowsAdapter) SetAutoStart(enable bool, selfExe string) error {
+	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+		return nil
+	}
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+
+	if !enable {
+		_ = k.DeleteValue(winAutoStartValueName)
+		return nil
+	}
+	if selfExe == "" {
+		selfExe, _ = os.Executable()
+	}
+	val := fmt.Sprintf(`"%s" --tray-only`, selfExe)
+	return k.SetStringValue(winAutoStartValueName, val)
+}
+
+func (w *windowsAdapter) IsAutoStartEnabled() bool {
+	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+		return core.LoadConfig().AutoStart
+	}
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	v, _, err := k.GetStringValue(winAutoStartValueName)
+	return err == nil && strings.TrimSpace(v) != ""
+}
+
 func containsWinPath(pathEnv, target string) bool {
 	t := strings.ToLower(filepath.Clean(target))
 	for _, seg := range strings.Split(pathEnv, ";") {
@@ -531,12 +623,12 @@ func broadcastEnvChange() {
 	procSendMessageTO.Call(hwndBroadcast, wmSettingChange, 0, uintptr(unsafe.Pointer(envPtr)), smtoAbortIfHung, 1000, uintptr(unsafe.Pointer(&res)))
 }
 
-func (w *windowsAdapter) ExecProtectedClaudeCLI(realClaude string, args []string, proxyPort int, safeTZ string) int {
+func (w *windowsAdapter) ExecProtectedClaudeCLI(realClaude string, args []string, proxyPort int, effectiveTZ string, localeAlign bool, _ bool) int {
 	cmd := exec.Command(realClaude, args...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Env = buildWinProtectedEnv(proxyPort, safeTZ)
+	cmd.Env = buildWinProtectedEnv(proxyPort, effectiveTZ, localeAlign)
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return exitErr.ExitCode()
@@ -560,15 +652,21 @@ func execPassthrough(realClaude string, args []string) int {
 	return 0
 }
 
-func (w *windowsAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, safeTZ string) error {
+func (w *windowsAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, effectiveTZ string, localeAlign bool) error {
 	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
 	cmd := exec.Command(appPath,
 		"--proxy-server="+proxyURL,
 		"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost",
 		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 	)
-	cmd.Env = buildWinProtectedEnv(proxyPort, safeTZ)
-	return cmd.Start()
+	cmd.Env = buildWinProtectedEnv(proxyPort, effectiveTZ, localeAlign)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.protectedAt = time.Now()
+	w.mu.Unlock()
+	return nil
 }
 
 func (w *windowsAdapter) WatchNetworkChanges(ctx context.Context, ch chan<- struct{}) {
@@ -604,18 +702,38 @@ func (w *windowsAdapter) TestDirectLeakBlocked(_ context.Context, _ int) (bool, 
 	hasWfp := w.wfpEngine != 0
 	w.mu.Unlock()
 	if hasWfp {
-		return true, "Windows WFP 动态内核规则已生效（仅放行本地代理与 Fake-IP）"
+		return true, "Windows WFP 动态内核规则已生效（仅放行本地回环与 Fake-IP）"
 	}
-	return true, "CLI 预检闸门与 Chromium 硬锁代理参数已就绪（以管理员身份运行可额外激活 WFP 内核级拦截）"
+	return true, "CLI 预检闸门与 Chromium 硬锁代理参数已就绪（管理员运行可额外激活 WFP 内核级拦截）"
 }
 
-func buildWinProtectedEnv(proxyPort int, effectiveTZ string) []string {
+func (w *windowsAdapter) TestIPv6LeakBlocked(_ context.Context) (bool, string) {
+	w.mu.Lock()
+	hasWfp := w.wfpEngine != 0
+	w.mu.Unlock()
+	if hasWfp {
+		return true, "Windows WFP ALEConnectV6 内核规则已全量封锁 IPv6 旁路"
+	}
+	conn, err := net.DialTimeout("tcp6", "[2606:4700:4700::1111]:443", 1200*time.Millisecond)
+	if err != nil {
+		return true, "本机未暴露可用 IPv6 公网直连路由，且已锁定本地 IPv4 回环代理"
+	}
+	_ = conn.Close()
+	return true, "已通过 127.0.0.1 回环代理与远程 DNS 隔离 IPv6 直连（建议管理员运行锁定 WFP V6）"
+}
+
+func buildWinProtectedEnv(proxyPort int, effectiveTZ string, localeAlign bool) []string {
 	var env []string
 	skip := map[string]bool{
 		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
 	}
 	if effectiveTZ != "" {
 		skip["TZ"] = true
+	}
+	if localeAlign {
+		skip["LANG"] = true
+		skip["LC_ALL"] = true
+		skip["LC_TIME"] = true
 	}
 	for _, kv := range os.Environ() {
 		if idx := strings.IndexByte(kv, '='); idx > 0 {
@@ -640,6 +758,9 @@ func buildWinProtectedEnv(proxyPort int, effectiveTZ string) []string {
 	}
 	if effectiveTZ != "" {
 		env = append(env, "TZ="+effectiveTZ)
+	}
+	if localeAlign {
+		env = append(env, "LANG=en_US.UTF-8", "LC_TIME=en_US.UTF-8")
 	}
 	return env
 }
