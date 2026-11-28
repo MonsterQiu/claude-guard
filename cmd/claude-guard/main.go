@@ -29,6 +29,9 @@ func main() {
 		case "__shim":
 			ctrl := platform.NewController(selfExe, nil)
 			os.Exit(ctrl.RunCLIShim(rest))
+		case "__leakprobe":
+			// Runs inside the protection sandbox during the self-test.
+			os.Exit(core.RunLeakProbe())
 		case "on", "off", "status", "test", "uninstall", "--help", "-h", "help":
 			os.Exit(runCLI(selfExe, sub, rest))
 		case "--render-preview":
@@ -135,8 +138,19 @@ func runCLI(selfExe, sub string, args []string) int {
 			enc, _ := json.MarshalIndent(res, "", "  ")
 			fmt.Println(string(enc))
 		} else {
-			fmt.Printf("[1/2] 直连阻断测试: %v — %s\n", res.DirectLeakBlocked, res.DirectDetail)
-			fmt.Printf("[2/2] 代理通道测试: %v — %s\n", res.ProxyPassOK, res.ProxyDetail)
+			direct := "FAIL"
+			switch {
+			case !res.DirectVerified:
+				direct = "UNVERIFIED"
+			case res.DirectLeakBlocked:
+				direct = "PASS"
+			}
+			proxy := "FAIL"
+			if res.ProxyPassOK {
+				proxy = "PASS"
+			}
+			fmt.Printf("[1/2] 直连阻断测试: %s — %s\n", direct, res.DirectDetail)
+			fmt.Printf("[2/2] 代理通道测试: %s — %s\n", proxy, res.ProxyDetail)
 		}
 	case "uninstall":
 		if err := ctrl.UninstallAll(); err != nil {
@@ -174,6 +188,7 @@ func renderPreviewFiles(outDir string) int {
 		WatchdogActive:     true,
 		ProxyPort:          7890,
 		ProxyPortOpen:      true,
+		ProxyProtocol:      "mixed",
 		AutoPort:           true,
 		TunInterface:       "utun5",
 		TunActive:          true,
@@ -202,10 +217,18 @@ func renderPreviewFiles(outDir string) int {
 
 	test := &core.SelfTestResult{
 		DirectLeakBlocked: true,
+		DirectVerified:    true,
 		ProxyPassOK:       true,
 		ProxyPort:         7890,
-		DirectDetail:      "裸连 1.1.1.1:443 已被 Seatbelt 拦截 (operation not permitted)",
+		DirectDetail:      "Seatbelt 内核拒绝了沙盒内的直连 1.1.1.1:443 (operation not permitted)",
 		ProxyDetail:       "经 127.0.0.1:7890 正常出网 → 美国 (179.253.*.*)",
+	}
+	unverified := &core.SelfTestResult{
+		DirectVerified: false,
+		ProxyPassOK:    true,
+		ProxyPort:      7890,
+		DirectDetail:   "未启用 WFP 内核拦截，仅依靠代理参数与启动预检，无法验证裸连阻断（以管理员身份运行可启用 WFP）",
+		ProxyDetail:    "经 127.0.0.1:7890 正常出网 → 美国 (179.253.*.*)",
 	}
 	events := [][3]string{
 		{"19:12:04", "ok", "已开启防直连保护，所有终端即刻生效"},
@@ -228,6 +251,8 @@ func renderPreviewFiles(outDir string) int {
 		{"guard", uiapp.Preview{Snap: snapOn, Page: "guard", Events: events}},
 		{"diagnostics", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Feedback: okMsg, Tone: 1, Test: test, Events: events}},
 		{"diagnostics_dark", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Test: test, Events: events, Dark: true}},
+		{"diagnostics_unverified", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Test: unverified, Events: events,
+			Feedback: "裸连阻断未验证 · " + unverified.DirectDetail, Tone: 2}},
 		{"system", uiapp.Preview{Snap: snapOn, Page: "system"}},
 	}
 	for _, p := range previews {

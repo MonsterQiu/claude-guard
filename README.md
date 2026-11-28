@@ -1,7 +1,7 @@
 # Claude Guard Desktop (`Go + MyGo`)
 
 支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)** 的轻量级 **Claude / Claude Code 防直连泄漏桌面软件**。  
-基于 `Go 1.27 + egoist/mygo` 原生 GPU 视图与系统托盘构建（`CGO_ENABLED=0`，无 WebView 进程，低内存、待机零轮询耗电）。
+基于 `Go 1.27 + egoist/mygo` 原生 GPU 视图与系统托盘构建（`CGO_ENABLED=0`，无 WebView 进程，低内存；后台守护靠系统网络事件驱动，不轮询启动子进程）。
 
 ---
 

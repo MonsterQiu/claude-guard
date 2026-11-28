@@ -4,7 +4,9 @@ package platform
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"claude-guard-desktop/internal/core"
 )
@@ -144,8 +149,27 @@ func (d *darwinAdapter) FindClaudeDesktopApp() string {
 	return ""
 }
 
+// IsClaudeDesktopRunning asks the kernel for the process table (sysctl
+// kern.proc.all) instead of spawning pgrep, as the watchdog asks every 2s.
+// Claude Desktop's processes are "Claude" and "Claude Helper (…)"; Claude
+// Guard's own is "Claude Guard". pgrep stays for freeze/thaw, which also need
+// the crash reporter and other children found by path.
 func (d *darwinAdapter) IsClaudeDesktopRunning() bool {
-	return len(d.claudeDesktopPIDs()) > 0
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return len(d.claudeDesktopPIDs()) > 0
+	}
+	self := os.Getpid()
+	for i := range procs {
+		p := &procs[i].Proc
+		if int(p.P_pid) == self {
+			continue
+		}
+		if comm := unix.ByteSliceToString(p.P_comm[:]); comm == "Claude" || strings.HasPrefix(comm, "Claude Helper") {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *darwinAdapter) claudeDesktopPIDs() []int {
@@ -306,8 +330,7 @@ func execPassthrough(realClaude string, args []string) int {
 	return 0
 }
 
-func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, safeTZ string) error {
-	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
+func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, _ int, proxyURL string, safeTZ string) error {
 	if safeTZ == "" {
 		safeTZ = "Asia/Singapore"
 	}
@@ -326,7 +349,50 @@ func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, s
 	return cmd.Run()
 }
 
+// systemProxyPrefs is where SCPreferences (System Settings, networksetup and
+// proxy clients) persist the system proxy; its modification time changes
+// whenever the system proxy is switched, which route monitor does not report.
+const systemProxyPrefs = "/Library/Preferences/SystemConfiguration/preferences.plist"
+
 func (d *darwinAdapter) WatchNetworkChanges(ctx context.Context, ch chan<- struct{}) {
+	signal := func() {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	go watchFileStamp(ctx, systemProxyPrefs, 2*time.Second, signal)
+	d.watchRoutes(ctx, signal)
+}
+
+// watchFileStamp signals when path's modification time or size changes (a stat, no subprocess).
+func watchFileStamp(ctx context.Context, path string, every time.Duration, signal func()) {
+	stamp := func() string {
+		st, err := os.Stat(path)
+		if err != nil {
+			return ""
+		}
+		return fmt.Sprintf("%d:%d", st.ModTime().UnixNano(), st.Size())
+	}
+	last := stamp()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if cur := stamp(); cur != last {
+				last = cur
+				signal()
+			}
+		}
+	}
+}
+
+// watchRoutes streams `route -n monitor`, one long-lived process, and signals
+// on every routing message; the watchdog debounces the bursts.
+func (d *darwinAdapter) watchRoutes(ctx context.Context, signal func()) {
 	for {
 		if ctx.Err() != nil {
 			return
@@ -341,23 +407,57 @@ func (d *darwinAdapter) WatchNetworkChanges(ctx context.Context, ch chan<- struc
 		}
 		scanner := bufio.NewScanner(stdout)
 		for scanner.Scan() {
-			select {
-			case ch <- struct{}{}:
-			default:
-			}
+			signal()
 		}
 		_ = cmd.Wait()
+		select { // do not spin if route monitor keeps exiting
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
 	}
 }
 
-func (d *darwinAdapter) TestDirectLeakBlocked(ctx context.Context, _ int) (bool, string) {
-	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", darwinSeatbeltProfile,
-		"/usr/bin/curl", "-4", "-sS", "--noproxy", "*", "--max-time", "2", "https://1.1.1.1/cdn-cgi/trace")
-	err := cmd.Run()
+// TestDirectLeakBlocked runs this binary's leak probe inside the same Seatbelt
+// profile as the protected claude CLI and reads how its direct dial ended:
+// only a kernel denial (EPERM) is a pass; any other failure is unverified.
+func (d *darwinAdapter) TestDirectLeakBlocked(ctx context.Context, _ int) (core.LeakCheck, string) {
+	self, err := os.Executable()
 	if err != nil {
-		return true, "macOS Seatbelt 内核毫秒级拒绝裸连 (0 真实 IP 暴露)"
+		return core.LeakUnverified, "无法定位自身可执行文件：" + err.Error()
 	}
-	return false, "警告：沙盒内直连测试未被阻断"
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", darwinSeatbeltProfile, self, "__leakprobe")
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+
+	code := 0
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+	case errors.As(err, &exitErr):
+		code = exitErr.ExitCode()
+	default:
+		return core.LeakUnverified, "无法启动 sandbox-exec：" + err.Error()
+	}
+	reason := lastLine(stderr.String())
+	switch {
+	case ctx.Err() != nil:
+		return core.LeakUnverified, "自检超时，未能完成裸连测试"
+	case code == core.LeakProbeConnected:
+		return core.LeakOpen, "警告：沙盒内直连 1.1.1.1:443 成功，裸连未被阻断"
+	case code == core.LeakProbeDenied:
+		return core.LeakBlocked, "Seatbelt 内核拒绝了沙盒内的直连 1.1.1.1:443 (operation not permitted)"
+	case code == core.LeakProbeOtherError:
+		return core.LeakUnverified, "沙盒内直连失败，但并非被沙盒拒绝（可能未联网）：" + reason
+	default:
+		return core.LeakUnverified, fmt.Sprintf("沙盒测试异常退出 (code %d)：%s", code, reason)
+	}
+}
+
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
 }
 
 func buildProtectedEnv(proxyPort int, safeTZ string) []string {

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -33,31 +34,66 @@ func IsLocalPortOpen(port int, timeout time.Duration) bool {
 }
 
 // DetectProxyPort finds the active local proxy port using user settings, OS proxy config, and common ports.
+// In auto mode the candidates are, in order of preference: the OS proxy port, the saved custom port,
+// then CommonProxyPorts. They are dialed concurrently, so a machine without a proxy answers in one
+// dial timeout instead of one per port (on Windows a refused loopback dial is not immediate).
 func DetectProxyPort(cfg Config, sysPortFn func() int) (int, bool) {
 	if !cfg.AutoPort && cfg.CustomPort > 0 {
 		return cfg.CustomPort, IsLocalPortOpen(cfg.CustomPort, 300*time.Millisecond)
 	}
 
+	var candidates []int
+	add := func(p int) {
+		if p > 0 && p <= 65535 && !slices.Contains(candidates, p) {
+			candidates = append(candidates, p)
+		}
+	}
 	if sysPortFn != nil {
-		if sp := sysPortFn(); sp > 0 && IsLocalPortOpen(sp, 300*time.Millisecond) {
-			return sp, true
-		}
+		add(sysPortFn())
 	}
-
-	if cfg.CustomPort > 0 && IsLocalPortOpen(cfg.CustomPort, 250*time.Millisecond) {
-		return cfg.CustomPort, true
-	}
-
+	add(cfg.CustomPort)
 	for _, p := range CommonProxyPorts {
-		if IsLocalPortOpen(p, 200*time.Millisecond) {
-			return p, true
-		}
+		add(p)
+	}
+	if p, ok := FirstOpenPort(candidates, 300*time.Millisecond); ok {
+		return p, true
 	}
 
 	if cfg.CustomPort > 0 {
 		return cfg.CustomPort, false
 	}
 	return 7890, false
+}
+
+// FirstOpenPort dials every port at once and returns the first one, in the
+// order given, that accepts a connection. It returns as soon as the outcome
+// is decided: a preferred port that answers does not wait for the others.
+func FirstOpenPort(ports []int, timeout time.Duration) (int, bool) {
+	type result struct {
+		i    int
+		open bool
+	}
+	results := make(chan result, len(ports))
+	for i, p := range ports {
+		go func() { results <- result{i, IsLocalPortOpen(p, timeout)} }()
+	}
+	state := make([]int8, len(ports)) // 0 = pending, 1 = open, -1 = closed
+	for range ports {
+		r := <-results
+		state[r.i] = -1
+		if r.open {
+			state[r.i] = 1
+		}
+		for i, s := range state {
+			if s == 0 {
+				break
+			}
+			if s == 1 {
+				return ports[i], true
+			}
+		}
+	}
+	return 0, false
 }
 
 // MaskIP redacts the lower half of IPv4 or IPv6 addresses so UI/logs never expose raw IPs.
@@ -106,7 +142,8 @@ func IsRestrictedCountry(cc string) (bool, string) {
 	return false, ""
 }
 
-// ProbeExitViaProxy queries non-Anthropic public trace endpoints strictly through 127.0.0.1:port.
+// ProbeExitViaProxy queries non-Anthropic public trace endpoints strictly through 127.0.0.1:port,
+// over SOCKS5 when the port speaks only SOCKS5. The result carries the port's protocol.
 func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 	if !IsLocalPortOpen(port, 300*time.Millisecond) {
 		return ExitInfo{
@@ -114,8 +151,14 @@ func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 			Message:   "未检测到本地代理监听端口",
 		}
 	}
+	proto := DetectProxyProtocol(port)
+	info := probeExit(ctx, port, proto)
+	info.Protocol = proto
+	return info
+}
 
-	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+func probeExit(ctx context.Context, port int, proto ProxyProtocol) ExitInfo {
+	proxyURL, err := url.Parse(ProxyURL(port, proto))
 	if err != nil {
 		return ExitInfo{Reachable: false, Message: "代理端口格式无效"}
 	}

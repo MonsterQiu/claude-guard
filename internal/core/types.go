@@ -1,6 +1,9 @@
 package core
 
-const Version = "1.0.0"
+// Version is the dev-build fallback; release builds inject the real version with
+// -ldflags "-X claude-guard-desktop/internal/core.Version=…" (scripts/package.sh),
+// taken from the git tag or mygo.json.
+var Version = "1.0.0"
 
 // RestrictedRegions lists regions blocked or high-risk under Anthropic's regional policy.
 var RestrictedRegions = map[string]string{
@@ -57,14 +60,15 @@ func DefaultConfig() Config {
 
 // ExitInfo holds the result of a read-only outbound probe via the local proxy port.
 type ExitInfo struct {
-	Reachable       bool   `json:"reachable"`
-	RawIP           string `json:"-"`
-	MaskedIP        string `json:"maskedIp"`
-	CountryCode     string `json:"countryCode"`
-	CountryName     string `json:"countryName"`
-	Restricted      bool   `json:"restricted"`
-	Message         string `json:"message"`
-	LatencyMillis   int64  `json:"latencyMs"`
+	Reachable     bool          `json:"reachable"`
+	RawIP         string        `json:"-"`
+	MaskedIP      string        `json:"maskedIp"`
+	CountryCode   string        `json:"countryCode"`
+	CountryName   string        `json:"countryName"`
+	Restricted    bool          `json:"restricted"`
+	Message       string        `json:"message"`
+	LatencyMillis int64         `json:"latencyMs"`
+	Protocol      ProxyProtocol `json:"protocol"`
 }
 
 // StatusSnapshot represents the full runtime state exposed to Tray, UI, and --json CLI.
@@ -76,6 +80,7 @@ type StatusSnapshot struct {
 	KernelLockMode     string `json:"kernelLockMode"`
 	ProxyPort          int    `json:"proxyPort"`
 	ProxyPortOpen      bool   `json:"proxyPortOpen"`
+	ProxyProtocol      string `json:"proxyProtocol"`
 	AutoPort           bool   `json:"autoPort"`
 	TunInterface       string `json:"tunInterface"`
 	TunActive          bool   `json:"tunActive"`
@@ -96,7 +101,11 @@ type StatusSnapshot struct {
 
 // SelfTestResult holds the result of an active non-Anthropic leak drill.
 type SelfTestResult struct {
+	// DirectLeakBlocked is true only when the kernel was seen refusing a
+	// direct connection; DirectVerified is false when the drill could not
+	// tell either way, which is never a pass.
 	DirectLeakBlocked bool   `json:"directLeakBlocked"`
+	DirectVerified    bool   `json:"directVerified"`
 	ProxyPassOK       bool   `json:"proxyPassOk"`
 	ProxyPort         int    `json:"proxyPort"`
 	ExitCountry       string `json:"exitCountry"`

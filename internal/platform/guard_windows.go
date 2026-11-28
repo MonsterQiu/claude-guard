@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,27 +69,74 @@ func (w *windowsAdapter) DetectSystemProxyPort() int {
 	return 0
 }
 
+// DetectTunInterface reports the adapter that carries the default route to
+// the internet (the route to 1.1.1.1) and whether it is a proxy TUN. Looking
+// only at that adapter keeps system tunnels such as Teredo, which are up but
+// carry no default route, from counting as a TUN.
 func (w *windowsAdapter) DetectTunInterface() (string, bool) {
+	if name, desc, ok := defaultRouteAdapter(); ok {
+		return name, looksLikeTun(name, desc)
+	}
+	// Fallback: scan the adapters that are up.
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return "", false
 	}
-	keywords := []string{"mihomo", "clash", "sing", "wintun", "tun", "utun", "meta", "surge"}
 	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || !looksLikeTun(iface.Name, "") {
 			continue
 		}
-		lower := strings.ToLower(iface.Name)
-		for _, kw := range keywords {
-			if strings.Contains(lower, kw) {
-				addrs, _ := iface.Addrs()
-				if len(addrs) > 0 {
-					return iface.Name, true
-				}
-			}
+		if addrs, _ := iface.Addrs(); len(addrs) > 0 {
+			return iface.Name, true
 		}
 	}
 	return "", false
+}
+
+// defaultRouteAdapter returns the friendly name and description of the
+// adapter Windows would use to reach 1.1.1.1.
+func defaultRouteAdapter() (name, desc string, ok bool) {
+	var index uint32
+	if err := windows.GetBestInterfaceEx(&windows.SockaddrInet4{Addr: [4]byte{1, 1, 1, 1}}, &index); err != nil {
+		return "", "", false
+	}
+	size := uint32(16 << 10)
+	for attempt := 0; attempt < 3; attempt++ {
+		buf := make([]byte, size)
+		first := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
+		flags := uint32(windows.GAA_FLAG_SKIP_ANYCAST | windows.GAA_FLAG_SKIP_MULTICAST | windows.GAA_FLAG_SKIP_DNS_SERVER)
+		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, flags, 0, first, &size)
+		if err == windows.ERROR_BUFFER_OVERFLOW {
+			continue
+		}
+		if err != nil {
+			return "", "", false
+		}
+		for a := first; a != nil; a = a.Next {
+			if a.IfIndex == index {
+				return windows.UTF16PtrToString(a.FriendlyName), windows.UTF16PtrToString(a.Description), true
+			}
+		}
+		return "", "", false
+	}
+	return "", "", false
+}
+
+// looksLikeTun matches the virtual adapters proxy clients create (Wintun,
+// Clash / mihomo, sing-box, Surge), never the system's own tunnels.
+func looksLikeTun(name, desc string) bool {
+	s := strings.ToLower(name + " " + desc)
+	for _, system := range []string{"teredo", "isatap", "6to4", "ip-https", "loopback", "pseudo-interface"} {
+		if strings.Contains(s, system) {
+			return false
+		}
+	}
+	for _, kw := range []string{"wintun", "mihomo", "clash", "sing-box", "singbox", "meta", "surge", "tun"} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *windowsAdapter) FindRealClaudeCLI(shimDir string) string {
@@ -560,8 +608,7 @@ func execPassthrough(realClaude string, args []string) int {
 	return 0
 }
 
-func (w *windowsAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, safeTZ string) error {
-	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
+func (w *windowsAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, proxyURL string, safeTZ string) error {
 	cmd := exec.Command(appPath,
 		"--proxy-server="+proxyURL,
 		"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost",
@@ -571,7 +618,29 @@ func (w *windowsAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, 
 	return cmd.Start()
 }
 
+// WatchNetworkChanges signals on route and interface changes (TUN up/down,
+// Wi-Fi switches) through iphlpapi notifications, and on system proxy changes
+// through a registry change notification, so nothing polls. If the
+// notifications cannot be registered it falls back to polling.
 func (w *windowsAdapter) WatchNetworkChanges(ctx context.Context, ch chan<- struct{}) {
+	signal := func() {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	unregister, err := registerNetChangeNotifications(signal)
+	if err != nil {
+		w.pollNetworkChanges(ctx, signal)
+		return
+	}
+	defer unregister()
+	go watchProxyRegistry(ctx, signal)
+	<-ctx.Done()
+}
+
+// pollNetworkChanges is the fallback when notifications are unavailable.
+func (w *windowsAdapter) pollNetworkChanges(ctx context.Context, signal func()) {
 	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -581,13 +650,98 @@ func (w *windowsAdapter) WatchNetworkChanges(ctx context.Context, ch chan<- stru
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			cur := w.netSignature()
-			if cur != lastSig {
+			if cur := w.netSignature(); cur != lastSig {
 				lastSig = cur
-				select {
-				case ch <- struct{}{}:
-				default:
-				}
+				signal()
+			}
+		}
+	}
+}
+
+var (
+	netNotifyMu      sync.Mutex
+	netNotifyTargets = map[int]func(){}
+	netNotifyNextID  int
+	netNotifyOnce    sync.Once
+	netNotifyCB      uintptr
+)
+
+// registerNetChangeNotifications subscribes signal to route and IP interface
+// changes. The callback is created once (callbacks are never freed) and runs
+// on a system thread, so it only fans out to the registered signals.
+func registerNetChangeNotifications(signal func()) (func(), error) {
+	netNotifyOnce.Do(func() {
+		netNotifyCB = windows.NewCallback(func(_, _, _ uintptr) uintptr {
+			netNotifyMu.Lock()
+			targets := make([]func(), 0, len(netNotifyTargets))
+			for _, fn := range netNotifyTargets {
+				targets = append(targets, fn)
+			}
+			netNotifyMu.Unlock()
+			for _, fn := range targets {
+				fn()
+			}
+			return 0
+		})
+	})
+
+	netNotifyMu.Lock()
+	id := netNotifyNextID
+	netNotifyNextID++
+	netNotifyTargets[id] = signal
+	netNotifyMu.Unlock()
+	remove := func() {
+		netNotifyMu.Lock()
+		delete(netNotifyTargets, id)
+		netNotifyMu.Unlock()
+	}
+
+	var routeHandle, ifaceHandle windows.Handle
+	if err := windows.NotifyRouteChange2(windows.AF_UNSPEC, netNotifyCB, nil, false, &routeHandle); err != nil {
+		remove()
+		return nil, err
+	}
+	if err := windows.NotifyIpInterfaceChange(windows.AF_UNSPEC, netNotifyCB, nil, false, &ifaceHandle); err != nil {
+		_ = windows.CancelMibChangeNotify2(routeHandle)
+		remove()
+		return nil, err
+	}
+	return func() {
+		_ = windows.CancelMibChangeNotify2(routeHandle)
+		_ = windows.CancelMibChangeNotify2(ifaceHandle)
+		remove()
+	}, nil
+}
+
+// watchProxyRegistry signals when the WinINet proxy settings change.
+func watchProxyRegistry(ctx context.Context, signal func()) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.NOTIFY|registry.QUERY_VALUE)
+	if err != nil {
+		return
+	}
+	defer k.Close()
+	ev, err := windows.CreateEvent(nil, 0, 0, nil)
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(ev)
+
+	const filter = windows.REG_NOTIFY_CHANGE_LAST_SET | windows.REG_NOTIFY_THREAD_AGNOSTIC
+	for ctx.Err() == nil {
+		if err := windows.RegNotifyChangeKeyValue(windows.Handle(k), false, filter, ev, true); err != nil {
+			return
+		}
+		for {
+			r, err := windows.WaitForSingleObject(ev, 1000)
+			if ctx.Err() != nil || err != nil {
+				return
+			}
+			if r == windows.WAIT_OBJECT_0 {
+				signal()
+				break
 			}
 		}
 	}
@@ -599,14 +753,18 @@ func (w *windowsAdapter) netSignature() string {
 	return fmt.Sprintf("%s:%v:%d", tun, ok, sp)
 }
 
-func (w *windowsAdapter) TestDirectLeakBlocked(_ context.Context, _ int) (bool, string) {
+// TestDirectLeakBlocked reports what Windows can honestly say: the WFP rules
+// are scoped to Claude's executables, so this process cannot run a
+// traffic-level drill under them, and without WFP nothing in the kernel
+// blocks a direct connection at all. Either way the result is unverified.
+func (w *windowsAdapter) TestDirectLeakBlocked(_ context.Context, _ int) (core.LeakCheck, string) {
 	w.mu.Lock()
 	hasWfp := w.wfpEngine != 0
 	w.mu.Unlock()
 	if hasWfp {
-		return true, "Windows WFP 动态内核规则已生效（仅放行本地代理与 Fake-IP）"
+		return core.LeakUnverified, "WFP 内核规则已加载（仅放行本地代理与 Fake-IP），但 Windows 上无法对 Claude 进程做流量级验证"
 	}
-	return true, "CLI 预检闸门与 Chromium 硬锁代理参数已就绪（以管理员身份运行可额外激活 WFP 内核级拦截）"
+	return core.LeakUnverified, "未启用 WFP 内核拦截，仅依靠代理参数与启动预检，无法验证裸连阻断（以管理员身份运行可启用 WFP）"
 }
 
 func buildWinProtectedEnv(proxyPort int, safeTZ string) []string {

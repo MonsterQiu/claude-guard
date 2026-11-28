@@ -11,3 +11,6 @@ build/
 .idea/
 .vscode/
 *.swp
+
+# Generated Windows resources (scripts/package.sh)
+*.syso

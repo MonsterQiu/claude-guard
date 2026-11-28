@@ -22,6 +22,9 @@ const (
 	PanelWidth  = 800
 	PanelHeight = 640
 
+	minPanelWidth  = 720
+	minPanelHeight = 520
+
 	sidebarWidth = 212
 	maxEvents    = 60
 )
@@ -88,6 +91,7 @@ type DesktopUI struct {
 	page             string
 	snap             core.StatusSnapshot
 	hasSnap          bool
+	snapAt           time.Time
 	cfg              core.Config
 	switchOn         bool
 	portMode         int // 0 = 自动识别, 1 = 手动指定
@@ -117,6 +121,7 @@ func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
 		switchOn:   cfg.Enabled,
 		portMode:   mode,
 		portInput:  strconv.Itoa(cfg.CustomPort),
+		events:     loadEventLog(),
 	}
 }
 
@@ -215,26 +220,35 @@ func (d *DesktopUI) Ready() {
 	}
 }
 
+// dispatchUI runs fn on the main thread, which owns all UI state, and redraws
+// the window if one is open. Background goroutines must never touch d directly.
 func (d *DesktopUI) dispatchUI(fn func()) {
-	if d.win != nil && !d.win.IsDestroyed() {
-		d.win.Update(fn)
-		return
-	}
-	// When no window is open, still update cached snapshot and tray icon safely
-	fn()
+	mygo.App.WhenReady(func() {
+		if d.win != nil && !d.win.IsDestroyed() {
+			d.win.Update(fn)
+			return
+		}
+		fn()
+	})
 }
 
 func (d *DesktopUI) ensureWindow() *mygo.Window {
 	if d.win != nil && !d.win.IsDestroyed() {
 		return d.win
 	}
+	width, height := PanelWidth, PanelHeight
+	if wa := mygo.Screen.PrimaryDisplay().WorkArea; wa.Width > 0 && wa.Height > 0 {
+		// Leave room for the title bar and the window's shadow on small screens.
+		width = max(min(width, wa.Width-48), minPanelWidth)
+		height = max(min(height, wa.Height-64), minPanelHeight)
+	}
 	opts := mygo.WindowOptions{
 		Title:             "Claude Guard",
-		Width:             PanelWidth,
-		Height:            PanelHeight,
+		Width:             width,
+		Height:            height,
+		MinWidth:          minPanelWidth,
+		MinHeight:         minPanelHeight,
 		Hidden:            true,
-		DisableResize:     true,
-		DisableMaximize:   true,
 		DisableFullScreen: true,
 		Content:           ui.View(d.View),
 	}
@@ -271,7 +285,7 @@ func (d *DesktopUI) closeWindowToTray() {
 
 func (d *DesktopUI) applySnapshot(snap core.StatusSnapshot) {
 	prev, had := d.snap, d.hasSnap
-	d.snap, d.hasSnap = snap, true
+	d.snap, d.hasSnap, d.snapAt = snap, true, time.Now()
 	d.cfg = core.LoadConfig()
 	d.switchOn = snap.Enabled
 	if snap.AutoPort {
@@ -313,16 +327,29 @@ func (d *DesktopUI) progress(text string) {
 }
 
 // report shows an action's outcome in the status bar and appends it to the log.
+// When the window is not on screen (an action from the tray), it also posts a
+// system notification, as nothing else would show the outcome.
 func (d *DesktopUI) report(tn tone, text string) {
 	d.feedback, d.feedbackTone = text, tn
 	d.logEvent(tn, text)
+	if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
+		title := map[tone]string{toneGood: "Claude Guard ✓", toneWarn: "Claude Guard · 注意", toneBad: "Claude Guard · 已拦截"}[tn]
+		if title == "" {
+			title = "Claude Guard"
+		}
+		if mygo.NotificationsSupported() {
+			_ = mygo.NewNotification(mygo.NotificationOptions{Title: title, Body: text}).Show()
+		}
+	}
 }
 
 func (d *DesktopUI) logEvent(tn tone, text string) {
-	d.events = append(d.events, logEvent{at: time.Now().Format("15:04:05"), tone: tn, text: text})
+	now := time.Now()
+	d.events = append(d.events, logEvent{at: now.Format("15:04:05"), tone: tn, text: text})
 	if len(d.events) > maxEvents {
 		d.events = d.events[len(d.events)-maxEvents:]
 	}
+	appendEventLog(now, tn, text)
 }
 
 func (d *DesktopUI) trayStatusLine() string {
@@ -375,6 +402,10 @@ func (d *DesktopUI) ShowWindow() {
 	}
 	win.Show()
 	mygo.App.Focus()
+	// The panel may have been closed for a while: don't show stale facts.
+	if d.hasSnap && !d.busy && time.Since(d.snapAt) > 30*time.Second {
+		d.triggerRefresh()
+	}
 }
 
 func (d *DesktopUI) ToggleWindow() {
@@ -552,8 +583,12 @@ func (d *DesktopUI) navAlert(id string) tone {
 			return toneBad
 		}
 	case pageDiag:
-		if d.lastTest != nil && !d.lastTest.DirectLeakBlocked {
+		switch {
+		case d.lastTest == nil:
+		case d.lastTest.DirectVerified && !d.lastTest.DirectLeakBlocked:
 			return toneBad
+		case !d.lastTest.DirectVerified:
+			return toneWarn
 		}
 	}
 	return toneNeutral
@@ -692,7 +727,14 @@ func (d *DesktopUI) statusTone() (tone, string, string) {
 
 // Async UI triggers
 
+// Every trigger ignores a second request while one is in flight: the tray
+// menu has no disabled state to stop repeated clicks.
+
 func (d *DesktopUI) triggerToggle(enable bool) {
+	if d.busy {
+		d.switchOn = d.snap.Enabled
+		return
+	}
 	d.busy = true
 	d.progress("正在切换保护状态…")
 	customPort, _ := strconv.Atoi(strings.TrimSpace(d.portInput))
@@ -723,6 +765,9 @@ func (d *DesktopUI) triggerToggle(enable bool) {
 }
 
 func (d *DesktopUI) triggerPortSave(port int, auto bool) {
+	if d.busy {
+		return
+	}
 	d.busy = true
 	d.progress("正在检测代理通道…")
 	go func() {
@@ -744,6 +789,9 @@ func (d *DesktopUI) triggerPortSave(port int, auto bool) {
 }
 
 func (d *DesktopUI) triggerRefresh() {
+	if d.busy {
+		return
+	}
 	d.busy = true
 	d.progress("正在刷新网络与出口状态…")
 	go func() {
@@ -759,6 +807,9 @@ func (d *DesktopUI) triggerRefresh() {
 }
 
 func (d *DesktopUI) triggerSelfTest() {
+	if d.busy {
+		return
+	}
 	d.busy, d.testing = true, true
 	d.progress("正在执行防直连自检（不访问 Anthropic）…")
 	start := time.Now()
@@ -772,8 +823,10 @@ func (d *DesktopUI) triggerSelfTest() {
 			d.lastTestAt = time.Now().Format("15:04:05")
 			d.lastTestDuration = time.Since(start)
 			switch {
-			case !res.DirectLeakBlocked:
+			case res.DirectVerified && !res.DirectLeakBlocked:
 				d.report(toneBad, "自检未通过："+res.DirectDetail)
+			case !res.DirectVerified:
+				d.report(toneWarn, "裸连阻断未验证 · "+res.DirectDetail)
 			case res.ProxyPassOK:
 				d.report(toneGood, "自检通过 · 裸连已阻断 · "+res.ProxyDetail)
 			case res.ExitRestricted:
@@ -786,6 +839,9 @@ func (d *DesktopUI) triggerSelfTest() {
 }
 
 func (d *DesktopUI) triggerOpenClaude() {
+	if d.busy {
+		return
+	}
 	d.busy = true
 	d.progress("正在核验代理出口并启动 Claude…")
 	go func() {
@@ -804,6 +860,9 @@ func (d *DesktopUI) triggerOpenClaude() {
 }
 
 func (d *DesktopUI) triggerUninstall() {
+	if d.busy {
+		return
+	}
 	d.busy = true
 	d.progress("正在还原配置…")
 	go func() {

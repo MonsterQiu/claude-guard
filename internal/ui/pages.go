@@ -209,6 +209,19 @@ func (d *DesktopUI) networkPage(c *ui.Context, p palette) {
 				badge(c, p, toneNeutral, "未监听")
 			}
 		})
+		rowSeparator(c, p)
+		row(c, p, "端口协议", func() {
+			switch core.ProxyProtocol(d.snap.ProxyProtocol) {
+			case core.ProtoMixed:
+				badge(c, p, toneGood, "HTTP + SOCKS5")
+			case core.ProtoHTTP:
+				badge(c, p, toneGood, "HTTP")
+			case core.ProtoSOCKS5:
+				badge(c, p, toneWarn, "仅 SOCKS5 · 终端 claude 需 HTTP 端口")
+			default:
+				badge(c, p, toneNeutral, "未识别")
+			}
+		})
 	})
 
 	card(c, p, GlobeSVG, "出口节点", "EXIT NODE", func() {
@@ -410,36 +423,45 @@ func (d *DesktopUI) terminal(c *ui.Context, p palette) {
 				line(termSpan{"# 点击右上角「运行自检」开始", p.termDim})
 			default:
 				res := d.lastTest
-				check := func(n int, name string, ok bool, warn bool, detail string) {
-					status, col := "PASS", termTint(toneGood)
-					if !ok {
-						status, col = "FAIL", termTint(toneBad)
-						if warn {
-							status, col = "WARN", termTint(toneWarn)
-						}
-					}
+				direct, proxy := toneBad, toneWarn
+				switch {
+				case !res.DirectVerified:
+					direct = toneWarn
+				case res.DirectLeakBlocked:
+					direct = toneGood
+				}
+				switch {
+				case res.ProxyPassOK:
+					proxy = toneGood
+				case res.ExitRestricted:
+					proxy = toneBad
+				}
+				status := func(tn tone) string {
+					return map[tone]string{toneGood: "PASS", toneWarn: "WARN", toneBad: "FAIL"}[tn]
+				}
+				check := func(n int, name, label string, tn tone, detail string) {
 					line(termSpan{fmt.Sprintf("[%d/2] ", n), p.termDim}, termSpan{name, p.termText},
-						termSpan{" ········ ", p.termDim}, termSpan{status, col})
+						termSpan{" ········ ", p.termDim}, termSpan{label, termTint(tn)})
 					line(termSpan{"      ↳ ", p.termDim}, termSpan{detail, p.termDim})
 				}
-				check(1, "direct-leak", res.DirectLeakBlocked, false, res.DirectDetail)
-				check(2, "proxy-pass ", res.ProxyPassOK, !res.ExitRestricted, res.ProxyDetail)
+				directLabel := status(direct)
+				if !res.DirectVerified {
+					directLabel = "UNVERIFIED"
+				}
+				check(1, "direct-leak", directLabel, direct, res.DirectDetail)
+				check(2, "proxy-pass ", status(proxy), proxy, res.ProxyDetail)
 
-				passed := 0
-				if res.DirectLeakBlocked {
-					passed++
-				}
-				if res.ProxyPassOK {
-					passed++
-				}
-				sum, col := "✓", termTint(toneGood)
-				if passed < 2 {
-					sum, col = "✗", termTint(toneBad)
-					if res.DirectLeakBlocked && !res.ExitRestricted {
-						sum, col = "!", termTint(toneWarn)
+				passed, worst := 0, toneGood
+				for _, tn := range []tone{direct, proxy} {
+					if tn == toneGood {
+						passed++
+					}
+					if tn > worst {
+						worst = tn
 					}
 				}
-				line(termSpan{fmt.Sprintf("%s %d/2 checks passed · %.2fs", sum, passed, d.lastTestDuration.Seconds()), col})
+				sum := map[tone]string{toneGood: "✓", toneWarn: "!", toneBad: "✗"}[worst]
+				line(termSpan{fmt.Sprintf("%s %d/2 checks passed · %.2fs", sum, passed, d.lastTestDuration.Seconds()), termTint(worst)})
 			}
 			if !d.testing {
 				ui.Box(c).Size(7, 14).Background(prompt.Alpha(0.85)).Margin(2, 0, 0, 0)

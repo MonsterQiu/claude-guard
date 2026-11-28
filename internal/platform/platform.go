@@ -26,9 +26,9 @@ type Adapter interface {
 	FreezeClaudeDesktop() bool
 	ThawClaudeDesktop() bool
 	ExecProtectedClaudeCLI(realClaude string, args []string, proxyPort int, safeTZ string) int
-	LaunchClaudeDesktopSafe(appPath string, proxyPort int, safeTZ string) error
+	LaunchClaudeDesktopSafe(appPath string, proxyPort int, proxyURL string, safeTZ string) error
 	WatchNetworkChanges(ctx context.Context, ch chan<- struct{})
-	TestDirectLeakBlocked(ctx context.Context, proxyPort int) (blocked bool, detail string)
+	TestDirectLeakBlocked(ctx context.Context, proxyPort int) (check core.LeakCheck, detail string)
 }
 
 // NotifyFunc delivers OS desktop notifications when emergency freeze/resume triggers.
@@ -46,6 +46,7 @@ type Controller struct {
 	watchdogRun  bool
 	cancelWatch  context.CancelFunc
 	lastSnapshot core.StatusSnapshot
+	cfg          core.ConfigCache
 }
 
 func NewController(selfExe string, notify NotifyFunc) *Controller {
@@ -188,6 +189,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		KernelLockMode:     lockMode,
 		ProxyPort:          port,
 		ProxyPortOpen:      portOpen,
+		ProxyProtocol:      string(exitInfo.Protocol),
 		AutoPort:           cfg.AutoPort,
 		TunInterface:       tunIface,
 		TunActive:          tunActive,
@@ -227,9 +229,10 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 	cfg := core.LoadConfig()
 	port, portOpen := core.DetectProxyPort(cfg, c.adapter.DetectSystemProxyPort)
 
-	blocked, directDetail := c.adapter.TestDirectLeakBlocked(ctx, port)
+	check, directDetail := c.adapter.TestDirectLeakBlocked(ctx, port)
 	res := core.SelfTestResult{
-		DirectLeakBlocked: blocked,
+		DirectLeakBlocked: check == core.LeakBlocked,
+		DirectVerified:    check != core.LeakUnverified,
 		ProxyPort:         port,
 		DirectDetail:      directDetail,
 	}
@@ -287,7 +290,7 @@ func (c *Controller) OpenClaudeDesktop(ctx context.Context) error {
 		return fmt.Errorf("当前代理节点位于受限高危地区 [%s · %s]，请切换至美/日/新等支持地区后再启动", exitInfo.CountryName, exitInfo.MaskedIP)
 	}
 
-	return c.adapter.LaunchClaudeDesktopSafe(appPath, port, cfg.SafeTimezone)
+	return c.adapter.LaunchClaudeDesktopSafe(appPath, port, core.ProxyURL(port, exitInfo.Protocol), cfg.SafeTimezone)
 }
 
 // RunCLIShim handles `claude` CLI invocations intercepted by ~/.claude-guard/bin/claude.
@@ -330,6 +333,11 @@ func (c *Controller) RunCLIShim(args []string) int {
 
 	if cfg.BlockRestrictedRegions && exitInfo.Restricted {
 		fmt.Fprintf(os.Stderr, "\n⛔ [Claude Guard 地域红线拦截] %s (%s)\n   Anthropic 严禁从中国大陆/香港/澳门等受限地区访问，请切换至美/日/新等支持地区节点！\n\n", exitInfo.Message, exitInfo.MaskedIP)
+		return 78
+	}
+
+	if !exitInfo.Protocol.SupportsHTTP() {
+		fmt.Fprintf(os.Stderr, "\n⛔ [Claude Guard 防直连拦截] 本地端口 127.0.0.1:%d 只支持 SOCKS5，Claude Code 需要 HTTP 代理。\n   请在代理软件中改用 mixed / HTTP 端口，并在 Claude Guard「网络」页手动指定。\n\n", port)
 		return 78
 	}
 
@@ -376,6 +384,16 @@ func (c *Controller) stopWatchdog() {
 	}
 }
 
+// watchdogLoop freezes Claude Desktop the moment its proxy goes away and
+// thaws it once a safe exit is back. It is built to cost almost nothing:
+//
+//   - every 2s it stats the config file (ConfigCache) and asks the kernel
+//     whether Claude Desktop runs (no subprocess); when it does not, that is all;
+//   - while Claude Desktop runs, a tick dials only the last known proxy port;
+//     the full detection (system proxy, TUN, port scan) runs on network
+//     events and at most every 30s (6s while unhealthy);
+//   - network events arrive in bursts (one route change is several messages),
+//     so they are debounced into a single check and status refresh.
 func (c *Controller) watchdogLoop(ctx context.Context) {
 	netEvents := make(chan struct{}, 1)
 	go c.adapter.WatchNetworkChanges(ctx, netEvents)
@@ -383,8 +401,22 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
-	checkNow := func() {
-		cfg := core.LoadConfig()
+	const settle = 400 * time.Millisecond
+	debounce := time.NewTimer(settle)
+	debounce.Stop()
+
+	type netState struct {
+		port    int
+		open    bool
+		tun     bool
+		sysPort int
+		at      time.Time
+		portCfg string // the port settings the detection ran with
+	}
+	var st netState
+
+	checkNow := func(full bool) {
+		cfg := c.cfg.Get()
 		if !cfg.Enabled {
 			return
 		}
@@ -394,13 +426,25 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		c.mu.RUnlock()
 
 		if !currentlyFrozen && !c.adapter.IsClaudeDesktopRunning() {
+			st = netState{} // detect afresh once Claude Desktop starts
 			return
 		}
 
-		port, portOpen := core.DetectProxyPort(cfg, c.adapter.DetectSystemProxyPort)
-		_, tunActive := c.adapter.DetectTunInterface()
-		sysPort := c.adapter.DetectSystemProxyPort()
-		healthy := portOpen && (tunActive || sysPort > 0)
+		healthy := st.open && (st.tun || st.sysPort > 0)
+		stale := 30 * time.Second
+		if !healthy {
+			stale = 6 * time.Second
+		}
+		portCfg := fmt.Sprint(cfg.AutoPort, cfg.CustomPort)
+		if full || st.at.IsZero() || time.Since(st.at) > stale || st.portCfg != portCfg {
+			sysPort := c.adapter.DetectSystemProxyPort()
+			port, open := core.DetectProxyPort(cfg, func() int { return sysPort })
+			_, tun := c.adapter.DetectTunInterface()
+			st = netState{port: port, open: open, tun: tun, sysPort: sysPort, at: time.Now(), portCfg: portCfg}
+		} else {
+			st.open = core.IsLocalPortOpen(st.port, 300*time.Millisecond)
+		}
+		healthy = st.open && (st.tun || st.sysPort > 0)
 
 		if !healthy {
 			if !currentlyFrozen {
@@ -419,7 +463,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 
 		if currentlyFrozen {
 			probeCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
-			exitInfo := core.ProbeExitViaProxy(probeCtx, port)
+			exitInfo := core.ProbeExitViaProxy(probeCtx, st.port)
 			cancel()
 			if exitInfo.Reachable && (!cfg.BlockRestrictedRegions || !exitInfo.Restricted) {
 				c.adapter.ThawClaudeDesktop()
@@ -439,10 +483,12 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-netEvents:
-			checkNow()
+			debounce.Reset(settle)
+		case <-debounce.C:
+			checkNow(true)
 			c.RefreshStatus(ctx)
 		case <-ticker.C:
-			checkNow()
+			checkNow(false)
 		}
 	}
 }
