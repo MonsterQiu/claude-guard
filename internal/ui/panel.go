@@ -20,7 +20,7 @@ import (
 
 const (
 	PanelWidth  = 416
-	PanelHeight = 572
+	PanelHeight = 626
 )
 
 // DesktopUI manages the system tray icon, native context menu, and single-focus control window.
@@ -37,6 +37,7 @@ type DesktopUI struct {
 	switchOn         bool
 	portMode         int // 0 = 自动识别, 1 = 手动指定
 	portInput        string
+	tzMode           string
 	busy             bool
 	feedback         string
 	feedbackLevel    int // 0 = neutral, 1 = success, 2 = danger
@@ -55,16 +56,22 @@ func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
 		switchOn:   cfg.Enabled,
 		portMode:   mode,
 		portInput:  strconv.Itoa(cfg.CustomPort),
+		tzMode:     cfg.TimezoneMode,
 	}
 }
 
 // RenderPreview generates an offscreen @2x Retina image of the control panel for visual verification.
 func RenderPreview(snap core.StatusSnapshot, portMode int, feedback string, level int, dark bool) *image.RGBA {
+	tzm := snap.TimezoneMode
+	if tzm == "" {
+		tzm = core.TimezoneAuto
+	}
 	d := &DesktopUI{
 		snap:          snap,
 		switchOn:      snap.Enabled,
 		portMode:      portMode,
 		portInput:     strconv.Itoa(snap.ProxyPort),
+		tzMode:        tzm,
 		feedback:      feedback,
 		feedbackLevel: level,
 	}
@@ -192,6 +199,9 @@ func (d *DesktopUI) applySnapshot(snap core.StatusSnapshot) {
 	if snap.ProxyPort > 0 && d.portMode == 0 {
 		d.portInput = strconv.Itoa(snap.ProxyPort)
 	}
+	if snap.TimezoneMode != "" {
+		d.tzMode = snap.TimezoneMode
+	}
 	if d.tray != nil {
 		d.tray.SetIcon(TrayIconPNG(snap.Enabled), runtime.GOOS == "darwin")
 		d.tray.SetToolTip(d.trayStatusLine())
@@ -216,12 +226,26 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 	if d.snap.Enabled {
 		toggleLabel = "关闭防直连保护"
 	}
+	var tzItems []*mygo.MenuItem
+	for _, opt := range core.TimezoneOptions {
+		val := opt.Value
+		tzItems = append(tzItems, &mygo.MenuItem{
+			Label:   opt.Label,
+			Type:    mygo.MenuItemRadio,
+			Checked: d.tzMode == val || (d.tzMode == "" && val == core.TimezoneAuto),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				d.triggerTimezoneChange(val)
+			},
+		})
+	}
+
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Label: d.trayStatusLine(), Disabled: true},
 		mygo.Separator(),
 		{Label: toggleLabel, Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.triggerToggle(!d.snap.Enabled)
 		}},
+		{Label: "虚拟时区", Submenu: tzItems},
 		{Label: "安全打开 Claude", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.triggerOpenClaude()
 		}},
@@ -302,6 +326,8 @@ func (d *DesktopUI) View(c *ui.Context) {
 					exitTint = p.red
 				}
 				d.infoRow(c, p, "exit", GlobeSVG, exitTint, "出口地区", d.exitDisplayText(), d.snap.ExitRestricted)
+				rowSeparator(c, p, rowInset)
+				d.timezoneRow(c, p)
 				rowSeparator(c, p, rowInset)
 				d.infoRow(c, p, "tun", NetworkSVG, p.indigo, "虚拟网卡", d.tunDisplayText(), false)
 				rowSeparator(c, p, rowInset)
@@ -479,6 +505,72 @@ func (d *DesktopUI) infoRow(c *ui.Context, p palette, key string, icon *ui.SVG, 
 	})
 }
 
+// timezoneRow renders an Apple System Settings–style pop-up selector for process timezone.
+func (d *DesktopUI) timezoneRow(c *ui.Context, p palette) {
+	settingsRow(c, "tz", ClockSVG, p.purple, "虚拟时区", p, func() {
+		btn := ui.ButtonBase(c).Label("选择虚拟时区").Padding(4, 10, 4, 11).Gap(5).Radius(7).
+			AlignItems(ui.Center).Disabled(d.busy).Cursor(ui.CursorPointer)
+		bg := p.fill
+		if !d.busy {
+			if btn.Pressed() {
+				bg = p.elevatedLo
+			} else if btn.Hovered() {
+				bg = p.elevatedHi
+			}
+		}
+		btn.Background(bg).Children(func() {
+			ui.Text(c, d.timezoneSummaryText()).FontSize(12).TextColor(p.label).SingleLine()
+			ui.Icon(c, UpDownSVG).FontSize(12).TextColor(p.secondary)
+		})
+		if btn.Clicked() {
+			d.popTimezoneMenu()
+		}
+	})
+}
+
+func (d *DesktopUI) timezoneSummaryText() string {
+	mode := d.tzMode
+	if mode == "" {
+		mode = core.TimezoneAuto
+	}
+	if mode == core.TimezoneAuto {
+		if d.snap.EffectiveTimezone != "" {
+			return "自动 · " + d.snap.EffectiveTimezone
+		}
+		return "自动跟随节点"
+	}
+	if mode == core.TimezoneSystem {
+		return "保持系统默认"
+	}
+	return core.TimezoneOptionLabel(mode)
+}
+
+func (d *DesktopUI) popTimezoneMenu() {
+	if d.win == nil || d.win.IsDestroyed() {
+		return
+	}
+	var items []*mygo.MenuItem
+	for _, opt := range core.TimezoneOptions {
+		val := opt.Value
+		sub := ""
+		if val == core.TimezoneAuto && d.snap.EffectiveTimezone != "" {
+			sub = "当前匹配: " + d.snap.EffectiveTimezone
+		} else if val != core.TimezoneAuto && val != core.TimezoneSystem {
+			sub = val
+		}
+		items = append(items, &mygo.MenuItem{
+			Label:    opt.Label,
+			Subtitle: sub,
+			Type:     mygo.MenuItemRadio,
+			Checked:  d.tzMode == val || (d.tzMode == "" && val == core.TimezoneAuto),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				d.triggerTimezoneChange(val)
+			},
+		})
+	}
+	mygo.NewMenu(items).Popup(d.win)
+}
+
 // feedbackBanner shows the latest action result with a status glyph or spinner.
 func (d *DesktopUI) feedbackBanner(c *ui.Context, p palette) {
 	tn := toneNeutral
@@ -636,6 +728,35 @@ func (d *DesktopUI) triggerPortSave(port int, auto bool) {
 				d.feedbackLevel = 1
 			} else {
 				d.feedback = fmt.Sprintf("已锁定本地端口 127.0.0.1:%d", port)
+				d.feedbackLevel = 1
+			}
+		})
+	}()
+}
+
+func (d *DesktopUI) triggerTimezoneChange(mode string) {
+	d.tzMode = mode
+	d.busy = true
+	d.feedback = "正在更新虚拟时区设置…"
+	d.feedbackLevel = 0
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		snap, err := d.ctrl.UpdateTimezoneMode(ctx, mode)
+		d.dispatchUI(func() {
+			d.busy = false
+			d.applySnapshot(snap)
+			if err != nil {
+				d.feedback = "时区保存失败：" + err.Error()
+				d.feedbackLevel = 2
+			} else if mode == core.TimezoneSystem {
+				d.feedback = "已切换为保持电脑系统默认时区"
+				d.feedbackLevel = 0
+			} else if mode == core.TimezoneAuto {
+				d.feedback = fmt.Sprintf("已开启自动匹配节点时区 → %s", snap.EffectiveTimezone)
+				d.feedbackLevel = 1
+			} else {
+				d.feedback = fmt.Sprintf("已固定 Claude 运行时区 → %s", snap.EffectiveTimezone)
 				d.feedbackLevel = 1
 			}
 		})

@@ -136,6 +136,16 @@ func (c *Controller) UpdatePortPreference(ctx context.Context, customPort int, a
 	return c.RefreshStatus(ctx), nil
 }
 
+func (c *Controller) UpdateTimezoneMode(ctx context.Context, mode string) (core.StatusSnapshot, error) {
+	cfg := core.LoadConfig()
+	if mode == "" {
+		mode = core.TimezoneAuto
+	}
+	cfg.TimezoneMode = mode
+	err := core.SaveConfig(cfg)
+	return c.RefreshStatus(ctx), err
+}
+
 func (c *Controller) UninstallAll() error {
 	_, _ = c.Disable(context.Background())
 	_ = c.adapter.UninstallCLIShim()
@@ -180,6 +190,8 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		lockMode = "Windows WFP 动态内核防火墙已焊死 + 急停守护"
 	}
 
+	effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
+
 	snap := core.StatusSnapshot{
 		Version:            core.Version,
 		Platform:           runtime.GOOS,
@@ -195,6 +207,9 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		ExitIPMasked:       exitInfo.MaskedIP,
 		ExitCountry:        exitInfo.CountryCode,
 		ExitCountryName:    exitInfo.CountryName,
+		ExitTimezone:       exitInfo.Timezone,
+		TimezoneMode:       cfg.TimezoneMode,
+		EffectiveTimezone:  effectiveTZ,
 		ExitRestricted:     exitInfo.Restricted,
 		StatusNote:         exitInfo.Message,
 		ClaudeCLIPath:      cliPath,
@@ -249,16 +264,22 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 		return res
 	}
 
+	effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
 	res.ExitCountry = exitInfo.CountryCode
 	res.ExitCountryName = exitInfo.CountryName
 	res.ExitIPMasked = exitInfo.MaskedIP
+	res.EffectiveTimezone = effectiveTZ
 	res.ExitRestricted = exitInfo.Restricted
 	if exitInfo.Restricted {
 		res.ProxyPassOK = false
 		res.ProxyDetail = fmt.Sprintf("已连通但节点位于高危受限区：%s (%s)", exitInfo.CountryName, exitInfo.CountryCode)
 	} else {
 		res.ProxyPassOK = true
-		res.ProxyDetail = fmt.Sprintf("经 127.0.0.1:%d 正常出网 → %s (%s)", port, exitInfo.CountryName, exitInfo.MaskedIP)
+		if effectiveTZ != "" {
+			res.ProxyDetail = fmt.Sprintf("经 127.0.0.1:%d → %s (%s) · 时区 %s", port, exitInfo.CountryName, exitInfo.MaskedIP, effectiveTZ)
+		} else {
+			res.ProxyDetail = fmt.Sprintf("经 127.0.0.1:%d 正常出网 → %s (%s)", port, exitInfo.CountryName, exitInfo.MaskedIP)
+		}
 	}
 	return res
 }
@@ -286,7 +307,8 @@ func (c *Controller) OpenClaudeDesktop(ctx context.Context) error {
 		return fmt.Errorf("当前代理节点位于受限高危地区 [%s · %s]，请切换至美/日/新等支持地区后再启动", exitInfo.CountryName, exitInfo.MaskedIP)
 	}
 
-	return c.adapter.LaunchClaudeDesktopSafe(appPath, port, cfg.SafeTimezone)
+	effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
+	return c.adapter.LaunchClaudeDesktopSafe(appPath, port, effectiveTZ)
 }
 
 // RunCLIShim handles `claude` CLI invocations intercepted by ~/.claude-guard/bin/claude.
@@ -306,7 +328,7 @@ func (c *Controller) RunCLIShim(args []string) int {
 
 	// Fast-path for --version / --help so IDE checks finish in milliseconds without network wait.
 	if len(args) > 0 && (args[0] == "--version" || args[0] == "-v" || args[0] == "--help" || args[0] == "-h") {
-		return c.adapter.ExecProtectedClaudeCLI(realClaude, args, port, cfg.SafeTimezone)
+		return c.adapter.ExecProtectedClaudeCLI(realClaude, args, port, core.ResolveEffectiveTimezone(cfg, core.ExitInfo{}))
 	}
 
 	if !portOpen {
@@ -332,8 +354,13 @@ func (c *Controller) RunCLIShim(args []string) int {
 		return 78
 	}
 
-	fmt.Fprintf(os.Stderr, "🛡️ [Claude Guard] 防直连保护已锁定 · 出口 %s (%s) · 本地通道 http://127.0.0.1:%d\n", exitInfo.CountryCode, exitInfo.MaskedIP, port)
-	return c.adapter.ExecProtectedClaudeCLI(realClaude, args, port, cfg.SafeTimezone)
+	effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
+	tzHint := "系统默认"
+	if effectiveTZ != "" {
+		tzHint = effectiveTZ
+	}
+	fmt.Fprintf(os.Stderr, "🛡️ [Claude Guard] 防直连保护已锁定 · 出口 %s (%s) · 时区 %s · 通道 http://127.0.0.1:%d\n", exitInfo.CountryCode, exitInfo.MaskedIP, tzHint, port)
+	return c.adapter.ExecProtectedClaudeCLI(realClaude, args, port, effectiveTZ)
 }
 
 func (c *Controller) applyKernelFirewall(port int) {

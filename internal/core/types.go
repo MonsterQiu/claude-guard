@@ -1,6 +1,52 @@
 package core
 
-const Version = "1.0.0"
+const Version = "1.1.0"
+
+const (
+	TimezoneAuto   = "auto"
+	TimezoneSystem = "system"
+)
+
+// TimezoneOption defines a selectable timezone mode for the UI and config.
+type TimezoneOption struct {
+	Value string
+	Label string
+}
+
+// TimezoneOptions lists user-selectable timezone presets in display order.
+var TimezoneOptions = []TimezoneOption{
+	{Value: TimezoneAuto, Label: "自动跟随节点"},
+	{Value: "America/Los_Angeles", Label: "美西时间 (Los Angeles)"},
+	{Value: "America/New_York", Label: "美东时间 (New York)"},
+	{Value: "Asia/Tokyo", Label: "日本时间 (Tokyo)"},
+	{Value: "Asia/Singapore", Label: "新加坡时间 (Singapore)"},
+	{Value: "Asia/Taipei", Label: "台北时间 (Taipei)"},
+	{Value: "Europe/London", Label: "英国时间 (London)"},
+	{Value: "Europe/Berlin", Label: "欧洲中部 (Berlin)"},
+	{Value: TimezoneSystem, Label: "保持系统默认"},
+}
+
+// CountryDefaultTimezones maps ISO-3166-1 alpha-2 country codes to standard IANA timezones
+// when the probe source only returns a country code without city-level timezone metadata.
+var CountryDefaultTimezones = map[string]string{
+	"US": "America/Los_Angeles",
+	"CA": "America/Toronto",
+	"JP": "Asia/Tokyo",
+	"SG": "Asia/Singapore",
+	"KR": "Asia/Seoul",
+	"TW": "Asia/Taipei",
+	"GB": "Europe/London",
+	"IE": "Europe/Dublin",
+	"DE": "Europe/Berlin",
+	"FR": "Europe/Paris",
+	"NL": "Europe/Amsterdam",
+	"CH": "Europe/Zurich",
+	"SE": "Europe/Stockholm",
+	"AU": "Australia/Sydney",
+	"NZ": "Pacific/Auckland",
+	"IN": "Asia/Kolkata",
+	"BR": "America/Sao_Paulo",
+}
 
 // RestrictedRegions lists regions blocked or high-risk under Anthropic's regional policy.
 var RestrictedRegions = map[string]string{
@@ -42,7 +88,8 @@ type Config struct {
 	AutoPort               bool   `json:"autoPort"`
 	CustomPort             int    `json:"customPort"`
 	BlockRestrictedRegions bool   `json:"blockRestrictedRegions"`
-	SafeTimezone           string `json:"safeTimezone"`
+	TimezoneMode           string `json:"timezoneMode"`
+	SafeTimezone           string `json:"safeTimezone,omitempty"`
 }
 
 func DefaultConfig() Config {
@@ -51,20 +98,21 @@ func DefaultConfig() Config {
 		AutoPort:               true,
 		CustomPort:             7890,
 		BlockRestrictedRegions: true,
-		SafeTimezone:           "Asia/Singapore",
+		TimezoneMode:           TimezoneAuto,
 	}
 }
 
 // ExitInfo holds the result of a read-only outbound probe via the local proxy port.
 type ExitInfo struct {
-	Reachable       bool   `json:"reachable"`
-	RawIP           string `json:"-"`
-	MaskedIP        string `json:"maskedIp"`
-	CountryCode     string `json:"countryCode"`
-	CountryName     string `json:"countryName"`
-	Restricted      bool   `json:"restricted"`
-	Message         string `json:"message"`
-	LatencyMillis   int64  `json:"latencyMs"`
+	Reachable     bool   `json:"reachable"`
+	RawIP         string `json:"-"`
+	MaskedIP      string `json:"maskedIp"`
+	CountryCode   string `json:"countryCode"`
+	CountryName   string `json:"countryName"`
+	Timezone      string `json:"timezone"`
+	Restricted    bool   `json:"restricted"`
+	Message       string `json:"message"`
+	LatencyMillis int64  `json:"latencyMs"`
 }
 
 // StatusSnapshot represents the full runtime state exposed to Tray, UI, and --json CLI.
@@ -83,6 +131,9 @@ type StatusSnapshot struct {
 	ExitIPMasked       string `json:"exitIpMasked"`
 	ExitCountry        string `json:"exitCountry"`
 	ExitCountryName    string `json:"exitCountryName"`
+	ExitTimezone       string `json:"exitTimezone"`
+	TimezoneMode       string `json:"timezoneMode"`
+	EffectiveTimezone  string `json:"effectiveTimezone"`
 	ExitRestricted     bool   `json:"exitRestricted"`
 	StatusNote         string `json:"statusNote"`
 	ClaudeCLIPath      string `json:"claudeCliPath"`
@@ -101,6 +152,7 @@ type SelfTestResult struct {
 	ExitCountry       string `json:"exitCountry"`
 	ExitCountryName   string `json:"exitCountryName"`
 	ExitIPMasked      string `json:"exitIpMasked"`
+	EffectiveTimezone string `json:"effectiveTimezone"`
 	ExitRestricted    bool   `json:"exitRestricted"`
 	DirectDetail      string `json:"directDetail"`
 	ProxyDetail       string `json:"proxyDetail"`

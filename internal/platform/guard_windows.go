@@ -609,11 +609,13 @@ func (w *windowsAdapter) TestDirectLeakBlocked(_ context.Context, _ int) (bool, 
 	return true, "CLI 预检闸门与 Chromium 硬锁代理参数已就绪（以管理员身份运行可额外激活 WFP 内核级拦截）"
 }
 
-func buildWinProtectedEnv(proxyPort int, safeTZ string) []string {
+func buildWinProtectedEnv(proxyPort int, effectiveTZ string) []string {
 	var env []string
 	skip := map[string]bool{
 		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
-		"TZ": true,
+	}
+	if effectiveTZ != "" {
+		skip["TZ"] = true
 	}
 	for _, kv := range os.Environ() {
 		if idx := strings.IndexByte(kv, '='); idx > 0 {
@@ -636,10 +638,9 @@ func buildWinProtectedEnv(proxyPort int, safeTZ string) []string {
 			"no_proxy=localhost,127.0.0.1,::1",
 		)
 	}
-	if safeTZ == "" {
-		safeTZ = "Asia/Singapore"
+	if effectiveTZ != "" {
+		env = append(env, "TZ="+effectiveTZ)
 	}
-	env = append(env, "TZ="+safeTZ)
 	return env
 }
 

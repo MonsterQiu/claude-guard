@@ -94,6 +94,7 @@ func runCLI(selfExe, sub string, args []string) int {
 	jsonMode := false
 	customPort := 0
 	autoPort := true
+	tzMode := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--json":
@@ -104,12 +105,21 @@ func runCLI(selfExe, sub string, args []string) int {
 				customPort, _ = strconv.Atoi(args[i])
 				autoPort = false
 			}
+		case "--tz":
+			if i+1 < len(args) {
+				i++
+				tzMode = args[i]
+			}
 		}
 	}
 
 	ctrl := platform.NewController(selfExe, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
+
+	if tzMode != "" {
+		_, _ = ctrl.UpdateTimezoneMode(ctx, tzMode)
+	}
 
 	switch sub {
 	case "on":
@@ -181,15 +191,20 @@ func renderPreviewFiles(outDir string) int {
 		ExitIPMasked:       "179.253.*.*",
 		ExitCountry:        "US",
 		ExitCountryName:    "美国",
+		ExitTimezone:       "America/Los_Angeles",
+		TimezoneMode:       core.TimezoneAuto,
+		EffectiveTimezone:  "America/Los_Angeles",
 		ExitRestricted:     false,
 		StatusNote:         "出口地区受支持",
 		ClaudeCLIPath:      "/Users/user/.local/bin/claude",
 		ClaudeAppInstalled: true,
-		UpdatedAt:          "19:18:00",
+		UpdatedAt:          "21:42:00",
 	}
 	snapOff := snapOn
 	snapOff.Enabled = false
 	snapOff.AutoPort = false
+	snapOff.TimezoneMode = "America/New_York"
+	snapOff.EffectiveTimezone = "America/New_York"
 
 	snapBlocked := snapOn
 	snapBlocked.ProxyPortOpen = false

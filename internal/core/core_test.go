@@ -41,6 +41,7 @@ func TestConfigSaveAndLoad(t *testing.T) {
 	cfg.Enabled = true
 	cfg.AutoPort = false
 	cfg.CustomPort = 7897
+	cfg.TimezoneMode = "America/New_York"
 
 	if err := SaveConfig(cfg); err != nil {
 		t.Fatalf("SaveConfig failed: %v", err)
@@ -51,8 +52,36 @@ func TestConfigSaveAndLoad(t *testing.T) {
 	}
 
 	loaded := LoadConfig()
-	if !loaded.Enabled || loaded.AutoPort || loaded.CustomPort != 7897 {
+	if !loaded.Enabled || loaded.AutoPort || loaded.CustomPort != 7897 || loaded.TimezoneMode != "America/New_York" {
 		t.Fatalf("unexpected loaded config: %+v", loaded)
+	}
+}
+
+func TestResolveEffectiveTimezone(t *testing.T) {
+	nyExit := ExitInfo{Reachable: true, CountryCode: "US", Timezone: "America/New_York"}
+	jpNoCity := ExitInfo{Reachable: true, CountryCode: "JP"}
+
+	// 1. Auto mode uses exact ipinfo timezone when available
+	cfg := DefaultConfig()
+	if got := ResolveEffectiveTimezone(cfg, nyExit); got != "America/New_York" {
+		t.Fatalf("expected America/New_York, got %q", got)
+	}
+
+	// 2. Auto mode falls back to country default when city timezone missing
+	if got := ResolveEffectiveTimezone(cfg, jpNoCity); got != "Asia/Tokyo" {
+		t.Fatalf("expected Asia/Tokyo, got %q", got)
+	}
+
+	// 3. Explicit manual preset overrides exit node timezone
+	cfg.TimezoneMode = "Europe/London"
+	if got := ResolveEffectiveTimezone(cfg, nyExit); got != "Europe/London" {
+		t.Fatalf("expected Europe/London, got %q", got)
+	}
+
+	// 4. System mode leaves TZ empty (untouched)
+	cfg.TimezoneMode = TimezoneSystem
+	if got := ResolveEffectiveTimezone(cfg, nyExit); got != "" {
+		t.Fatalf("expected empty TZ for system mode, got %q", got)
 	}
 }
 

@@ -306,23 +306,25 @@ func execPassthrough(realClaude string, args []string) int {
 	return 0
 }
 
-func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, safeTZ string) error {
+func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, effectiveTZ string) error {
 	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
-	if safeTZ == "" {
-		safeTZ = "Asia/Singapore"
-	}
-	cmd := exec.Command("/usr/bin/open",
+	openArgs := []string{
 		"-a", appPath,
-		"--env", "HTTP_PROXY="+proxyURL,
-		"--env", "HTTPS_PROXY="+proxyURL,
-		"--env", "ALL_PROXY="+proxyURL,
+		"--env", "HTTP_PROXY=" + proxyURL,
+		"--env", "HTTPS_PROXY=" + proxyURL,
+		"--env", "ALL_PROXY=" + proxyURL,
 		"--env", "NO_PROXY=localhost,127.0.0.1,::1",
-		"--env", "TZ="+safeTZ,
+	}
+	if effectiveTZ != "" {
+		openArgs = append(openArgs, "--env", "TZ="+effectiveTZ)
+	}
+	openArgs = append(openArgs,
 		"--args",
 		"--proxy-server="+proxyURL,
 		"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost",
 		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 	)
+	cmd := exec.Command("/usr/bin/open", openArgs...)
 	return cmd.Run()
 }
 
@@ -360,14 +362,13 @@ func (d *darwinAdapter) TestDirectLeakBlocked(ctx context.Context, _ int) (bool,
 	return false, "警告：沙盒内直连测试未被阻断"
 }
 
-func buildProtectedEnv(proxyPort int, safeTZ string) []string {
+func buildProtectedEnv(proxyPort int, effectiveTZ string) []string {
 	var env []string
 	skipKeys := map[string]bool{
 		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
 		"http_proxy": true, "https_proxy": true, "all_proxy": true, "no_proxy": true,
 	}
-	needSafeTZ := isMainlandDarwinTZ()
-	if needSafeTZ {
+	if effectiveTZ != "" {
 		skipKeys["TZ"] = true
 	}
 
@@ -393,26 +394,10 @@ func buildProtectedEnv(proxyPort int, safeTZ string) []string {
 			"no_proxy=localhost,127.0.0.1,::1",
 		)
 	}
-	if needSafeTZ {
-		if safeTZ == "" {
-			safeTZ = "Asia/Singapore"
-		}
-		env = append(env, "TZ="+safeTZ)
+	if effectiveTZ != "" {
+		env = append(env, "TZ="+effectiveTZ)
 	}
 	return env
-}
-
-func isMainlandDarwinTZ() bool {
-	target, err := os.Readlink("/etc/localtime")
-	if err != nil {
-		return false
-	}
-	for _, m := range []string{"Asia/Shanghai", "Asia/Chongqing", "Asia/Harbin", "Asia/Urumqi", "PRC"} {
-		if strings.HasSuffix(target, m) {
-			return true
-		}
-	}
-	return false
 }
 
 func copyExecutable(src, dst string) error {

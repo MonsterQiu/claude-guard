@@ -27,6 +27,8 @@ var (
 	PlugSVG     = glyph(`<path d="M9 2.5v5"/><path d="M15 2.5v5"/><path d="M6.5 7.5h11v3.2a5.5 5.5 0 0 1-11 0z"/><path d="M12 16.2v5.3"/>`)
 	LinkSVG     = glyph(`<path d="M10 13.5a4.6 4.6 0 0 0 6.9.5l2.8-2.8a4.6 4.6 0 0 0-6.5-6.5L11.6 6.3"/><path d="M14 10.5a4.6 4.6 0 0 0-6.9-.5l-2.8 2.8a4.6 4.6 0 0 0 6.5 6.5l1.6-1.6"/>`)
 	GlobeSVG    = glyph(`<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.4 2.5 3.6 5.5 3.6 9s-1.2 6.5-3.6 9c-2.4-2.5-3.6-5.5-3.6-9S9.6 5.5 12 3z"/>`)
+	ClockSVG    = glyph(`<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/>`)
+	UpDownSVG   = glyph(`<path d="m8.2 9.2 3.8-3.8 3.8 3.8"/><path d="m15.8 14.8-3.8 3.8-3.8-3.8"/>`)
 	NetworkSVG  = glyph(`<rect x="9" y="2.5" width="6" height="5.5" rx="1.2"/><rect x="2.5" y="16" width="6" height="5.5" rx="1.2"/><rect x="15.5" y="16" width="6" height="5.5" rx="1.2"/><path d="M12 8v4"/><path d="M5.5 16v-2.5a1.5 1.5 0 0 1 1.5-1.5h10a1.5 1.5 0 0 1 1.5 1.5V16"/>`)
 	TerminalSVG = glyph(`<path d="m5 7.5 4.5 4.5L5 16.5"/><path d="M12.5 17h6.5"/>`)
 

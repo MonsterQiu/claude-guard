@@ -106,7 +106,62 @@ func IsRestrictedCountry(cc string) (bool, string) {
 	return false, ""
 }
 
-// ProbeExitViaProxy queries non-Anthropic public trace endpoints strictly through 127.0.0.1:port.
+// DefaultTimezoneForCountry returns a canonical IANA timezone for a given ISO country code.
+func DefaultTimezoneForCountry(cc string) string {
+	cc = strings.ToUpper(strings.TrimSpace(cc))
+	if tz, ok := CountryDefaultTimezones[cc]; ok {
+		return tz
+	}
+	return "America/Los_Angeles"
+}
+
+// ResolveEffectiveTimezone computes the exact IANA timezone to inject into Claude processes.
+// Returns "" when TimezoneMode == TimezoneSystem (leave OS default untouched).
+func ResolveEffectiveTimezone(cfg Config, exit ExitInfo) string {
+	mode := strings.TrimSpace(cfg.TimezoneMode)
+	if mode == TimezoneSystem {
+		return ""
+	}
+	if mode != "" && mode != TimezoneAuto {
+		return mode
+	}
+	// Auto-match exit node
+	if exit.Reachable && !exit.Restricted {
+		if tz := strings.TrimSpace(exit.Timezone); tz != "" && !isMainlandTimezoneName(tz) {
+			return tz
+		}
+		if exit.CountryCode != "" {
+			return DefaultTimezoneForCountry(exit.CountryCode)
+		}
+	}
+	return "America/Los_Angeles"
+}
+
+func isMainlandTimezoneName(tz string) bool {
+	switch strings.TrimSpace(tz) {
+	case "Asia/Shanghai", "Asia/Chongqing", "Asia/Harbin", "Asia/Urumqi", "PRC":
+		return true
+	default:
+		return false
+	}
+}
+
+// TimezoneOptionLabel returns the UI label for a configured TimezoneMode.
+func TimezoneOptionLabel(mode string) string {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		mode = TimezoneAuto
+	}
+	for _, opt := range TimezoneOptions {
+		if opt.Value == mode {
+			return opt.Label
+		}
+	}
+	return mode
+}
+
+// ProbeExitViaProxy queries non-Anthropic public endpoints strictly through 127.0.0.1:port.
+// Prefers ipinfo.io/json for exact city-level IANA timezone, with Cloudflare trace fallback.
 func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 	if !IsLocalPortOpen(port, 300*time.Millisecond) {
 		return ExitInfo{
@@ -123,28 +178,51 @@ func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 	transport := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DisableKeepAlives:     true,
-		TLSHandshakeTimeout:   3200 * time.Millisecond,
-		ResponseHeaderTimeout: 3500 * time.Millisecond,
+		TLSHandshakeTimeout:   2800 * time.Millisecond,
+		ResponseHeaderTimeout: 3000 * time.Millisecond,
 	}
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   4200 * time.Millisecond,
+		Timeout:   3600 * time.Millisecond,
 	}
 	defer transport.CloseIdleConnections()
 
 	start := time.Now()
-	traceEndpoints := []string{
+
+	// 1. Try ipinfo.io/json first to capture exact city-level IANA timezone (e.g. America/Los_Angeles vs America/New_York)
+	ipinfoCtx, cancelIpinfo := context.WithTimeout(ctx, 2600*time.Millisecond)
+	req, err := http.NewRequestWithContext(ipinfoCtx, http.MethodGet, "https://ipinfo.io/json", nil)
+	if err == nil {
+		req.Header.Set("User-Agent", "curl/8.7.1")
+		if resp, err := client.Do(req); err == nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var parsed struct {
+					IP       string `json:"ip"`
+					Country  string `json:"country"`
+					Timezone string `json:"timezone"`
+				}
+				if json.Unmarshal(body, &parsed) == nil && parsed.IP != "" {
+					cancelIpinfo()
+					return buildExitInfo(parsed.IP, parsed.Country, parsed.Timezone, time.Since(start))
+				}
+			}
+		}
+	}
+	cancelIpinfo()
+
+	// 2. Fallback to Cloudflare cdn-cgi/trace + country-to-timezone mapping
+	for _, ep := range []string{
 		"https://www.cloudflare.com/cdn-cgi/trace",
 		"https://1.1.1.1/cdn-cgi/trace",
-	}
-
-	for _, ep := range traceEndpoints {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep, nil)
+	} {
+		tReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ep, nil)
 		if err != nil {
 			continue
 		}
-		req.Header.Set("User-Agent", "curl/8.7.1")
-		resp, err := client.Do(req)
+		tReq.Header.Set("User-Agent", "curl/8.7.1")
+		resp, err := client.Do(tReq)
 		if err != nil {
 			continue
 		}
@@ -153,26 +231,7 @@ func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 		if resp.StatusCode == http.StatusOK {
 			ip, cc := parseCdnCgiTrace(string(body))
 			if ip != "" {
-				return buildExitInfo(ip, cc, time.Since(start))
-			}
-		}
-	}
-
-	// Fallback to ipinfo.io/json
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://ipinfo.io/json", nil)
-	if err == nil {
-		req.Header.Set("User-Agent", "curl/8.7.1")
-		if resp, err := client.Do(req); err == nil {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				var parsed struct {
-					IP      string `json:"ip"`
-					Country string `json:"country"`
-				}
-				if json.Unmarshal(body, &parsed) == nil && parsed.IP != "" {
-					return buildExitInfo(parsed.IP, parsed.Country, time.Since(start))
-				}
+				return buildExitInfo(ip, cc, DefaultTimezoneForCountry(cc), time.Since(start))
 			}
 		}
 	}
@@ -183,9 +242,13 @@ func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 	}
 }
 
-func buildExitInfo(ip, cc string, elapsed time.Duration) ExitInfo {
+func buildExitInfo(ip, cc, tz string, elapsed time.Duration) ExitInfo {
 	cc = strings.ToUpper(strings.TrimSpace(cc))
+	tz = strings.TrimSpace(tz)
 	restricted, restName := IsRestrictedCountry(cc)
+	if tz == "" && cc != "" && !restricted {
+		tz = DefaultTimezoneForCountry(cc)
+	}
 	cName := CountryDisplayName(cc)
 	msg := "出口地区受支持"
 	if restricted {
@@ -197,6 +260,7 @@ func buildExitInfo(ip, cc string, elapsed time.Duration) ExitInfo {
 		MaskedIP:      MaskIP(ip),
 		CountryCode:   cc,
 		CountryName:   cName,
+		Timezone:      tz,
 		Restricted:    restricted,
 		Message:       msg,
 		LatencyMillis: elapsed.Milliseconds(),
