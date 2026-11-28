@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	PanelWidth  = 408
-	PanelHeight = 488
+	PanelWidth  = 416
+	PanelHeight = 572
 )
 
 // DesktopUI manages the system tray icon, native context menu, and single-focus control window.
@@ -59,7 +59,7 @@ func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
 }
 
 // RenderPreview generates an offscreen @2x Retina image of the control panel for visual verification.
-func RenderPreview(snap core.StatusSnapshot, portMode int, feedback string, level int) *image.RGBA {
+func RenderPreview(snap core.StatusSnapshot, portMode int, feedback string, level int, dark bool) *image.RGBA {
 	d := &DesktopUI{
 		snap:          snap,
 		switchOn:      snap.Enabled,
@@ -68,7 +68,14 @@ func RenderPreview(snap core.StatusSnapshot, portMode int, feedback string, leve
 		feedback:      feedback,
 		feedbackLevel: level,
 	}
-	return ui.Render(d.View, PanelWidth, PanelHeight, 2.0)
+	view := d.View
+	if dark {
+		view = func(c *ui.Context) {
+			c.SetTheme(ui.DarkTheme())
+			d.View(c)
+		}
+	}
+	return ui.Render(view, PanelWidth, PanelHeight, 2.0)
 }
 
 func (d *DesktopUI) Ready() {
@@ -133,7 +140,7 @@ func (d *DesktopUI) ensureWindow() *mygo.Window {
 	if d.win != nil && !d.win.IsDestroyed() {
 		return d.win
 	}
-	win := mygo.NewWindow(mygo.WindowOptions{
+	opts := mygo.WindowOptions{
 		Title:             "Claude Guard",
 		Width:             PanelWidth,
 		Height:            PanelHeight,
@@ -142,7 +149,14 @@ func (d *DesktopUI) ensureWindow() *mygo.Window {
 		DisableMaximize:   true,
 		DisableFullScreen: true,
 		Content:           ui.View(d.View),
-	})
+	}
+	if runtime.GOOS == "darwin" {
+		// Unified, full-height content as modern macOS utilities: the view draws its
+		// own title row beside the traffic lights (see titleBar).
+		opts.TitleBarStyle = mygo.TitleBarHidden
+		opts.TrafficLightPosition = &mygo.Point{X: 16, Y: 16}
+	}
+	win := mygo.NewWindow(opts)
 	_ = win.SetIcon(AppIconPNG(256))
 	win.OnClosed(func() {
 		d.win = nil
@@ -247,11 +261,14 @@ func (d *DesktopUI) MarkQuitting() {
 	d.quitting = true
 }
 
-// View renders the restrained single-focus utility panel.
+// View renders the Apple-style single-focus utility panel: a hero card with the
+// master switch, inset-grouped settings lists, a feedback banner and capsule actions.
 func (d *DesktopUI) View(c *ui.Context) {
-	t, canvasBg, cardBg := d.tunedPalette(*c.Theme())
+	base := *c.Theme()
+	p := applePalette(base.Dark)
+	t := p.theme(base)
 	c.SetTheme(&t)
-	c.Root().Background(canvasBg)
+	c.Root().Background(p.canvas)
 
 	if c.Shortcut(ui.Cmd, ui.KeyW) || c.Shortcut(0, ui.KeyEscape) {
 		d.closeWindowToTray()
@@ -269,134 +286,57 @@ func (d *DesktopUI) View(c *ui.Context) {
 		d.triggerUninstall()
 	}
 
-	ui.Column(c).Fill().Padding(18, 20, 14, 20).Children(func() {
-		// Top section stack
-		ui.Column(c).Gap(12).Children(func() {
-			// 1. Header bar
-			ui.Row(c).AlignItems(ui.Center).Gap(9).Children(func() {
-				icon := ShieldOffSVG
-				iconCol := t.TextMuted
-				if d.snap.Enabled {
-					icon = ShieldSVG
-					iconCol = t.Success
+	ui.Column(c).Fill().Children(func() {
+		d.titleBar(c, p)
+
+		ui.Column(c).Grow(1).Padding(2, 16, 12, 16).Children(func() {
+			d.heroCard(c, p)
+
+			sectionHeader(c, p, "代理通道")
+			d.proxyGroup(c, p)
+
+			sectionHeader(c, p, "网络环境")
+			groupCard(c, p).Children(func() {
+				exitTint := p.blue
+				if d.snap.ExitRestricted {
+					exitTint = p.red
 				}
-				ui.Icon(c, icon).FontSize(19).TextColor(iconCol)
-				ui.Text(c, "Claude Guard").FontSize(15).Bold().Grow(1)
-
-				dotCol, badgeText := d.statusPillColors(t)
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(4, 10).Radius(6).
-					Background(cardBg).Border(1, t.Border).Children(func() {
-					ui.Box(c).Size(7, 7).Radius(4).Background(dotCol)
-					ui.Text(c, badgeText).FontSize(11.5).TextColor(t.Text)
-				})
+				d.infoRow(c, p, "exit", GlobeSVG, exitTint, "出口地区", d.exitDisplayText(), d.snap.ExitRestricted)
+				rowSeparator(c, p, rowInset)
+				d.infoRow(c, p, "tun", NetworkSVG, p.indigo, "虚拟网卡", d.tunDisplayText(), false)
+				rowSeparator(c, p, rowInset)
+				d.infoRow(c, p, "cli", TerminalSVG, p.gray, "终端 CLI", d.cliDisplayText(), false)
 			})
 
-			// 2. Primary Focus Card: Master Anti-Leak Switch
-			ui.Column(c).Padding(14, 16).Gap(6).Radius(10).
-				Background(cardBg).Border(1, t.Border).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(12).Children(func() {
-					ui.Column(c).Grow(1).Gap(3).Children(func() {
-						ui.Text(c, "防直连保护").FontSize(14).Bold()
-						ui.Text(c, d.primarySubtitle()).FontSize(12).TextColor(d.subtitleColor(t)).SingleLine()
-					})
-					if ui.Switch(c, &d.switchOn).Disabled(d.busy).Label("防直连保护").Changed() {
-						d.triggerToggle(d.switchOn)
-					}
-				})
-			})
-
-			// 3. Connection & Environment Facts Card
-			ui.Column(c).Padding(12, 16).Gap(10).Radius(10).
-				Background(cardBg).Border(1, t.Border).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c, "代理端口").FontSize(12).TextColor(t.TextMuted).Grow(1)
-					if ui.Segmented(c, &d.portMode, "自动识别", "手动指定").FontSize(11.5).Changed() {
-						if d.portMode == 0 {
-							d.triggerPortSave(0, true)
-						}
-					}
-				})
-
-				if d.portMode == 1 {
-					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-						ui.Text(c, "127.0.0.1 :").FontSize(12).TextColor(t.TextMuted)
-						sub := ui.TextInput(c, &d.portInput).Grow(1).FontSize(12).Placeholder("例如 7890").Label("本地代理端口")
-						saveClicked := ui.Button(c, "应用").FontSize(12).Disabled(d.busy).Clicked()
-						if saveClicked || sub.Submitted() {
-							if p, err := strconv.Atoi(strings.TrimSpace(d.portInput)); err == nil && p > 0 && p <= 65535 {
-								d.triggerPortSave(p, false)
-							} else {
-								d.feedback = "端口号需在 1 ~ 65535 之间"
-								d.feedbackLevel = 2
-							}
-						}
-					})
-				} else {
-					portLabel := "未检测到监听端口"
-					if d.snap.ProxyPortOpen && d.snap.ProxyPort > 0 {
-						portLabel = fmt.Sprintf("127.0.0.1:%d (正常监听)", d.snap.ProxyPort)
-					}
-					d.kvRow(c, t, "当前通道", portLabel, !d.snap.ProxyPortOpen && d.snap.Enabled)
-				}
-
-				ui.Divider(c)
-				d.kvRow(c, t, "出口地区", d.exitDisplayText(), d.snap.ExitRestricted)
-				d.kvRow(c, t, "虚拟网卡", d.tunDisplayText(), false)
-				d.kvRow(c, t, "终端 CLI", d.cliDisplayText(), false)
-			})
-
-			// 4. Concise Status / Self-Test Strip
 			if d.feedback != "" {
-				stripBg := cardBg
-				stripBorder := t.Border
-				fbCol := t.TextMuted
-				if d.feedbackLevel == 1 {
-					stripBg = ui.RGBA(22, 163, 74, 0.07)
-					stripBorder = ui.RGBA(22, 163, 74, 0.25)
-					fbCol = t.Success
-				} else if d.feedbackLevel == 2 {
-					stripBg = ui.RGBA(220, 38, 38, 0.07)
-					stripBorder = ui.RGBA(220, 38, 38, 0.25)
-					fbCol = t.Danger
-				}
-				ui.Row(c).Padding(8, 12).Radius(8).Background(stripBg).Border(1, stripBorder).Children(func() {
-					ui.Text(c, d.feedback).FontSize(11.5).TextColor(fbCol).Grow(1)
-				})
+				d.feedbackBanner(c, p)
 			}
-		})
 
-		// Unconditional flexible spacer keeps action bar & footer pinned steadily at the bottom
-		ui.Spacer(c)
+			// Flexible spacer keeps the action bar & footer pinned to the bottom.
+			ui.Spacer(c)
 
-		// Bottom Actions & Quiet Footer
-		ui.Column(c).Gap(10).Children(func() {
-			ui.Row(c).Gap(8).Children(func() {
-				if ui.Button(c, "刷新状态").Background(cardBg).Disabled(d.busy).Clicked() {
+			ui.Row(c).Gap(8).Padding(14, 0, 0, 0).Children(func() {
+				if capsuleButton(c, p, buttonPlain, RefreshSVG, "刷新状态", d.busy).Clicked() {
 					d.triggerRefresh()
 				}
-				if ui.Button(c, "防漏自检").Background(cardBg).Disabled(d.busy).Clicked() {
+				if capsuleButton(c, p, buttonPlain, PulseSVG, "防漏自检", d.busy).Clicked() {
 					d.triggerSelfTest()
 				}
-				ui.Spacer(c)
-				if ui.PrimaryButton(c, "安全打开 Claude").Disabled(d.busy).Clicked() {
+				if capsuleButton(c, p, buttonPrimary, LaunchSVG, "安全打开 Claude", d.busy).Grow(1).Clicked() {
 					d.triggerOpenClaude()
 				}
 			})
 
-			ui.Divider(c)
-			ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
-				if ui.ButtonBase(c).Padding(2, 4).Radius(4).Children(func() {
-					ui.Text(c, "还原并卸载").FontSize(11).TextColor(t.TextMuted)
-				}).Clicked() {
+			ui.Row(c).AlignItems(ui.Center).Gap(4).Padding(12, 0, 0, 0).Children(func() {
+				if textLink(c, "还原并卸载", p.secondary, p.redText) {
 					d.confirmUninstall = true
 				}
 				ui.Spacer(c)
 				if d.snap.UpdatedAt != "" {
-					ui.Text(c, "更新于 "+d.snap.UpdatedAt).FontSize(11).TextColor(t.TextMuted)
+					ui.Text(c, "更新于 "+d.snap.UpdatedAt).FontSize(11.5).TextColor(p.tertiary).SingleLine()
 				}
-				if ui.ButtonBase(c).Padding(2, 4).Radius(4).Children(func() {
-					ui.Text(c, "退出").FontSize(11).TextColor(t.TextMuted)
-				}).Clicked() {
+				ui.Spacer(c)
+				if textLink(c, "退出", p.secondary, p.label) {
 					d.quitting = true
 					mygo.App.Quit()
 				}
@@ -405,93 +345,210 @@ func (d *DesktopUI) View(c *ui.Context) {
 	})
 }
 
-func (d *DesktopUI) kvRow(c *ui.Context, t ui.Theme, k, v string, warn bool) {
-	valCol := t.Text
-	if warn {
-		valCol = t.Danger
+// rowInset aligns row separators with the labels, past the icon tiles.
+const rowInset = 14 + 26 + 11
+
+// titleBar draws the unified title bar. On macOS the window's own title bar is
+// hidden and this row sits beside the traffic lights and drags the window.
+func (d *DesktopUI) titleBar(c *ui.Context, p palette) {
+	bar := c.TitleBar()
+	height := bar.Height
+	if height < 40 {
+		height = 40
 	}
-	ui.Row(c).AlignItems(ui.Center).Gap(12).Children(func() {
-		ui.Text(c, k).FontSize(12).TextColor(t.TextMuted)
+	left := float32(18)
+	if bar.Left > 0 {
+		left = bar.Left + 12
+	}
+	ui.Row(c).Height(height).Padding(0, 18+bar.Right, 0, left).AlignItems(ui.Center).Gap(8).DragWindow().Children(func() {
+		ui.Text(c, "Claude Guard").FontSize(13).FontWeight(semibold).TextColor(p.label).SingleLine()
 		ui.Spacer(c)
-		ui.Text(c, v).FontSize(12).TextColor(valCol).SingleLine()
+		d.statusCapsule(c, p)
 	})
 }
 
-func (d *DesktopUI) tunedPalette(base ui.Theme) (t ui.Theme, canvasBg ui.Color, cardBg ui.Color) {
-	t = base
-	t.Radius = 8
-	t.FontSize = 12.5
-	if t.Dark {
-		canvasBg = ui.RGB(20, 20, 23)
-		cardBg = ui.RGB(28, 28, 32)
-		t.Background = ui.RGB(28, 28, 32)
-		t.Surface = ui.RGB(38, 38, 44)
-		t.SurfaceHover = ui.RGB(48, 48, 55)
-		t.SurfacePressed = ui.RGB(56, 56, 64)
-		t.Border = ui.RGB(56, 56, 62)
-		t.Text = ui.RGB(242, 242, 244)
-		t.TextMuted = ui.RGB(154, 154, 164)
-		t.Accent = ui.RGB(37, 99, 235)
-		t.AccentHover = ui.RGB(59, 130, 246)
-		t.AccentPressed = ui.RGB(29, 78, 216)
-		t.AccentText = ui.RGB(255, 255, 255)
-		t.Success = ui.RGB(34, 197, 94)
-		t.Danger = ui.RGB(239, 68, 68)
-	} else {
-		canvasBg = ui.RGB(245, 245, 247)
-		cardBg = ui.RGB(255, 255, 255)
-		// Keep t.Background = #ffffff and t.Surface = #f2f2f5 so Segmented & TextInput render crisp recessed tracks
-		t.Background = ui.RGB(255, 255, 255)
-		t.Surface = ui.RGB(242, 242, 245)
-		t.SurfaceHover = ui.RGB(232, 232, 237)
-		t.SurfacePressed = ui.RGB(222, 222, 228)
-		t.Border = ui.RGB(226, 226, 231)
-		t.Text = ui.RGB(24, 24, 27)
-		t.TextMuted = ui.RGB(113, 113, 122)
-		t.Accent = ui.RGB(37, 99, 235)
-		t.AccentHover = ui.RGB(29, 78, 216)
-		t.AccentPressed = ui.RGB(30, 64, 175)
-		t.AccentText = ui.RGB(255, 255, 255)
-		t.Success = ui.RGB(22, 163, 74)
-		t.Danger = ui.RGB(220, 38, 38)
-	}
-	return t, canvasBg, cardBg
+// statusCapsule is a tinted pill with a status dot, as iOS status badges.
+func (d *DesktopUI) statusCapsule(c *ui.Context, p palette) {
+	tn, text := d.statusTone()
+	base, fg := p.tint(tn)
+	pill := ui.Row(c).Key("status-pill").AlignItems(ui.Center).Gap(6).Padding(3, 10, 3, 8).Radius(999)
+	bg := pill.AnimateColor("bg", base.Alpha(0.14), colorEase)
+	pill.Background(bg).Children(func() {
+		dot := ui.Box(c).Size(6, 6).Radius(3)
+		dot.Background(dot.AnimateColor("dot", base, colorEase))
+		ui.Text(c, text).FontSize(11.5).FontWeight(500).TextColor(fg).SingleLine()
+	})
 }
 
-func (d *DesktopUI) statusPillColors(t ui.Theme) (ui.Color, string) {
+// heroCard is the System Settings–style header: a large lit icon tile, title,
+// state description and the master switch.
+func (d *DesktopUI) heroCard(c *ui.Context, p palette) {
+	tn, _ := d.statusTone()
+	base, _ := p.tint(tn)
+	icon := ShieldOffSVG
+	switch tn {
+	case toneGood:
+		icon = ShieldSVG
+	case toneWarn, toneBad:
+		icon = ShieldAlertSVG
+	}
+
+	groupCard(c, p).Padding(14, 14, 14, 14).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(12).Children(func() {
+			iconTile(c, "hero-tile", icon, base, 48, 12, 27)
+			ui.Column(c).Grow(1).Shrink(1).Gap(3).Children(func() {
+				ui.Text(c, "防直连保护").FontSize(15).FontWeight(semibold).TextColor(p.label).SingleLine()
+				ui.Text(c, d.primarySubtitle()).FontSize(12).LineHeight(1.35).TextColor(d.subtitleColor(p)).MaxLines(2)
+			})
+			if appleSwitch(c, p, &d.switchOn, "防直连保护", d.busy).Changed() {
+				d.triggerToggle(d.switchOn)
+			}
+		})
+	})
+}
+
+// proxyGroup holds the port-detection mode and the live proxy channel.
+func (d *DesktopUI) proxyGroup(c *ui.Context, p palette) {
+	groupCard(c, p).Children(func() {
+		settingsRow(c, "port-mode", PlugSVG, p.blue, "端口识别", p, func() {
+			if appleSegmented(c, p, &d.portMode, "端口识别方式", "自动识别", "手动指定") {
+				if d.portMode == 0 {
+					d.triggerPortSave(0, true)
+				}
+			}
+		})
+		rowSeparator(c, p, rowInset)
+
+		if d.portMode == 1 {
+			settingsRow(c, "channel", LinkSVG, p.teal, "本地端口", p, func() {
+				ui.Text(c, "127.0.0.1 :").FontSize(12.5).TextColor(p.secondary).SingleLine()
+				field := ui.TextInput(c, &d.portInput).Width(78).FontSize(12.5).Padding(4, 10).Radius(7).
+					Background(p.fill).Border(1, p.fill).Placeholder("7890").Label("本地代理端口")
+				apply := ui.ButtonBase(c).Label("应用").Padding(4, 12).Radius(999).Disabled(d.busy).Cursor(ui.CursorPointer)
+				applyBg := p.blue.Alpha(0.12)
+				if apply.Pressed() {
+					applyBg = p.blue.Alpha(0.24)
+				} else if apply.Hovered() {
+					applyBg = p.blue.Alpha(0.18)
+				}
+				apply.Background(applyBg).Children(func() {
+					ui.Text(c, "应用").FontSize(12.5).FontWeight(semibold).TextColor(p.blue).SingleLine()
+				})
+				if apply.Clicked() || field.Submitted() {
+					if port, err := strconv.Atoi(strings.TrimSpace(d.portInput)); err == nil && port > 0 && port <= 65535 {
+						d.triggerPortSave(port, false)
+					} else {
+						d.feedback = "端口号需在 1 ~ 65535 之间"
+						d.feedbackLevel = 2
+					}
+				}
+			})
+		} else {
+			portLabel := "未检测到监听端口"
+			if d.snap.ProxyPortOpen && d.snap.ProxyPort > 0 {
+				portLabel = fmt.Sprintf("127.0.0.1:%d · 正常监听", d.snap.ProxyPort)
+			}
+			warn := !d.snap.ProxyPortOpen && d.snap.Enabled
+			tint := p.teal
+			if warn {
+				tint = p.red
+			}
+			d.infoRow(c, p, "channel", LinkSVG, tint, "当前通道", portLabel, warn)
+		}
+	})
+}
+
+// settingsRow lays out a grouped-list row: icon tile, label and trailing content.
+func settingsRow(c *ui.Context, key string, icon *ui.SVG, tint ui.Color, label string, p palette, trailing func()) {
+	ui.Row(c).MinHeight(44).Padding(7, 14).AlignItems(ui.Center).Gap(11).Children(func() {
+		iconTile(c, key, icon, tint, 26, 7, 15)
+		ui.Text(c, label).FontSize(13).TextColor(p.label).SingleLine().Shrink(0)
+		ui.Spacer(c)
+		trailing()
+	})
+}
+
+// infoRow is a read-only row whose value sits right-aligned in secondary text.
+func (d *DesktopUI) infoRow(c *ui.Context, p palette, key string, icon *ui.SVG, tint ui.Color, label, value string, warn bool) {
+	valCol := p.secondary
+	if warn {
+		valCol = p.redText
+	}
+	settingsRow(c, key, icon, tint, label, p, func() {
+		ui.Text(c, value).FontSize(12.5).TextColor(valCol).SingleLine().Shrink(1).TextAlign(ui.End)
+	})
+}
+
+// feedbackBanner shows the latest action result with a status glyph or spinner.
+func (d *DesktopUI) feedbackBanner(c *ui.Context, p palette) {
+	tn := toneNeutral
+	icon := InfoSVG
+	switch d.feedbackLevel {
+	case 1:
+		tn, icon = toneGood, CheckSVG
+	case 2:
+		tn, icon = toneBad, WarnSVG
+	}
+	base, fg := p.tint(tn)
+	bg := base.Alpha(0.12)
+	if tn == toneNeutral {
+		bg, fg = p.card, p.secondary
+	}
+	text := strings.TrimSpace(strings.TrimPrefix(d.feedback, "✓"))
+
+	banner := ui.Row(c).Key("feedback").AlignItems(ui.Center).Gap(8).Padding(9, 12).Radius(10).Margin(12, 0, 0, 0)
+	banner.Background(banner.AnimateColor("bg", bg, colorEase))
+	if tn == toneNeutral {
+		banner.Border(0.5, p.cardEdge)
+	}
+	if len([]rune(text)) > 40 {
+		banner.Tooltip(text)
+	}
+	banner.Children(func() {
+		if d.busy {
+			ui.Spinner(c).TextColor(p.secondary).Size(14, 14)
+		} else {
+			ui.Icon(c, icon).FontSize(15).TextColor(fg)
+		}
+		ui.Text(c, text).FontSize(12).FontWeight(500).LineHeight(1.35).TextColor(fg).Grow(1).Shrink(1).MaxLines(2)
+	})
+}
+
+// statusTone summarizes protection state for the hero tile and status capsule.
+func (d *DesktopUI) statusTone() (tone, string) {
 	if !d.snap.Enabled {
-		return t.TextMuted, "未启用"
+		return toneNeutral, "未启用"
 	}
 	if d.snap.ClaudeAppFrozen {
-		return t.Danger, "急停保护中"
+		return toneBad, "急停保护中"
 	}
 	if !d.snap.ProxyPortOpen || !d.snap.ExitReachable || d.snap.ExitRestricted {
-		return t.Danger, "已阻断风险连接"
+		return toneWarn, "已阻断风险连接"
 	}
-	return t.Success, "防直连已生效"
+	return toneGood, "防直连已生效"
 }
 
 func (d *DesktopUI) primarySubtitle() string {
 	if !d.snap.Enabled {
-		return "关闭状态 · Claude 终端与桌面端按系统默认直通"
+		return "已关闭 · Claude 终端与桌面端按默认直通"
 	}
 	if !d.snap.ProxyPortOpen {
 		return "代理未运行 · 已自动阻断 Claude 联网防泄漏"
 	}
 	if d.snap.ExitRestricted {
-		return fmt.Sprintf("受限出口 (%s) · 已阻止启动 Claude", d.snap.ExitCountryName)
+		return fmt.Sprintf("受限出口（%s）· 已阻止启动 Claude", d.snap.ExitCountryName)
 	}
 	if d.snap.ExitReachable {
-		return "代理断开时自动阻断连接，防止回退国内宽带直连"
+		return "代理断开即自动阻断，杜绝回退宽带直连"
 	}
 	return d.snap.StatusNote
 }
 
-func (d *DesktopUI) subtitleColor(t ui.Theme) ui.Color {
+func (d *DesktopUI) subtitleColor(p palette) ui.Color {
 	if d.snap.Enabled && (!d.snap.ProxyPortOpen || d.snap.ExitRestricted) {
-		return t.Danger
+		return p.orangeText
 	}
-	return t.TextMuted
+	return p.secondary
 }
 
 func (d *DesktopUI) exitDisplayText() string {
@@ -501,12 +558,12 @@ func (d *DesktopUI) exitDisplayText() string {
 	if !d.snap.ExitReachable {
 		return "不可达"
 	}
-	return fmt.Sprintf("%s (%s)", d.snap.ExitCountryName, d.snap.ExitIPMasked)
+	return fmt.Sprintf("%s · %s", d.snap.ExitCountryName, d.snap.ExitIPMasked)
 }
 
 func (d *DesktopUI) tunDisplayText() string {
 	if d.snap.TunActive && d.snap.TunInterface != "" {
-		return d.snap.TunInterface + " (已接管默认路由)"
+		return d.snap.TunInterface + " · 已接管默认路由"
 	}
 	if d.snap.ProxyPortOpen {
 		return "仅本地代理端口"
@@ -521,7 +578,7 @@ func (d *DesktopUI) cliDisplayText() string {
 	if d.snap.Enabled {
 		return "已挂载防直连沙盒"
 	}
-	return "已安装 (当前直通)"
+	return "已安装 · 当前直通"
 }
 
 // Async UI triggers

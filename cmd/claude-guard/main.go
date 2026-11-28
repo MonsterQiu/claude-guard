@@ -187,17 +187,35 @@ func renderPreviewFiles(outDir string) int {
 		ClaudeAppInstalled: true,
 		UpdatedAt:          "19:18:00",
 	}
-	if err := savePNG(outDir+"/panel_on.png", uiapp.RenderPreview(snapOn, 0, "✓ 裸连已阻断 · 经 127.0.0.1:7890 正常出网 → 美国 (179.253.*.*)", 1)); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-
 	snapOff := snapOn
 	snapOff.Enabled = false
 	snapOff.AutoPort = false
-	if err := savePNG(outDir+"/panel_off_manual.png", uiapp.RenderPreview(snapOff, 1, "代理未运行或已手动指定端口", 0)); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+
+	snapBlocked := snapOn
+	snapBlocked.ProxyPortOpen = false
+	snapBlocked.ExitReachable = false
+	snapBlocked.TunActive = false
+
+	previews := []struct {
+		name     string
+		snap     core.StatusSnapshot
+		portMode int
+		feedback string
+		level    int
+		dark     bool
+	}{
+		{"panel_on", snapOn, 0, "✓ 裸连已阻断 · 经 127.0.0.1:7890 正常出网 → 美国 (179.253.*.*)", 1, false},
+		{"panel_off_manual", snapOff, 1, "代理未运行或已手动指定端口", 0, false},
+		{"panel_blocked", snapBlocked, 0, "已阻止启动：未检测到本地代理端口", 2, false},
+		{"panel_on_dark", snapOn, 0, "✓ 裸连已阻断 · 经 127.0.0.1:7890 正常出网 → 美国 (179.253.*.*)", 1, true},
+		{"panel_off_dark", snapOff, 1, "", 0, true},
+	}
+	for _, p := range previews {
+		img := uiapp.RenderPreview(p.snap, p.portMode, p.feedback, p.level, p.dark)
+		if err := savePNG(outDir+"/"+p.name+".png", img); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 	}
 	return 0
 }
