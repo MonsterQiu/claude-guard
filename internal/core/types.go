@@ -84,6 +84,7 @@ type StatusSnapshot struct {
 	ExitCountry        string `json:"exitCountry"`
 	ExitCountryName    string `json:"exitCountryName"`
 	ExitRestricted     bool   `json:"exitRestricted"`
+	ExitLatencyMs      int64  `json:"exitLatencyMs"`
 	StatusNote         string `json:"statusNote"`
 	ClaudeCLIPath      string `json:"claudeCliPath"`
 	ClaudeAppPath      string `json:"claudeAppPath"`

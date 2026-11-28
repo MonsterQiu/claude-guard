@@ -182,9 +182,13 @@ func renderPreviewFiles(outDir string) int {
 		ExitCountry:        "US",
 		ExitCountryName:    "美国",
 		ExitRestricted:     false,
+		ExitLatencyMs:      128,
 		StatusNote:         "出口地区受支持",
 		ClaudeCLIPath:      "/Users/user/.local/bin/claude",
+		ClaudeAppPath:      "/Applications/Claude.app",
 		ClaudeAppInstalled: true,
+		ClaudeAppRunning:   true,
+		KernelLockMode:     "macOS Seatbelt 内核级防直连 + 路由断连急停",
 		UpdatedAt:          "19:18:00",
 	}
 	snapOff := snapOn
@@ -196,23 +200,38 @@ func renderPreviewFiles(outDir string) int {
 	snapBlocked.ExitReachable = false
 	snapBlocked.TunActive = false
 
+	test := &core.SelfTestResult{
+		DirectLeakBlocked: true,
+		ProxyPassOK:       true,
+		ProxyPort:         7890,
+		DirectDetail:      "裸连 1.1.1.1:443 已被 Seatbelt 拦截 (operation not permitted)",
+		ProxyDetail:       "经 127.0.0.1:7890 正常出网 → 美国 (179.253.*.*)",
+	}
+	events := [][3]string{
+		{"19:12:04", "ok", "已开启防直连保护，所有终端即刻生效"},
+		{"19:14:37", "warn", "本地代理端口已断开，已阻断 Claude 联网"},
+		{"19:14:41", "ok", "本地代理端口已恢复监听 (127.0.0.1:7890)"},
+		{"19:16:02", "", "已关闭防直连保护，恢复默认直通"},
+		{"19:18:00", "ok", "自检通过 · 裸连已阻断 · 经 127.0.0.1:7890 正常出网 → 美国 (179.253.*.*)"},
+	}
+	okMsg := "自检通过 · 裸连已阻断 · 经 127.0.0.1:7890 正常出网 → 美国 (179.253.*.*)"
+
 	previews := []struct {
-		name     string
-		snap     core.StatusSnapshot
-		portMode int
-		feedback string
-		level    int
-		dark     bool
+		name string
+		pv   uiapp.Preview
 	}{
-		{"panel_on", snapOn, 0, "✓ 裸连已阻断 · 经 127.0.0.1:7890 正常出网 → 美国 (179.253.*.*)", 1, false},
-		{"panel_off_manual", snapOff, 1, "代理未运行或已手动指定端口", 0, false},
-		{"panel_blocked", snapBlocked, 0, "已阻止启动：未检测到本地代理端口", 2, false},
-		{"panel_on_dark", snapOn, 0, "✓ 裸连已阻断 · 经 127.0.0.1:7890 正常出网 → 美国 (179.253.*.*)", 1, true},
-		{"panel_off_dark", snapOff, 1, "", 0, true},
+		{"overview", uiapp.Preview{Snap: snapOn, Page: "overview", Feedback: okMsg, Tone: 1, Events: events}},
+		{"overview_dark", uiapp.Preview{Snap: snapOn, Page: "overview", Feedback: okMsg, Tone: 1, Events: events, Dark: true}},
+		{"overview_blocked", uiapp.Preview{Snap: snapBlocked, Page: "overview", Feedback: "已阻止启动：未检测到运行中的代理软件", Tone: 3, Events: events}},
+		{"network", uiapp.Preview{Snap: snapOn, Page: "network", Events: events}},
+		{"network_manual_dark", uiapp.Preview{Snap: snapOff, Page: "network", PortMode: 1, Dark: true}},
+		{"guard", uiapp.Preview{Snap: snapOn, Page: "guard", Events: events}},
+		{"diagnostics", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Feedback: okMsg, Tone: 1, Test: test, Events: events}},
+		{"diagnostics_dark", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Test: test, Events: events, Dark: true}},
+		{"system", uiapp.Preview{Snap: snapOn, Page: "system"}},
 	}
 	for _, p := range previews {
-		img := uiapp.RenderPreview(p.snap, p.portMode, p.feedback, p.level, p.dark)
-		if err := savePNG(outDir+"/"+p.name+".png", img); err != nil {
+		if err := savePNG(outDir+"/"+p.name+".png", uiapp.RenderPreview(p.pv)); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}

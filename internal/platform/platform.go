@@ -196,6 +196,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		ExitCountry:        exitInfo.CountryCode,
 		ExitCountryName:    exitInfo.CountryName,
 		ExitRestricted:     exitInfo.Restricted,
+		ExitLatencyMs:      exitInfo.LatencyMillis,
 		StatusNote:         exitInfo.Message,
 		ClaudeCLIPath:      cliPath,
 		ClaudeAppPath:      appPath,
