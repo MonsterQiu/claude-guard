@@ -1,0 +1,319 @@
+package core
+
+import (
+	"fmt"
+	"net"
+	"regexp"
+	"runtime"
+	"strings"
+	"unicode/utf8"
+)
+
+var (
+	reDiagCGToken    = regexp.MustCompile(`(?i)\bcg1://[^\s,;'"` + "`" + `)\]]+`)
+	reDiagSealed     = regexp.MustCompile(`(?i)\benc1:[^\s,;'"` + "`" + `)\]]+`)
+	reDiagSchemeAuth = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@`)
+	reDiagBareAuth   = regexp.MustCompile(`([^\s/@:]+:[^\s/@]+)@([a-zA-Z0-9.\[\]:-]+)`)
+	reDiagAuthHeader = regexp.MustCompile(`(?i)(proxy-authorization|authorization)\s*:\s*(basic|bearer)\s+[^\s,;)\]]+`)
+	reDiagKVSecret   = regexp.MustCompile(`(?i)\b(password|passwd|pwd|pass|secret|token|api[_-]?key)\s*([=:])\s*([^\s,;'"` + "`" + `)\]]+)`)
+	reDiagIPv4       = regexp.MustCompile(`\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b`)
+	reDiagIPv6Cand   = regexp.MustCompile(`[0-9a-fA-F:]{2,}`)
+)
+
+// FormatSupportDiagReport builds a concise 8–12 line redacted plain-text diagnostic summary
+// suitable for copying directly into customer support chats without leaking raw IPs or credentials.
+func FormatSupportDiagReport(snap StatusSnapshot, purity *PurityResult, recentEvents []string) string {
+	ver := strings.TrimSpace(snap.Version)
+	if ver == "" {
+		ver = Version
+	}
+	ver = strings.TrimPrefix(ver, "v")
+
+	osName := strings.TrimSpace(snap.Platform)
+	if osName == "" {
+		osName = runtime.GOOS
+	}
+	osArch := fmt.Sprintf("%s/%s", osName, runtime.GOARCH)
+
+	updated := strings.TrimSpace(snap.UpdatedAt)
+	if updated == "" {
+		updated = "-"
+	}
+
+	guardState := "未开启"
+	if snap.Enabled {
+		guardState = "已开启"
+	}
+	wdState := "未运行"
+	if snap.WatchdogActive {
+		wdState = "运行中"
+	}
+	appState := "未运行"
+	if !snap.ClaudeAppInstalled && !snap.ClaudeAppRunning {
+		appState = "未安装"
+	} else if snap.ClaudeAppFrozen {
+		appState = "已急停冻结"
+	} else if snap.ClaudeAppRunning {
+		appState = "运行中"
+	}
+
+	modeLabel := "本地代理"
+	if snap.ChannelMode == ChannelUpstream {
+		upSum := strings.TrimSpace(snap.UpstreamSummary)
+		if upSum == "" {
+			upSum = "未配置节点"
+		}
+		dial := strings.TrimSpace(snap.UpstreamDialMode)
+		if dial == "" {
+			dial = DialAuto
+		}
+		modeLabel = fmt.Sprintf("专属IP (%s, 拨号=%s)", SanitizeDiagText(upSum), dial)
+	}
+
+	proto := strings.TrimSpace(snap.ProxyProtocol)
+	if proto == "" {
+		proto = "auto"
+	}
+	portState := "未连通"
+	if snap.ProxyPortOpen {
+		portState = "已监听"
+	}
+	proxyDesc := "未分配"
+	if snap.ProxyPort > 0 {
+		proxyDesc = fmt.Sprintf(":%d (%s/%s)", snap.ProxyPort, proto, portState)
+	}
+
+	relayDesc := "关闭"
+	if snap.RelayActive && snap.RelayPort > 0 {
+		relayDesc = fmt.Sprintf(":%d", snap.RelayPort)
+	}
+	chainDesc := "直连/无"
+	if snap.LocalChainPort > 0 {
+		chainDesc = fmt.Sprintf(":%d", snap.LocalChainPort)
+	}
+
+	tunDesc := "未启用"
+	if snap.TunActive {
+		if iface := strings.TrimSpace(snap.TunInterface); iface != "" {
+			tunDesc = fmt.Sprintf("已启用(%s)", iface)
+		} else {
+			tunDesc = "已启用"
+		}
+	} else if iface := strings.TrimSpace(snap.TunInterface); iface != "" {
+		tunDesc = fmt.Sprintf("常规网卡(%s)", iface)
+	}
+
+	lockDesc := strings.TrimSpace(snap.KernelLockMode)
+	if lockDesc == "" {
+		lockDesc = "默认代理守护"
+	}
+
+	var exitLine string
+	if !snap.ExitReachable && strings.TrimSpace(snap.ExitCountry) == "" && strings.TrimSpace(snap.ExitIPMasked) == "" {
+		note := strings.TrimSpace(snap.StatusNote)
+		if note == "" {
+			note = "出口不可达"
+		}
+		exitLine = fmt.Sprintf("出口特征: 不可达 · 备注=%s", SanitizeDiagText(note))
+	} else {
+		maskedIP := sanitizeMaskedIPField(snap.ExitIPMasked)
+		cCode := strings.ToUpper(strings.TrimSpace(snap.ExitCountry))
+		if cCode == "" {
+			cCode = "--"
+		}
+		cName := strings.TrimSpace(snap.ExitCountryName)
+		if cName == "" {
+			cName = CountryDisplayName(cCode)
+		}
+		nodeLabel := strings.TrimSpace(snap.ExitNodeLabel)
+		if nodeLabel == "" {
+			if snap.ExitNodeType == "hosting" {
+				nodeLabel = "机房节点"
+			} else if snap.ExitNodeType == "isp" {
+				nodeLabel = "ISP 住宅"
+			} else {
+				nodeLabel = "未分类"
+			}
+		}
+		restFlag := "正常"
+		if snap.ExitRestricted {
+			restFlag = "受限高危"
+		}
+		exitLine = fmt.Sprintf("出口特征: %s(%s) · IP=%s · 类型=%s · 延迟=%dms · 状态=%s",
+			cName, cCode, maskedIP, nodeLabel, snap.ExitLatencyMs, restFlag)
+	}
+
+	tzMode := strings.TrimSpace(snap.TimezoneMode)
+	if tzMode == "" {
+		tzMode = TimezoneAuto
+	}
+	effTZ := strings.TrimSpace(snap.EffectiveTimezone)
+	if effTZ == "" {
+		effTZ = "系统默认"
+	}
+	localeLabel := "关闭"
+	if snap.LocaleAlign {
+		localeLabel = "开启"
+	}
+
+	lines := make([]string, 0, 12)
+	lines = append(lines,
+		fmt.Sprintf("Claude Guard 诊断摘要 (v%s · %s · %s)", ver, osArch, updated),
+		fmt.Sprintf("防护状态: %s · 看门狗=%s · 桌面端=%s", guardState, wdState, appState),
+		fmt.Sprintf("通道模式: %s", modeLabel),
+		fmt.Sprintf("端口链路: 代理=%s · 中转=%s · 前置链=%s", proxyDesc, relayDesc, chainDesc),
+		fmt.Sprintf("网络环境: TUN=%s · 内核锁=%s", tunDesc, lockDesc),
+		exitLine,
+		fmt.Sprintf("时区对齐: 生效=%s (策略=%s) · 语言对齐=%s", effTZ, tzMode, localeLabel),
+	)
+
+	if purity != nil && (purity.Checked || strings.TrimSpace(purity.Summary) != "" || strings.TrimSpace(purity.Grade) != "") {
+		if sum := strings.TrimSpace(purity.Summary); sum != "" {
+			lines = append(lines, fmt.Sprintf("纯净评级: %s", SanitizeDiagText(sum)))
+		} else {
+			lines = append(lines, fmt.Sprintf("纯净评级: %s (%d/100) · 抖动=%dms",
+				SanitizeDiagText(purity.Grade), purity.Score, purity.JitterMs))
+		}
+	}
+
+	var cleanEvents []string
+	for _, ev := range recentEvents {
+		s := SanitizeDiagText(ev)
+		if s == "" {
+			continue
+		}
+		cleanEvents = append(cleanEvents, truncateRunes(s, 120))
+		if len(cleanEvents) == 3 {
+			break
+		}
+	}
+
+	if len(cleanEvents) == 0 {
+		if last := SanitizeDiagText(snap.LastEventSummary); last != "" {
+			lines = append(lines, fmt.Sprintf("近期事件: %s", truncateRunes(last, 120)))
+		} else {
+			lines = append(lines, "近期事件: 暂无拦截或异常记录")
+		}
+	} else {
+		for i, ev := range cleanEvents {
+			lines = append(lines, fmt.Sprintf("事件[%d]: %s", i+1, ev))
+		}
+	}
+
+	// Ensure at least 8 lines even when purity is nil and there is only 1 event line (7 base + 1 = 8).
+	for i := range lines {
+		lines[i] = SanitizeDiagText(lines[i])
+	}
+	return strings.Join(lines, "\n")
+}
+
+// SanitizeDiagText scrubs raw IPv4/IPv6 addresses, proxy lines containing credentials,
+// URL userinfo, cg1:// activation codes, enc1: sealed blobs, and key-value secrets.
+func SanitizeDiagText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+
+	// 1. Scrub activation tokens, sealed blobs, and HTTP auth headers first
+	s = reDiagCGToken.ReplaceAllString(s, "cg1://[REDACTED]")
+	s = reDiagSealed.ReplaceAllString(s, "enc1:[REDACTED]")
+	s = reDiagAuthHeader.ReplaceAllString(s, "${1}: ${2} [REDACTED]")
+
+	// 2. Scrub any proxy delivery token (host:port:user:pass, [ipv6]:port:user:pass, or scheme/bare auth@host:port)
+	// before generic @ regexes so passwords containing '@' are wiped in full.
+	fields := strings.Fields(s)
+	for i, tok := range fields {
+		lead, coreTok, trail := trimOuterPunct(tok)
+		if coreTok == "" {
+			continue
+		}
+		if u, err := ParseProxyLine(coreTok); err == nil && (u.Username != "" || u.Password != "") {
+			host := u.Host
+			if ip := net.ParseIP(host); ip != nil {
+				host = maskAnyIP(ip)
+			}
+			fields[i] = fmt.Sprintf("%s%s:%d:[REDACTED]%s", lead, host, u.Port, trail)
+		}
+	}
+	s = strings.Join(fields, " ")
+
+	// 3. Scrub any remaining URL userinfo (e.g. non-proxy schemes or URLs without explicit port) and key=secret pairs
+	s = reDiagSchemeAuth.ReplaceAllString(s, "${1}[REDACTED]@")
+	s = reDiagBareAuth.ReplaceAllString(s, "[REDACTED]@${2}")
+	s = reDiagKVSecret.ReplaceAllString(s, "${1}${2}[REDACTED]")
+
+	// 3. Mask any remaining raw IPv4 addresses
+	s = reDiagIPv4.ReplaceAllStringFunc(s, func(m string) string {
+		ip := net.ParseIP(m)
+		if ip == nil || ip.To4() == nil {
+			return m
+		}
+		return maskAnyIP(ip)
+	})
+
+	// 4. Mask any remaining raw IPv6 addresses (without false-positiving on HH:MM:SS timestamps)
+	s = reDiagIPv6Cand.ReplaceAllStringFunc(s, func(m string) string {
+		if strings.Count(m, ":") < 2 || strings.Contains(m, "*") {
+			return m
+		}
+		ip := net.ParseIP(m)
+		if ip == nil || ip.To4() != nil {
+			return m
+		}
+		return maskAnyIP(ip)
+	})
+
+	return s
+}
+
+func sanitizeMaskedIPField(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "未知"
+	}
+	if strings.Contains(v, "*") {
+		return SanitizeDiagText(v)
+	}
+	if ip := net.ParseIP(v); ip != nil {
+		return maskAnyIP(ip)
+	}
+	return SanitizeDiagText(v)
+}
+
+func maskAnyIP(ip net.IP) string {
+	if ip.IsLoopback() {
+		if ip.To4() != nil {
+			return "loopback"
+		}
+		return "loopback6"
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return MaskIP(v4.String())
+	}
+	return MaskIP(ip.String())
+}
+
+func trimOuterPunct(tok string) (lead, mid, trail string) {
+	const cut = "()<>\"'`,;"
+	start := 0
+	for start < len(tok) && strings.IndexByte(cut, tok[start]) >= 0 {
+		start++
+	}
+	end := len(tok)
+	for end > start && strings.IndexByte(cut, tok[end-1]) >= 0 {
+		end--
+	}
+	return tok[:start], tok[start:end], tok[end:]
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:maxRunes-1]) + "…"
+}
