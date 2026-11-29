@@ -1,41 +1,44 @@
 # Claude Guard Desktop (`Go + MyGo`)
 
-仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude` 及 VS Code / Cursor / Windsurf 内置 Claude Code 插件）** 生效的一体化防直连泄漏与专属静态 IP 守护工具，支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
-基于 `Go 1.27 + egoist/mygo` 原生 GPU 视图与系统托盘构建（`CGO_ENABLED=0`，无 WebView 进程；后台守护靠系统网络事件驱动，绝不修改系统全局代理或路由，与本地梯子零冲突）。
+仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude` 及 VS Code / Cursor / Windsurf 内置 Claude Code 插件）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.3.0`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
+基于 `Go 1.27 + egoist/mygo` 原生 GPU 视图与系统托盘构建（`CGO_ENABLED=0`，无 WebView 进程；后台守护由系统网络事件驱动，不修改系统全局代理或路由，与本机代理工具零冲突）。
 
 ---
 
-## 一、核心能力
+## 一、核心能力（v1.3.0）
 
-1. **双通道零冲突架构（复用本地代理 / 内置专属静态 IP）**
-   - **专属静态 IP 模式**：支持一键粘贴 `host:port:账号:密码`、`socks5://`、`http(s)://` 等任意格式静态住宅/ISP 代理，由内置本地隔离回环中转（`127.0.0.1:17890+`）单独供给 Claude，不改系统代理、不开虚拟网卡，不影响电脑其他软件。
-   - **智能防冲突拨号**：检测到本机开有小火箭 / Clash / v2rayN 时自动借道前置穿墙（哪怕本地梯子正挂着香港节点，Claude 依然从专属美/日纯净 IP 落地出网）；本机无任何代理软件时自动无缝直连中转专线 IP。
-   - **复用本地代理模式**：并发探测本地代理端口（支持识别 HTTP / SOCKS5 / Mixed 协议）与默认路由 TUN 状态。
-2. **全链路防直连与误切节点急停**
-   - **启动前红线拦截**：未连通道或节点落入 **中国大陆 / 香港 / 澳门 / 俄罗斯** 等受限地区时直接拦截启动。
-   - **运行中途急停与自动恢复**：代理断开或中途误切到香港等受限节点时，毫秒级冻结桌面端发包（macOS `Seatbelt` + `SIGSTOP` / Windows 动态 `WFP` + `NtSuspendProcess`），切回合规出口自动解冻。
-   - **桌面端裸开自动接管 + 编辑器插件同步保护**：从 Dock/桌面直接裸开 `Claude` 时自动重启注入防漏锁；自动同步保护 VS Code / Cursor / Windsurf 的 `claudeCode.claudeProcessWrapper`。
-3. **进程级虚拟时区与环境对齐 + 诚实三态四合一体检**
-   - 支持 **自动跟随节点城市时区**、手动指定固定时区或保持系统默认，并支持 `en_US.UTF-8` 进程语言变量对齐（不影响中文对话）。
-   - 诊断页内置三态（`PASS` / `UNVERIFIED` / `FAIL`）防漏演练：**IPv4 裸连内核拒绝验证 + IPv6 旁路阻断验证 + ISP 住宅/机房识别 + `claude.ai` 分流一致性校验**。
+1. **双通道零冲突架构 + 主备静态 IP 自动容灾**
+   - **专属静态 IP 模式**：支持粘贴 `gate.isp.example:10002:<账号>:<密码>` 等格式静态住宅/ISP 节点或 `cg1://` 加密激活码，由本地隔离回环中转（`127.0.0.1:17890+`）单独供给 Claude，不改系统代理、不开虚拟网卡。
+   - **主备节点自动故障切换（Failover）**：支持同时配置主用与备用静态 IP，主节点异常时自动无缝切至备用节点，主节点恢复后自动回切。
+   - **智能防冲突拨号**：本机运行 Clash / Shadowrocket / v2rayN 时可自动借道前置穿墙并从专属美/日纯净静态 IP 落地；无本地代理时自动直连上游专线；亦支持直接复用本地代理端口（识别 HTTP / SOCKS5 / Mixed 协议与默认路由 TUN）。
+2. **Claude 专属域名锁与流量计量 + 凭证加密保护**
+   - **Claude 域名白名单锁（防跑流量）**：启用后本地中转仅放行 `claude.ai`、`anthropic.com`、登录鉴权与连通探测等 Claude 生态必需域名，拦截无关流量，并持久化统计今日流量、累计流量与拦截请求数。
+   - **`cg1://` 加密激活码与落盘密文保护**：支持 `AES-256-GCM` 加密的 `cg1://` 激活码签发与导入；预置节点凭证在本地配置文件中以 `enc1:` 密文存储（`sealedSecret`），界面不回显真实上游主机与密码。
+   - **到期提醒与远程订阅续期**：支持配置到期日期（`YYYY-MM-DD`，临期/到期状态提示）与 HTTPS 远程订阅地址一键拉取更新节点。
+3. **多账号独立分身（Isolated Profiles）**
+   - 支持创建多个互不干扰的 Claude 桌面端分身，每个分身拥有独立的本地用户数据目录、独立时区策略，并可单独绑定专属静态 IP 或 `cg1://` 激活码，启动前自动校验出口合规性。
+4. **全链路防直连急停 + 五合一纯净度自检与脱敏诊断单**
+   - **启动前红线拦截与运行中途急停**：未连通道或出口落入 **中国大陆 / 香港 / 澳门 / 俄罗斯** 等受限地区时直接拦截启动；运行中途断连或误切受限节点时毫秒级冻结桌面端发包（macOS `Seatbelt` + `SIGSTOP` / Windows 动态 `WFP` + `NtSuspendProcess`），恢复合规后自动解冻；同步接管 Dock 裸开与编辑器插件包装器。
+   - **虚拟时区对齐 + 五合一体检**：支持自动跟随出口城市时区与 `en_US.UTF-8` 进程语言对齐；内置 `[1/5]` IPv4 裸连阻断、`[2/5]` IPv6 旁路阻断、`[3/5]` 代理出口核验、`[4/5]` `claude.ai` 分流一致性及 `[5/5]` **IP 纯净度与原生/广播住宅评级**（0–100 分与抖动评估），支持一键复制不含真实 IP 与密钥的**脱敏诊断单**。
 
 ---
 
 ## 二、界面结构
 
-控制面板采用「侧边导航 + 页面 + 底部状态栏」结构（`⌘1`–`⌘5` / `Ctrl+1`–`Ctrl+5` 切换页面，`⌘R` 刷新）：
+控制面板采用「侧边导航 + 页面 + 底部状态栏」结构（`⌘1`–`⌘6` / `Ctrl+1`–`Ctrl+6` 切换页面，`⌘R` 刷新）：
 
 | 分组 | 页面 | 内容 |
 | --- | --- | --- |
-| MONITOR | 概览 | 防护状态与总开关、连接通道 / 出口 / 网卡与时区 / 终端与插件指标、最近活动 |
-| MONITOR | 网络 | 本地代理 / 专属静态 IP 通道切换与弹窗配置、出口 ASN 属性 / 延迟、进程虚拟时区与英文指纹 |
-| DEFENSE | 防护 | 防护引擎与开机自启、终端 CLI 与编辑器插件绑定、桌面端裸开接管、防护机制说明 |
-| DEFENSE | 诊断 | 终端风格的四合一三态防漏自检输出、持久化事件日志 |
-| SYSTEM | 系统 | 版本 / 平台 / 配置目录 / 生效时区、受限地区清单、还原卸载与退出 |
+| MONITOR | 概览 (`⌘1`) | 防护状态与总开关、连接通道 / 出口 / 今日与累计流量 / 到期状态、最近活动 |
+| MONITOR | 网络 (`⌘2`) | 本地代理 / 专属静态 IP 切换、`cg1://` 激活码与主备节点配置、Claude 域名锁与远程订阅刷新、虚拟时区 |
+| DEFENSE | 分身 (`⌘3`) | 多账号独立 Claude 桌面端分身列表、新建分身（独立目录 / 时区 / 专属节点）、一键独立启动 |
+| DEFENSE | 防护 (`⌘4`) | 防护引擎与开机自启、终端 CLI 与编辑器插件绑定、桌面端裸开接管、防护机制说明 |
+| DEFENSE | 诊断 (`⌘5`) | 五合一三态防漏与 IP 纯净度评级终端输出、一键复制脱敏诊断单、持久化事件日志 |
+| SYSTEM | 系统 (`⌘6`) | 版本 / 平台 / 配置目录 / 生效时区、受限地区清单、还原卸载与退出 |
 
 ---
 
-## 三、开发、双端打包与「带专属 IP 发货」命令
+## 三、开发、双端打包与预置节点分发命令
 
 ```zsh
 cd /Users/camus/projects/claude-guard-desktop
@@ -43,11 +46,26 @@ cd /Users/camus/projects/claude-guard-desktop
 # 1. 运行全量测试
 go test ./...
 
-# 2. 构建标准双端安装包（输出至 dist/ClaudeGuard-macOS-Universal.zip 与 ClaudeGuard-Windows-x64.zip）
+# 2. 构建标准双端安装包（输出 macOS .dmg + .zip 与 Windows .zip）
 ./scripts/package.sh
+# 产物：
+#   dist/ClaudeGuard-macOS-Universal.dmg
+#   dist/ClaudeGuard-macOS-Universal.zip
+#   dist/ClaudeGuard-Windows-x64.zip
 
-# 3. 预置静态 IP 打包分发（买家解压双击即自动开启保护并连入该 IP，密码界面全程掩码隐藏）
+# 3. 预置静态 IP 打包分发（同时生成 .dmg / .zip 安装包并输出配套 cg1:// 激活码）
 chmod +x ./scripts/bundle-ip.sh
-./scripts/bundle-ip.sh "gate.isp.example:10002:<账号>:<密码>" --label "美西原生ISP"
-# 产物位于 dist/bundle/ClaudeGuard-macOS-Universal.zip 与 dist/bundle/ClaudeGuard-Windows-x64.zip
+./scripts/bundle-ip.sh "gate.isp.example:10002:<账号>:<密码>" \
+  --backup-proxy "198.51.100.10:10002:<账号>:<密码>" \
+  --label "美西原生ISP" \
+  --expires 2026-12-31 \
+  --sub-url "https://sub.isp.example/api/v1/token"
+# 产物位于 dist/bundle/ClaudeGuard-macOS-Universal.dmg、ClaudeGuard-macOS-Universal.zip、ClaudeGuard-Windows-x64.zip
+
+# 4. 单独签发或导入 cg1:// 加密激活码
+./dist/claude-guard-darwin-arm64 gen-token \
+  --proxy "gate.isp.example:10002:<账号>:<密码>" \
+  --label "美西原生ISP" \
+  --expires 2026-12-31
+./dist/claude-guard-darwin-arm64 import-token "cg1://..."
 ```

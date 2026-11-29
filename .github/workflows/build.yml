@@ -25,5 +25,6 @@ jobs:
         with:
           name: claude-guard-packages
           path: |
+            dist/ClaudeGuard-macOS-Universal.dmg
             dist/ClaudeGuard-macOS-Universal.zip
             dist/ClaudeGuard-Windows-x64.zip
