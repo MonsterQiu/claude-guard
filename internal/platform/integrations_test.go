@@ -39,8 +39,15 @@ func TestSyncIDEWrapperSettingsPreservesJSONAndJSONC(t *testing.T) {
 		t.Fatalf("JSONC comment or wrapper lost: %s", string(cursorAfter))
 	}
 
-	SyncIDEWrapperSettings(false, wrapper)
-	if got := DetectProtectedIDEs(wrapper); len(got) != 0 {
+	// Also verify Windows-style backslash paths in JSONC (escaped as \\ in JSON strings)
+	winWrapper := `C:\Users\example\.claude-guard\bin\claude-ide-wrapper.cmd`
+	SyncIDEWrapperSettings(true, winWrapper)
+	if got := DetectProtectedIDEs(winWrapper); len(got) != 2 {
+		t.Fatalf("expected 2 detected IDEs with Windows backslash path, got %v", got)
+	}
+
+	SyncIDEWrapperSettings(false, winWrapper)
+	if got := DetectProtectedIDEs(winWrapper); len(got) != 0 {
 		t.Fatalf("expected 0 detected IDEs after disable, got %v", got)
 	}
 	codeAfter, _ := os.ReadFile(filepath.Join(codeDir, "settings.json"))

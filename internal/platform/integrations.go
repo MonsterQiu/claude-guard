@@ -69,6 +69,11 @@ func SyncIDEWrapperSettings(enable bool, wrapperPath string) []string {
 	return active
 }
 
+var (
+	reWrapperExtract = regexp.MustCompile(`"claudeCode\.claudeProcessWrapper"\s*:\s*("(?:\\.|[^"\\])*")`)
+	reWrapperLine    = regexp.MustCompile(`(?m)^\s*"claudeCode\.claudeProcessWrapper"\s*:\s*"(?:\\.|[^"\\])*"\s*,?\s*\r?\n?`)
+)
+
 // DetectProtectedIDEs inspects installed IDE settings.json files and reports which ones point to wrapperPath.
 func DetectProtectedIDEs(wrapperPath string) []string {
 	if wrapperPath == "" {
@@ -88,14 +93,15 @@ func DetectProtectedIDEs(wrapperPath string) []string {
 				active = append(active, t.Name)
 				continue
 			}
-		} else if strings.Contains(string(data), ideWrapperSettingKey) && strings.Contains(string(data), wrapperPath) {
-			active = append(active, t.Name)
+		} else if match := reWrapperExtract.FindSubmatch(data); len(match) == 2 {
+			var v string
+			if json.Unmarshal(match[1], &v) == nil && strings.EqualFold(filepath.Clean(v), cleanWant) {
+				active = append(active, t.Name)
+			}
 		}
 	}
 	return active
 }
-
-var reWrapperLine = regexp.MustCompile(`(?m)^\s*"claudeCode\.claudeProcessWrapper"\s*:\s*"[^"]*"\s*,?\s*\r?\n?`)
 
 func upsertIDEWrapperKey(settingsFile, wrapperPath string) error {
 	data, err := os.ReadFile(settingsFile)
@@ -127,13 +133,12 @@ func upsertIDEWrapperKey(settingsFile, wrapperPath string) error {
 		return os.WriteFile(settingsFile, append(out, '\n'), 0o644)
 	}
 
-	// JSONC fallback (preserves user's // comments and formatting)
+	// JSONC fallback (preserves user's // comments and formatting, and handles Windows backslash escaping)
 	escapedVal, _ := json.Marshal(wrapperPath)
 	kvLine := `  "` + ideWrapperSettingKey + `": ` + string(escapedVal)
 	raw := string(data)
-	if reWrapperLine.MatchString(raw) {
-		reReplaceVal := regexp.MustCompile(`("claudeCode\.claudeProcessWrapper"\s*:\s*)"[^"]*"`)
-		updated := reReplaceVal.ReplaceAllString(raw, `${1}`+string(escapedVal))
+	if loc := reWrapperExtract.FindStringIndex(raw); loc != nil {
+		updated := raw[:loc[0]] + `"` + ideWrapperSettingKey + `": ` + string(escapedVal) + raw[loc[1]:]
 		return os.WriteFile(settingsFile, []byte(updated), 0o644)
 	}
 
