@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -234,13 +235,17 @@ func TestAccountProfilesCRUDAndPathSafety(t *testing.T) {
 		t.Fatalf("auto-generated ID %q failed validation", autoID)
 	}
 
-	// Verify 0600 file permissions on profiles.json
+	// Verify 0600 file permissions on profiles.json (POSIX owner-only; Windows Mode().Perm() reflects writable as 0666)
 	st, err := os.Stat(ProfilesPath())
 	if err != nil {
 		t.Fatalf("stat profiles.json failed: %v", err)
 	}
-	if perm := st.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected profiles.json perm 0600, got %o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := st.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected profiles.json perm 0600, got %o", perm)
+		}
+	} else if st.Mode().Perm()&0o200 == 0 {
+		t.Fatalf("expected writable profiles.json on windows, got %o", st.Mode().Perm())
 	}
 
 	// 2. Update existing profile preserves CreatedAt

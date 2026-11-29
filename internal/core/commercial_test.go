@@ -357,17 +357,21 @@ func TestRelayAllowClaudeOnly403AndTrafficMeter(t *testing.T) {
 	gotBody, err := io.ReadAll(okResp.Body)
 	_ = okResp.Body.Close()
 	tlsTr.CloseIdleConnections()
+	targetTLS.CloseClientConnections()
 	if err != nil || string(gotBody) != responsePayload {
 		t.Fatalf("unexpected response from allowed host: err=%v len=%d", err, len(gotBody))
 	}
 
-	// Wait briefly for bidirectional splice goroutines to close upConn and flush
-	deadline := time.Now().Add(time.Second)
+	// Wait for bidirectional splice goroutines to finish closing upConn and flushing final TLS teardown bytes
+	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if st := meter.Stats(); st.TotalBytes >= int64(len(responsePayload)) {
+		if relay.activeTunnels.Load() == 0 && meter.Stats().TotalBytes >= int64(len(responsePayload)) {
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
+	}
+	if active := relay.activeTunnels.Load(); active != 0 {
+		t.Fatalf("expected all relay tunnels to close before checking traffic stats, got %d active", active)
 	}
 	meter.Flush()
 
@@ -722,7 +726,12 @@ func handleSingleMockConnect(conn net.Conn, redirectTarget string) {
 		}
 		defer dst.Close()
 		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
-		go func() { _, _ = io.Copy(dst, br) }()
+		go func() {
+			_, _ = io.Copy(dst, br)
+			if cw, ok := dst.(closeWriter); ok {
+				_ = cw.CloseWrite()
+			}
+		}()
 		_, _ = io.Copy(conn, dst)
 		return
 	}
