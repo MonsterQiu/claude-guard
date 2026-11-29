@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Build the control panel's rounded UI font from Nowar Rounded CN.
+"""Build the control panel's rounded Latin font from Nowar Rounded CN.
 
-The panel draws its text in "Guard Rounded", a subset of Nowar Rounded CN
-(有爱圆体 CN, SIL OFL 1.1, https://github.com/nowar-fonts): Latin, common
-punctuation, all 6,763 GB2312 hanzi, and every other character that appears
-in the Go sources, so that each string the app shows has its glyphs. Text
-outside the subset (a rare character in a profile name) falls back to the
-system font.
+The panel draws Latin letters, digits and Latin punctuation in "Guard
+Rounded", the Latin part of Nowar Rounded CN (有爱圆体 CN, SIL OFL 1.1,
+https://github.com/nowar-fonts): rounded, open-spaced figures for the
+ports, addresses and times it shows, at about 25 KB a face. Hanzi and the
+fullwidth punctuation around them (，。「」…) come from the system's own
+Chinese font, PingFang SC or Microsoft YaHei UI, as in other apps, so the
+app carries no CJK font.
 
 Under the OFL a subset is a Modified Version, which may not carry the
 Reserved Font Names ("Nowar", "有爱", ...): the output is renamed
@@ -16,14 +17,10 @@ Usage (needs `pip install fonttools`):
 
     scripts/build-ui-font.py <dir with "有爱圆体 CN Extended*.ttf">
 
-Writes internal/ui/fonts/GuardRounded-{Regular,Medium,Bold}.ttf.gz, which the
-app unpacks when its window first opens.
+Writes internal/ui/fonts/GuardRounded-{Regular,Medium,Bold}.ttf.
 """
 
-import gzip
-import io
 import pathlib
-import re
 import sys
 
 from fontTools import subset
@@ -41,43 +38,22 @@ WEIGHTS = {
     " Bold": ("Bold", "Bold"),
 }
 
+# What Guard Rounded draws; internal/ui/fonts_test.go keeps the same list.
+# The em dash and the ellipsis stay with the Chinese font, which sets them
+# as Chinese text wants.
 RANGES = [
     (0x0020, 0x007E),  # Basic Latin
-    (0x00A0, 0x00FF),  # Latin-1 Supplement
-    (0x2010, 0x2027),  # dashes, quotes, bullets, ellipsis
-    (0x2030, 0x205E),  # per mille, primes, ...
-    (0x2190, 0x21FF),  # arrows
+    (0x00A0, 0x00FF),  # Latin-1 Supplement: · × ° ©
+    (0x2013, 0x2013),  # en dash
+    (0x2190, 0x2193),  # arrows
     (0x2212, 0x2212),  # minus
-    (0x2713, 0x2717),  # check and cross marks
-    (0x25A0, 0x25FF),  # geometric shapes
-    (0x3000, 0x303F),  # CJK symbols and punctuation
-    (0xFF01, 0xFF5E),  # fullwidth forms
-    (0xFFE0, 0xFFE6),  # fullwidth signs
 ]
-
-
-def gb2312_hanzi():
-    for hi in range(0xB0, 0xF8):
-        for lo in range(0xA1, 0xFF):
-            try:
-                yield bytes([hi, lo]).decode("gb2312")
-            except UnicodeDecodeError:
-                pass
-
-
-def source_chars():
-    for path in list((ROOT / "internal").rglob("*.go")) + list((ROOT / "cmd").rglob("*.go")):
-        for ch in path.read_text(encoding="utf-8"):
-            if ord(ch) > 0x7F and not re.match(r"\s", ch):
-                yield ch
 
 
 def unicodes():
     cps = set()
     for lo, hi in RANGES:
         cps.update(range(lo, hi + 1))
-    cps.update(ord(c) for c in gb2312_hanzi())
-    cps.update(ord(c) for c in source_chars())
     return sorted(cps)
 
 
@@ -126,7 +102,7 @@ def rename(font, style, ps_style):
         name.setName(value, name_id, 3, 1, 0x409)
         name.setName(value, name_id, 1, 0, 0)
     note = (
-        f"{FAMILY} is a subset of Nowar Rounded CN, renamed as the SIL Open Font "
+        f"{FAMILY} is the Latin subset of Nowar Rounded CN, renamed as the SIL Open Font "
         "License requires of Modified Versions."
     )
     name.setName(copyright_ + " " + note, 0, 3, 1, 0x409)
@@ -139,7 +115,9 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     cps = unicodes()
     opts = subset.Options()
-    opts.layout_features = ["*"]
+    # Kerning, tabular figures and what shaping needs; no small caps or
+    # old-style figures, which the panel never asks for.
+    opts.layout_features = ["kern", "tnum", "lnum", "pnum", "case", "ccmp", "locl", "mark", "mkmk"]
     opts.name_IDs = ["*"]
     opts.name_languages = ["*"]
     opts.hinting = False
@@ -154,12 +132,9 @@ def main():
         sub.subset(font)
         slim_middle_dot(font)
         rename(font, style, ps_style)
-        buf = io.BytesIO()
-        font.save(buf)
-        out = OUT / f"GuardRounded-{style}.ttf.gz"
-        out.write_bytes(gzip.compress(buf.getvalue(), compresslevel=9, mtime=0))
-        print(f"{out.relative_to(ROOT)}: {font['maxp'].numGlyphs} glyphs, "
-              f"{len(buf.getvalue()) / 1e6:.2f} MB, {out.stat().st_size / 1e6:.2f} MB gzipped")
+        out = OUT / f"GuardRounded-{style}.ttf"
+        font.save(out)
+        print(f"{out.relative_to(ROOT)}: {font['maxp'].numGlyphs} glyphs, {out.stat().st_size / 1e3:.0f} KB")
 
 
 if __name__ == "__main__":

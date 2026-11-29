@@ -1,7 +1,7 @@
 Copyright © 2018—2020 Cyano Hao and Nowar Typeface, with Reserved Font Name “Nowar”, “Новар”, “Νοωαρ”, “有爱”, and “有愛”. Portions Copyright 2011 Google Inc. Portions © 2014-2019 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
 
-Guard Rounded (GuardRounded-Regular/Medium/Bold.ttf.gz) is a subset of
-Nowar Rounded CN (有爱圆体 CN) 0.3.0, https://github.com/nowar-fonts,
+Guard Rounded (GuardRounded-Regular/Medium/Bold.ttf) is the Latin subset
+of Nowar Rounded CN (有爱圆体 CN) 0.3.0, https://github.com/nowar-fonts,
 made with scripts/build-ui-font.py and renamed because the Reserved Font
 Names may not be used for Modified Versions.
 

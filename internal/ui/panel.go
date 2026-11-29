@@ -149,7 +149,6 @@ type DesktopUI struct {
 }
 
 func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
-	go loadFonts() // unpacks while the app starts; the first frame waits for it
 	cfg := core.LoadConfig()
 	mode := 0
 	if !cfg.AutoPort {

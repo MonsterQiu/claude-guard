@@ -1,35 +1,37 @@
 package uiapp
 
 import (
-	"bytes"
-	"compress/gzip"
 	"embed"
-	"io"
 	"log"
 	"sync"
 
 	"github.com/egoist/mygo/ui"
 )
 
-// uiFont is the panel's typeface: Guard Rounded, a rounded, open-spaced
-// subset of Nowar Rounded CN (SIL OFL 1.1, see fonts/OFL.txt) holding Latin,
-// punctuation, the GB2312 hanzi and every character of the app's strings.
-// What it lacks, as a rare character in a profile name, the system's font
-// draws. scripts/build-ui-font.py makes it.
-const uiFont = "Guard Rounded"
+// uiFonts is the panel's font list. Guard Rounded, the Latin part of Nowar
+// Rounded CN (SIL OFL 1.1, see fonts/OFL.txt, 75 KB for three weights),
+// draws letters, digits and Latin punctuation: rounded, open-spaced figures
+// for ports, addresses and times. Hanzi and the fullwidth punctuation
+// around them come from the system's Chinese UI font, as in other apps:
+// PingFang SC on macOS, Microsoft YaHei UI on Windows (each skips the
+// other's, which it does not have). scripts/build-ui-font.py makes the font.
+const (
+	uiFont  = "Guard Rounded"
+	uiFonts = uiFont + ", PingFang SC, Microsoft YaHei UI"
+)
 
-//go:embed fonts/*.ttf.gz
+//go:embed fonts/*.ttf
 var fontFiles embed.FS
 
 var fontFaces = []string{"Regular", "Medium", "Bold"}
 
-// loadFonts registers Guard Rounded once, the first time a window or a
-// preview needs it, and reports whether every face registered. It is not
-// done in init: the same binary runs as the terminal's claude shim, which
-// must not spend time unpacking fonts it never draws.
+// loadFonts registers Guard Rounded once, as the first window or preview
+// draws, and reports whether every face registered; if one did not, the
+// panel keeps the system's fonts. It is not done in init: the same binary
+// runs as the terminal's claude shim, which draws nothing.
 var loadFonts = sync.OnceValue(func() bool {
 	for _, face := range fontFaces {
-		data, err := readFont("fonts/GuardRounded-" + face + ".ttf.gz")
+		data, err := fontFiles.ReadFile("fonts/GuardRounded-" + face + ".ttf")
 		if err == nil {
 			err = ui.RegisterFont(data, uiFont)
 		}
@@ -40,16 +42,3 @@ var loadFonts = sync.OnceValue(func() bool {
 	}
 	return true
 })
-
-func readFont(path string) ([]byte, error) {
-	packed, err := fontFiles.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	zr, err := gzip.NewReader(bytes.NewReader(packed))
-	if err != nil {
-		return nil, err
-	}
-	defer zr.Close()
-	return io.ReadAll(zr)
-}

@@ -10,9 +10,9 @@ import (
 // pasted proxy line or activation code: the platform's coding font.
 const monoFont = "SF Mono, Menlo, Cascadia Mono, Consolas, monospace"
 
-// Weights of Guard Rounded, which has Regular, Medium and Bold faces (and
-// of the system fonts it falls back to: PingFang SC and Microsoft YaHei
-// both have a Bold or the Semibold nearest it).
+// Weights of the UI fonts: Guard Rounded has Regular, Medium and Bold;
+// PingFang SC has a Medium and, nearest Bold, a Semibold; Microsoft YaHei
+// UI has Regular and Bold, so its Medium text draws Regular.
 const (
 	medium = 500 // buttons, badges, section headings, the selected page
 	bold   = 700 // titles, names and the values a page is about
@@ -100,7 +100,7 @@ func (p palette) theme(base ui.Theme) ui.Theme {
 	t.Radius = 8
 	t.FontSize = 13.5
 	if loadFonts() {
-		t.Font = uiFont
+		t.Font = uiFonts
 	}
 	t.Background = p.card
 	t.Surface = p.fill

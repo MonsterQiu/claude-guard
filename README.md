@@ -36,7 +36,7 @@
 | 诊断 (`⌘5`) | 五项自检清单（通过项只显示结论，异常项附原因）、复制脱敏诊断单、事件日志 |
 | 系统 (`⌘6`) | 版本 / 平台 / 配置目录、受限地区清单、还原卸载与退出 |
 
-界面字体为内置的圆体 **Guard Rounded**（有爱圆体 CN 的子集，SIL OFL 1.1，许可见 `internal/ui/fonts/OFL.txt`），收录拉丁字母、常用标点、GB2312 全部 6763 个汉字及源码中出现的所有字符，macOS 与 Windows 显示一致；子集外的生僻字与 emoji 由系统字体补齐。字体仅在打开控制面板时解压加载，终端 `claude` 包装器不受影响。源码新增了子集外的字符时，`go test ./internal/ui` 会提示，运行 `scripts/build-ui-font.py <有爱圆体 CN 字体目录>`（需 `pip install fonttools`）重新生成即可。
+界面中文使用系统自带的界面字体（macOS 苹方 PingFang SC、Windows 微软雅黑 Microsoft YaHei UI），与主流软件一致、不占安装包体积；英文、数字与西文标点使用内置的圆体 **Guard Rounded**（有爱圆体 CN 的西文子集，三档字重合计约 75 KB，SIL OFL 1.1，许可见 `internal/ui/fonts/OFL.txt`），端口、IP 与时间为等宽数字。字体仅在打开控制面板时注册，终端 `claude` 包装器不受影响；重新生成见 `scripts/build-ui-font.py`（需 `pip install fonttools`）。
 
 ---
 
