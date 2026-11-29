@@ -32,16 +32,16 @@ type Adapter interface {
 	FreezeClaudeDesktop() bool
 	ThawClaudeDesktop() bool
 	ExecProtectedClaudeCLI(realClaude string, args []string, proxyPort int, effectiveTZ string, localeAlign bool, keepAliveProcess bool) int
-	LaunchClaudeDesktopSafe(appPath string, proxyPort int, effectiveTZ string, localeAlign bool) error
+	LaunchClaudeDesktopSafe(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool) error
 	WatchNetworkChanges(ctx context.Context, ch chan<- struct{})
-	TestDirectLeakBlocked(ctx context.Context, proxyPort int) (blocked bool, detail string)
-	TestIPv6LeakBlocked(ctx context.Context) (blocked bool, detail string)
+	TestDirectLeakBlocked(ctx context.Context, proxyPort int) (check core.LeakCheck, detail string)
+	TestIPv6LeakBlocked(ctx context.Context) (check core.LeakCheck, detail string)
 }
 
 // NotifyFunc delivers OS desktop notifications when emergency freeze/resume or bare-launch takeover triggers.
 type NotifyFunc func(title, body string)
 
-// Controller coordinates config persistence, built-in upstream relay, live watchdog protection, and UI snapshots.
+// Controller coordinates config persistence, built-in upstream relay, low-cost watchdog protection, and UI snapshots.
 type Controller struct {
 	mu           sync.RWMutex
 	adapter      Adapter
@@ -56,6 +56,7 @@ type Controller struct {
 	cancelWatch  context.CancelFunc
 	lastTakeover time.Time
 	lastSnapshot core.StatusSnapshot
+	cfg          core.ConfigCache
 }
 
 func NewController(selfExe string, notify NotifyFunc) *Controller {
@@ -135,7 +136,6 @@ func (c *Controller) stopRelay() {
 	core.ClearRelayState()
 }
 
-// resolveActiveChannelPort returns the loopback proxy port that Claude should use and whether it is listening.
 func (c *Controller) resolveActiveChannelPort(cfg core.Config) (port int, open bool) {
 	if cfg.ChannelMode == core.ChannelUpstream {
 		if !cfg.Upstream.IsValid() {
@@ -147,7 +147,6 @@ func (c *Controller) resolveActiveChannelPort(cfg core.Config) (port int, open b
 		if r != nil && r.Port() > 0 {
 			return r.Port(), true
 		}
-		// Check if another resident Claude Guard tray instance already hosts the matching relay
 		if st, ok := core.LoadRelayState(); ok && st.UpstreamKey == cfg.Upstream.Key() && core.IsLocalPortOpen(st.Port, 180*time.Millisecond) {
 			return st.Port, true
 		}
@@ -211,7 +210,6 @@ func (c *Controller) Disable(ctx context.Context) (core.StatusSnapshot, error) {
 	return c.RefreshStatus(ctx), err
 }
 
-// SetChannelMode switches between "local" (Shadowrocket/Clash) and "upstream" (built-in Dedicated Static IP).
 func (c *Controller) SetChannelMode(ctx context.Context, mode string) (core.StatusSnapshot, error) {
 	cfg := core.LoadConfig()
 	if mode == core.ChannelUpstream {
@@ -235,7 +233,6 @@ func (c *Controller) SetChannelMode(ctx context.Context, mode string) (core.Stat
 	return c.RefreshStatus(ctx), nil
 }
 
-// SaveUpstream saves and activates a dedicated static IP configuration and probes its connectivity.
 func (c *Controller) SaveUpstream(ctx context.Context, u core.UpstreamConfig, activateChannel bool) (core.StatusSnapshot, error) {
 	if !u.IsValid() {
 		return c.RefreshStatus(ctx), fmt.Errorf("专属 IP 地址或端口无效")
@@ -261,7 +258,6 @@ func (c *Controller) SaveUpstream(ctx context.Context, u core.UpstreamConfig, ac
 	return c.RefreshStatus(ctx), nil
 }
 
-// TestUpstreamCandidate spins up an isolated temporary relay to verify a candidate static IP before saving.
 func (c *Controller) TestUpstreamCandidate(ctx context.Context, u core.UpstreamConfig) (core.ExitInfo, int, error) {
 	if !u.IsValid() {
 		return core.ExitInfo{}, 0, fmt.Errorf("请先填写有效的代理主机和端口")
@@ -307,7 +303,6 @@ func (c *Controller) UpdateTimezoneMode(ctx context.Context, mode string) (core.
 	return c.RefreshStatus(ctx), err
 }
 
-// UpdateGuardPolicy updates one of the 4 background guard toggles (autoStart, guardDesktop, protectIDE, localeAlign).
 func (c *Controller) UpdateGuardPolicy(ctx context.Context, policyKey string, enabled bool) (core.StatusSnapshot, error) {
 	cfg := core.LoadConfig()
 	switch policyKey {
@@ -340,7 +335,6 @@ func (c *Controller) UninstallAll() error {
 	return os.RemoveAll(core.HomeDir())
 }
 
-// Shutdown releases dynamic OS resources (relay listener, WFP handles, or paused processes) when the GUI exits.
 func (c *Controller) Shutdown() {
 	c.stopWatchdog()
 	c.stopRelay()
@@ -402,7 +396,11 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 	events := core.LoadEvents()
 	lastEvSummary := ""
 	if len(events) > 0 {
-		lastEvSummary = fmt.Sprintf("%s · %s", events[0].Time[6:], events[0].Title)
+		tStr := events[0].Time
+		if len(tStr) > 6 {
+			tStr = tStr[6:]
+		}
+		lastEvSummary = fmt.Sprintf("%s · %s", tStr, events[0].Title)
 	}
 
 	snap := core.StatusSnapshot{
@@ -420,6 +418,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		KernelLockMode:       lockMode,
 		ProxyPort:            port,
 		ProxyPortOpen:        portOpen,
+		ProxyProtocol:        string(exitInfo.Protocol),
 		AutoPort:             cfg.AutoPort,
 		TunInterface:         tunIface,
 		TunActive:            tunActive,
@@ -431,6 +430,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		ExitOrg:              exitInfo.Org,
 		ExitNodeType:         exitInfo.NodeType,
 		ExitNodeLabel:        exitInfo.NodeLabel,
+		ExitLatencyMs:        exitInfo.LatencyMillis,
 		TimezoneMode:         cfg.TimezoneMode,
 		EffectiveTimezone:    effectiveTZ,
 		LocaleAlign:          cfg.LocaleAlign,
@@ -467,9 +467,9 @@ func (c *Controller) LastSnapshot() core.StatusSnapshot {
 	return c.lastSnapshot
 }
 
-// RunSelfTest executes the 4-point anti-leak verification:
-//  1. IPv4 direct bypass blocked
-//  2. IPv6 direct bypass blocked
+// RunSelfTest executes the honest 4-point anti-leak drill:
+//  1. IPv4 direct bypass kernel check (3-state: Blocked / Unverified / Open)
+//  2. IPv6 direct bypass kernel check (3-state: Blocked / Unverified / Open)
 //  3. Proxy/Relay exit country, ASN (ISP vs Hosting), and timezone check
 //  4. Split-routing consistency check against claude.ai Cloudflare edge trace
 func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
@@ -479,12 +479,14 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 	}
 	port, portOpen := c.resolveActiveChannelPort(cfg)
 
-	blockedV4, directDetail := c.adapter.TestDirectLeakBlocked(ctx, port)
-	blockedV6, ipv6Detail := c.adapter.TestIPv6LeakBlocked(ctx)
+	checkV4, directDetail := c.adapter.TestDirectLeakBlocked(ctx, port)
+	checkV6, ipv6Detail := c.adapter.TestIPv6LeakBlocked(ctx)
 
 	res := core.SelfTestResult{
-		DirectLeakBlocked: blockedV4,
-		IPv6LeakBlocked:   blockedV6,
+		DirectLeakBlocked: checkV4 == core.LeakBlocked,
+		DirectVerified:    checkV4 != core.LeakUnverified,
+		IPv6LeakBlocked:   checkV6 == core.LeakBlocked,
+		IPv6Verified:      checkV6 != core.LeakUnverified,
 		RouteConsistent:   true,
 		ChannelMode:       cfg.ChannelMode,
 		ProxyPort:         port,
@@ -495,10 +497,11 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 	if !portOpen {
 		res.ProxyPassOK = false
 		if cfg.ChannelMode == core.ChannelUpstream && !cfg.Upstream.IsValid() {
-			res.ProxyDetail = "未配置专属静态 IP（直连出口已被阻断）"
+			res.ProxyDetail = "未配置专属静态 IP"
 		} else {
-			res.ProxyDetail = "当前未开启代理通道（直连出口已被成功阻断）"
+			res.ProxyDetail = "当前未开启代理通道"
 		}
+		res.RouteDetail = "代理未开启，跳过分流路由核验"
 		return res
 	}
 
@@ -509,6 +512,7 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 	if !exitInfo.Reachable {
 		res.ProxyPassOK = false
 		res.ProxyDetail = exitInfo.Message
+		res.RouteDetail = "代理通道不可达，未能完成分流核验"
 		return res
 	}
 
@@ -523,13 +527,13 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 	if exitInfo.Restricted {
 		res.ProxyPassOK = false
 		res.ProxyDetail = fmt.Sprintf("通道已连但出口位于受限区：%s (%s)", exitInfo.CountryName, exitInfo.CountryCode)
+		res.RouteDetail = "主出口已处于受限地区"
 		core.AppendEvent("warn", "自检发现受限区节点", res.ProxyDetail)
 		return res
 	}
 
-	// Step 4: Verify claude.ai edge routing matches general exit (catches misconfigured Shadowrocket/Clash split rules)
 	routeCtx, cancelRoute := context.WithTimeout(ctx, 4*time.Second)
-	claudeIP, claudeCC, traceOK := core.ProbeDomainExitTrace(routeCtx, port, "https://claude.ai/cdn-cgi/trace")
+	claudeIP, claudeCC, traceOK := core.ProbeDomainExitTrace(routeCtx, port, exitInfo.Protocol, "https://claude.ai/cdn-cgi/trace")
 	cancelRoute()
 
 	if traceOK {
@@ -543,7 +547,7 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 		}
 		if !strings.EqualFold(claudeCC, exitInfo.CountryCode) {
 			res.RouteConsistent = true
-			res.RouteDetail = fmt.Sprintf("分流提示：常规出口 %s，claude.ai 专走 %s (%s)", exitInfo.CountryCode, core.CountryDisplayName(claudeCC), core.MaskIP(claudeIP))
+			res.RouteDetail = fmt.Sprintf("常规出口 %s，claude.ai 独立走向 %s (%s)", exitInfo.CountryCode, core.CountryDisplayName(claudeCC), core.MaskIP(claudeIP))
 		} else if claudeIP != "" && exitInfo.RawIP != "" && claudeIP != exitInfo.RawIP {
 			res.RouteConsistent = true
 			res.RouteDetail = fmt.Sprintf("claude.ai 已独立分流至 %s (%s)", core.CountryDisplayName(claudeCC), core.MaskIP(claudeIP))
@@ -552,7 +556,7 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 			res.RouteDetail = "claude.ai 路由出口与主节点一致"
 		}
 	} else {
-		res.RouteDetail = "出口校验通过"
+		res.RouteDetail = "未能读取边缘路由回执（出口国家校验已通过）"
 	}
 
 	res.ProxyPassOK = true
@@ -564,8 +568,8 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 	if effectiveTZ != "" {
 		tzTag = " · " + effectiveTZ
 	}
-	res.ProxyDetail = fmt.Sprintf("%s (%s%s)%s · IPv6防漏通过", exitInfo.CountryName, exitInfo.MaskedIP, nodeTag, tzTag)
-	core.AppendEvent("info", "四合一防漏自检通过", res.ProxyDetail)
+	res.ProxyDetail = fmt.Sprintf("经 127.0.0.1:%d → %s (%s%s)%s", port, exitInfo.CountryName, exitInfo.MaskedIP, nodeTag, tzTag)
+	core.AppendEvent("info", "防漏自检完成", res.ProxyDetail)
 	return res
 }
 
@@ -604,16 +608,14 @@ func (c *Controller) OpenClaudeDesktop(ctx context.Context) error {
 		return fmt.Errorf("当前节点位于受限高危地区 [%s · %s]，请切换至美/日/新等支持地区后再启动", exitInfo.CountryName, exitInfo.MaskedIP)
 	}
 
-	// If an unprotected instance was previously opened from Dock, replace it cleanly
 	if c.adapter.IsClaudeDesktopUnprotected() {
 		c.adapter.TerminateClaudeDesktop()
 	}
 
 	effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
-	return c.adapter.LaunchClaudeDesktopSafe(appPath, port, effectiveTZ, cfg.LocaleAlign)
+	return c.adapter.LaunchClaudeDesktopSafe(appPath, port, core.ProxyURL(port, exitInfo.Protocol), effectiveTZ, cfg.LocaleAlign)
 }
 
-// RunCLIShim handles terminal `claude` CLI invocations intercepted by ~/.claude-guard/bin/claude.
 func (c *Controller) RunCLIShim(args []string) int {
 	realClaude := c.adapter.FindRealClaudeCLI(core.BinDir())
 	if realClaude == "" {
@@ -623,8 +625,6 @@ func (c *Controller) RunCLIShim(args []string) int {
 	return c.runProtectedBinary(realClaude, args, true)
 }
 
-// RunIDEWrapper handles VS Code / Cursor / Windsurf `claudeCode.claudeProcessWrapper` invocations,
-// where args[0] is the bundled extension binary and args[1:] are its operational flags.
 func (c *Controller) RunIDEWrapper(args []string) int {
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, "⛔ [Claude Guard] IDE wrapper missing target executable.")
@@ -644,8 +644,6 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 	keepAliveRelay := false
 	port, portOpen := c.resolveActiveChannelPort(cfg)
 
-	// Standalone fallback: if Dedicated IP mode is enabled and the tray app isn't running,
-	// host an in-process loopback relay for the lifetime of this Claude session!
 	if cfg.ChannelMode == core.ChannelUpstream && !portOpen && cfg.Upstream.IsValid() {
 		inProcRelay := core.NewRelayServer(cfg.Upstream, c.adapter.DetectSystemProxyPort)
 		if rPort, err := inProcRelay.Start(); err == nil {
@@ -656,7 +654,6 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 		}
 	}
 
-	// Fast-path for --version / --help so IDE checks finish in milliseconds without network wait.
 	if len(args) > 0 && (args[0] == "--version" || args[0] == "-v" || args[0] == "--help" || args[0] == "-h") {
 		return c.adapter.ExecProtectedClaudeCLI(targetBin, args, port, core.ResolveEffectiveTimezone(cfg, core.ExitInfo{}), cfg.LocaleAlign, keepAliveRelay)
 	}
@@ -670,6 +667,7 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 		} else {
 			fmt.Fprintln(os.Stderr, "⛔ [Claude Guard 防直连拦截] 未检测到运行中的代理软件！")
 			fmt.Fprintln(os.Stderr, "   当前本地代理端口未开启，已阻止启动 Claude Code 以防暴露国内真实 IP。")
+			fmt.Fprintln(os.Stderr, "   👉 请先打开代理软件（小火箭 / Clash / Surge / v2rayN 等）连稳节点后再试。")
 		}
 		fmt.Fprintln(os.Stderr, "")
 		return 78
@@ -688,6 +686,12 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 	if cfg.BlockRestrictedRegions && exitInfo.Restricted {
 		core.AppendEvent("block", "地域红线拦截 Claude Code", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.MaskedIP))
 		fmt.Fprintf(os.Stderr, "\n⛔ [Claude Guard 地域红线拦截] %s (%s)\n   Anthropic 严禁从中国大陆/香港/澳门等受限地区访问，请切换至美/日/新等支持地区节点！\n\n", exitInfo.Message, exitInfo.MaskedIP)
+		return 78
+	}
+
+	if cfg.ChannelMode == core.ChannelLocal && !exitInfo.Protocol.SupportsHTTP() {
+		core.AppendEvent("block", "拦截纯 SOCKS5 端口 CLI 启动", fmt.Sprintf("127.0.0.1:%d 仅支持 SOCKS5", port))
+		fmt.Fprintf(os.Stderr, "\n⛔ [Claude Guard 防直连拦截] 本地端口 127.0.0.1:%d 只支持 SOCKS5，Claude Code 需要 HTTP 代理。\n   请在代理软件中改用 mixed / HTTP 端口，或在 Claude Guard「网络」页配置专属静态 IP。\n\n", port)
 		return 78
 	}
 
@@ -745,16 +749,32 @@ func (c *Controller) stopWatchdog() {
 	}
 }
 
+// watchdogLoop combines zero-subprocess 2s stat/sysctl checks, 400ms debounced OS network
+// notifications, bare-launch safe takeover, proxy drop freeze, and mid-session restricted-region freeze.
 func (c *Controller) watchdogLoop(ctx context.Context) {
 	netEvents := make(chan struct{}, 1)
 	go c.adapter.WatchNetworkChanges(ctx, netEvents)
 
-	fastTicker := time.NewTicker(2 * time.Second)
-	defer fastTicker.Stop()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	const settle = 400 * time.Millisecond
+	debounce := time.NewTimer(settle)
+	debounce.Stop()
+
+	type netState struct {
+		port    int
+		open    bool
+		tun     bool
+		sysPort int
+		at      time.Time
+		cfgSig  string
+	}
+	var st netState
 	var lastRegionProbe time.Time
 
-	checkNow := func(probeRegion bool) {
-		cfg := core.LoadConfig()
+	checkNow := func(full bool) {
+		cfg := c.cfg.Get()
 		if !cfg.Enabled {
 			return
 		}
@@ -769,15 +789,37 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 
 		appRunning := c.adapter.IsClaudeDesktopRunning()
 		if !currentlyFrozen && !appRunning {
+			st = netState{}
 			return
 		}
 
-		port, portOpen := c.resolveActiveChannelPort(cfg)
-		channelHealthy := portOpen
+		cfgSig := fmt.Sprint(cfg.ChannelMode, cfg.AutoPort, cfg.CustomPort, cfg.Upstream.Key())
+		channelHealthy := st.open
 		if cfg.ChannelMode == core.ChannelLocal {
-			_, tunActive := c.adapter.DetectTunInterface()
-			sysPort := c.adapter.DetectSystemProxyPort()
-			channelHealthy = portOpen && (tunActive || sysPort > 0)
+			channelHealthy = st.open && (st.tun || st.sysPort > 0)
+		}
+		stale := 30 * time.Second
+		if !channelHealthy {
+			stale = 6 * time.Second
+		}
+
+		if full || st.at.IsZero() || time.Since(st.at) > stale || st.cfgSig != cfgSig {
+			if cfg.ChannelMode == core.ChannelUpstream {
+				port, open := c.resolveActiveChannelPort(cfg)
+				st = netState{port: port, open: open, at: time.Now(), cfgSig: cfgSig}
+			} else {
+				sysPort := c.adapter.DetectSystemProxyPort()
+				port, open := core.DetectProxyPort(cfg, func() int { return sysPort })
+				_, tun := c.adapter.DetectTunInterface()
+				st = netState{port: port, open: open, tun: tun, sysPort: sysPort, at: time.Now(), cfgSig: cfgSig}
+			}
+		} else {
+			st.open = core.IsLocalPortOpen(st.port, 300*time.Millisecond)
+		}
+
+		channelHealthy = st.open
+		if cfg.ChannelMode == core.ChannelLocal {
+			channelHealthy = st.open && (st.tun || st.sysPort > 0)
 		}
 
 		// 1. Bare-launch detection & automatic safe takeover when Claude Desktop is opened directly from Dock/Desktop
@@ -803,14 +845,14 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 				}
 
 				probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-				exitInfo := core.ProbeExitViaProxy(probeCtx, port)
+				exitInfo := core.ProbeExitViaProxy(probeCtx, st.port)
 				cancel()
 				if exitInfo.Reachable && (!cfg.BlockRestrictedRegions || !exitInfo.Restricted) {
 					if appPath := c.adapter.FindClaudeDesktopApp(); appPath != "" {
 						c.adapter.TerminateClaudeDesktop()
 						effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
-						if c.adapter.LaunchClaudeDesktopSafe(appPath, port, effectiveTZ, cfg.LocaleAlign) == nil {
-							core.AppendEvent("info", "桌面端裸开自动接管", fmt.Sprintf("已自动重启并锁定至 127.0.0.1:%d (%s)", port, exitInfo.CountryCode))
+						if c.adapter.LaunchClaudeDesktopSafe(appPath, st.port, core.ProxyURL(st.port, exitInfo.Protocol), effectiveTZ, cfg.LocaleAlign) == nil {
+							core.AppendEvent("info", "桌面端裸开自动接管", fmt.Sprintf("已自动重启并锁定至 127.0.0.1:%d (%s)", st.port, exitInfo.CountryCode))
 							if c.notify != nil {
 								c.notify("Claude 已自动切换为受保护模式", fmt.Sprintf("已自动注入防直连代理锁与虚拟时区 (%s)。", exitInfo.CountryName))
 							}
@@ -853,11 +895,11 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 			return
 		}
 
-		// 3. Mid-session region drift check (on network change event or every 25s while Claude is running)
-		if !currentlyFrozen && (probeRegion || time.Since(lastRegionProbe) >= 25*time.Second) {
+		// 3. Mid-session region drift check (on network change event or every 30s while Claude is running)
+		if !currentlyFrozen && (full || time.Since(lastRegionProbe) >= 30*time.Second) {
 			lastRegionProbe = time.Now()
 			probeCtx, cancel := context.WithTimeout(ctx, 3800*time.Millisecond)
-			exitInfo := core.ProbeExitViaProxy(probeCtx, port)
+			exitInfo := core.ProbeExitViaProxy(probeCtx, st.port)
 			cancel()
 			if !exitInfo.Reachable || (cfg.BlockRestrictedRegions && exitInfo.Restricted) {
 				if c.adapter.FreezeClaudeDesktop() {
@@ -884,7 +926,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		// 4. Automatic thaw once a compliant non-restricted exit is restored
 		if currentlyFrozen {
 			probeCtx, cancel := context.WithTimeout(ctx, 3800*time.Millisecond)
-			exitInfo := core.ProbeExitViaProxy(probeCtx, port)
+			exitInfo := core.ProbeExitViaProxy(probeCtx, st.port)
 			cancel()
 			if exitInfo.Reachable && (!cfg.BlockRestrictedRegions || !exitInfo.Restricted) {
 				c.adapter.ThawClaudeDesktop()
@@ -894,7 +936,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 				c.mu.Unlock()
 				core.AppendEvent("info", "安全出口恢复解冻", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.MaskedIP))
 				if c.notify != nil {
-					c.notify("Claude 防直连已恢复", fmt.Sprintf("检测到合规出口恢复 (%s)，已自动解除 Claude 桌面端暂停。", exitInfo.CountryName))
+					c.notify("Claude 防直连已恢复", fmt.Sprintf("检测到安全代理出口恢复 (%s)，已自动解除 Claude 桌面端暂停。", exitInfo.CountryName))
 				}
 				c.RefreshStatus(ctx)
 			}
@@ -906,10 +948,11 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-netEvents:
-			time.Sleep(500 * time.Millisecond) // Let route table settle
+			debounce.Reset(settle)
+		case <-debounce.C:
 			checkNow(true)
 			c.RefreshStatus(ctx)
-		case <-fastTicker.C:
+		case <-ticker.C:
 			checkNow(false)
 		}
 	}

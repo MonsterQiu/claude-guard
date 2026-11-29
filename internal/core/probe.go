@@ -8,11 +8,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
 
-// CommonProxyPorts lists popular local HTTP/Mixed proxy ports across macOS & Windows clients
+// CommonProxyPorts lists popular local HTTP/Mixed/SOCKS5 proxy ports across macOS & Windows clients
 // (Shadowrocket, Clash Verge Rev, Mihomo Party, Surge, Stash, v2rayN, Sing-box).
 var CommonProxyPorts = []int{7890, 7897, 6152, 10808, 10809, 7891, 2080, 1087, 1080}
 
@@ -33,32 +34,64 @@ func IsLocalPortOpen(port int, timeout time.Duration) bool {
 }
 
 // DetectProxyPort finds the active local proxy port (excluding Claude Guard's own relay port range)
-// using user settings, OS proxy config, and common proxy ports.
+// using user settings, OS proxy config, and common ports. Candidates are dialed concurrently so
+// an offline machine answers in one dial timeout (~300ms) instead of N serial timeouts.
 func DetectProxyPort(cfg Config, sysPortFn func() int) (int, bool) {
 	if !cfg.AutoPort && cfg.CustomPort > 0 && !IsGuardRelayPort(cfg.CustomPort) {
 		return cfg.CustomPort, IsLocalPortOpen(cfg.CustomPort, 300*time.Millisecond)
 	}
 
+	var candidates []int
+	add := func(p int) {
+		if p > 0 && p <= 65535 && !IsGuardRelayPort(p) && !slices.Contains(candidates, p) {
+			candidates = append(candidates, p)
+		}
+	}
 	if sysPortFn != nil {
-		if sp := sysPortFn(); sp > 0 && !IsGuardRelayPort(sp) && IsLocalPortOpen(sp, 300*time.Millisecond) {
-			return sp, true
-		}
+		add(sysPortFn())
 	}
-
-	if cfg.CustomPort > 0 && !IsGuardRelayPort(cfg.CustomPort) && IsLocalPortOpen(cfg.CustomPort, 250*time.Millisecond) {
-		return cfg.CustomPort, true
-	}
-
+	add(cfg.CustomPort)
 	for _, p := range CommonProxyPorts {
-		if IsLocalPortOpen(p, 200*time.Millisecond) {
-			return p, true
-		}
+		add(p)
+	}
+	if p, ok := FirstOpenPort(candidates, 300*time.Millisecond); ok {
+		return p, true
 	}
 
 	if cfg.CustomPort > 0 && !IsGuardRelayPort(cfg.CustomPort) {
 		return cfg.CustomPort, false
 	}
 	return 7890, false
+}
+
+// FirstOpenPort dials every port concurrently and returns the first one, in preference order,
+// that accepts a connection as soon as the outcome is decided.
+func FirstOpenPort(ports []int, timeout time.Duration) (int, bool) {
+	type result struct {
+		i    int
+		open bool
+	}
+	results := make(chan result, len(ports))
+	for i, p := range ports {
+		go func(idx, port int) { results <- result{idx, IsLocalPortOpen(port, timeout)} }(i, p)
+	}
+	state := make([]int8, len(ports)) // 0 = pending, 1 = open, -1 = closed
+	for range ports {
+		r := <-results
+		state[r.i] = -1
+		if r.open {
+			state[r.i] = 1
+		}
+		for i, s := range state {
+			if s == 0 {
+				break
+			}
+			if s == 1 {
+				return ports[i], true
+			}
+		}
+	}
+	return 0, false
 }
 
 // MaskIP redacts the lower half of IPv4 or IPv6 addresses so UI/logs never expose raw IPs.
@@ -184,8 +217,9 @@ func TimezoneOptionLabel(mode string) string {
 	return mode
 }
 
-// ProbeExitViaProxy queries non-Anthropic public endpoints strictly through 127.0.0.1:port.
-// Prefers ipinfo.io/json for exact city-level IANA timezone and ASN/ISP metadata, with Cloudflare trace fallback.
+// ProbeExitViaProxy queries non-Anthropic public endpoints strictly through 127.0.0.1:port,
+// speaking SOCKS5h when the port only supports SOCKS5. Prefers ipinfo.io/json for city-level
+// IANA timezone and ASN/ISP metadata, falling back to Cloudflare cdn-cgi/trace.
 func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 	if !IsLocalPortOpen(port, 300*time.Millisecond) {
 		return ExitInfo{
@@ -194,7 +228,14 @@ func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 		}
 	}
 
-	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	proto := DetectProxyProtocol(port)
+	info := probeExit(ctx, port, proto)
+	info.Protocol = proto
+	return info
+}
+
+func probeExit(ctx context.Context, port int, proto ProxyProtocol) ExitInfo {
+	proxyURL, err := url.Parse(ProxyURL(port, proto))
 	if err != nil {
 		return ExitInfo{Reachable: false, Message: "代理端口格式无效"}
 	}
@@ -214,7 +255,7 @@ func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 	start := time.Now()
 
 	// 1. Try ipinfo.io/json first to capture exact city-level IANA timezone and ASN org
-	ipinfoCtx, cancelIpinfo := context.WithTimeout(ctx, 3000*time.Millisecond)
+	ipinfoCtx, cancelIpinfo := context.WithTimeout(ctx, 2800*time.Millisecond)
 	req, err := http.NewRequestWithContext(ipinfoCtx, http.MethodGet, "https://ipinfo.io/json", nil)
 	if err == nil {
 		req.Header.Set("User-Agent", "curl/8.7.1")
@@ -269,8 +310,8 @@ func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 
 // ProbeDomainExitTrace checks the actual exit IP & country used when routing to a target domain's
 // Cloudflare edge (/cdn-cgi/trace) via 127.0.0.1:port, detecting proxy split-routing mismatches.
-func ProbeDomainExitTrace(ctx context.Context, port int, traceURL string) (rawIP, country string, ok bool) {
-	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+func ProbeDomainExitTrace(ctx context.Context, port int, proto ProxyProtocol, traceURL string) (rawIP, country string, ok bool) {
+	proxyURL, err := url.Parse(ProxyURL(port, proto))
 	if err != nil {
 		return "", "", false
 	}

@@ -65,7 +65,8 @@ func loadEventsLocked() []GuardEvent {
 }
 
 func saveEventsLocked(events []GuardEvent) {
-	if err := os.MkdirAll(HomeDir(), 0o755); err != nil {
+	// Never recreate ~/.claude-guard after "还原并卸载" removed it
+	if st, err := os.Stat(HomeDir()); err != nil || !st.IsDir() {
 		return
 	}
 	var sb strings.Builder

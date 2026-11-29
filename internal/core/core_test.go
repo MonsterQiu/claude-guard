@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -348,7 +349,7 @@ func serveMockSOCKS5(ln net.Listener, wantUser, wantPass string) {
 			_, _ = io.ReadFull(conn, pb[:])
 			port := binary.BigEndian.Uint16(pb[:])
 
-			dst, err := net.Dial("tcp", fmt.Sprintf("%s:%d", host, port))
+			dst, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 			if err != nil {
 				_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 				return

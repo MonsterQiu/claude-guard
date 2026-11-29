@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,27 +71,67 @@ func (w *windowsAdapter) DetectSystemProxyPort() int {
 	return 0
 }
 
+// DetectTunInterface reports the adapter that carries the default route to 1.1.1.1
+// and whether it is a proxy TUN, ignoring system tunnels such as Teredo / ISATAP / 6to4.
 func (w *windowsAdapter) DetectTunInterface() (string, bool) {
+	if name, desc, ok := defaultRouteAdapter(); ok {
+		return name, looksLikeTun(name, desc)
+	}
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return "", false
 	}
-	keywords := []string{"mihomo", "clash", "sing", "wintun", "tun", "utun", "meta", "surge"}
 	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || !looksLikeTun(iface.Name, "") {
 			continue
 		}
-		lower := strings.ToLower(iface.Name)
-		for _, kw := range keywords {
-			if strings.Contains(lower, kw) {
-				addrs, _ := iface.Addrs()
-				if len(addrs) > 0 {
-					return iface.Name, true
-				}
-			}
+		if addrs, _ := iface.Addrs(); len(addrs) > 0 {
+			return iface.Name, true
 		}
 	}
 	return "", false
+}
+
+func defaultRouteAdapter() (name, desc string, ok bool) {
+	var index uint32
+	if err := windows.GetBestInterfaceEx(&windows.SockaddrInet4{Addr: [4]byte{1, 1, 1, 1}}, &index); err != nil {
+		return "", "", false
+	}
+	size := uint32(16 << 10)
+	for attempt := 0; attempt < 3; attempt++ {
+		buf := make([]byte, size)
+		first := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
+		flags := uint32(windows.GAA_FLAG_SKIP_ANYCAST | windows.GAA_FLAG_SKIP_MULTICAST | windows.GAA_FLAG_SKIP_DNS_SERVER)
+		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, flags, 0, first, &size)
+		if err == windows.ERROR_BUFFER_OVERFLOW {
+			continue
+		}
+		if err != nil {
+			return "", "", false
+		}
+		for a := first; a != nil; a = a.Next {
+			if a.IfIndex == index {
+				return windows.UTF16PtrToString(a.FriendlyName), windows.UTF16PtrToString(a.Description), true
+			}
+		}
+		return "", "", false
+	}
+	return "", "", false
+}
+
+func looksLikeTun(name, desc string) bool {
+	s := strings.ToLower(name + " " + desc)
+	for _, system := range []string{"teredo", "isatap", "6to4", "ip-https", "loopback", "pseudo-interface"} {
+		if strings.Contains(s, system) {
+			return false
+		}
+	}
+	for _, kw := range []string{"wintun", "mihomo", "clash", "sing-box", "singbox", "meta", "surge", "tun"} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *windowsAdapter) FindRealClaudeCLI(shimDir string) string {
@@ -143,20 +184,17 @@ func (w *windowsAdapter) IsClaudeDesktopRunning() bool {
 	return len(w.findClaudeDesktopPIDs()) > 0
 }
 
-// IsClaudeDesktopUnprotected checks if Claude.exe is running without having been launched through
-// LaunchClaudeDesktopSafe and without WFP kernel lock active.
 func (w *windowsAdapter) IsClaudeDesktopUnprotected() bool {
 	w.mu.Lock()
 	hasWfp := w.wfpEngine != 0
 	protAt := w.protectedAt
 	w.mu.Unlock()
 	if hasWfp {
-		return false // WFP kernel filter enforces loopback-only regardless of how Claude.exe was opened
+		return false
 	}
 	if !w.IsClaudeDesktopRunning() {
 		return false
 	}
-	// Query main process command line via PowerShell CIM only when running without WFP
 	out, err := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
 		`Get-CimInstance Win32_Process -Filter "Name='Claude.exe'" | Select-Object -ExpandProperty CommandLine`).Output()
 	if err != nil {
@@ -167,7 +205,7 @@ func (w *windowsAdapter) IsClaudeDesktopUnprotected() bool {
 		if cmdLine == "" || strings.Contains(cmdLine, "--type=") || strings.Contains(cmdLine, "crashpad") {
 			continue
 		}
-		if !strings.Contains(cmdLine, "--proxy-server=http://127.0.0.1:") {
+		if !strings.Contains(cmdLine, "--proxy-server=") {
 			return true
 		}
 	}
@@ -288,7 +326,6 @@ func (w *windowsAdapter) ThawClaudeDesktop() bool {
 	return thawed
 }
 
-// Dynamic WFP structures (FWPM_SESSION_FLAG_DYNAMIC ensures rules vanish automatically on close/reboot).
 type fwpmDisplayData0 struct {
 	name        *uint16
 	description *uint16
@@ -428,7 +465,6 @@ func addDynamicAppFilters(engine uintptr, exePath string) bool {
 
 	ruleName, _ := windows.UTF16PtrFromString("Claude Guard Rule")
 
-	// 1. Permit loopback 127.0.0.0/8 & Fake-IP 198.18.0.0/15 (weight 15)
 	for _, cidr := range []fwpV4AddrAndMask{
 		{addr: 0x7F000000, mask: 0xFF000000}, // 127.0.0.0/8
 		{addr: 0xC6120000, mask: 0xFFFE0000}, // 198.18.0.0/15
@@ -458,7 +494,6 @@ func addDynamicAppFilters(engine uintptr, exePath string) bool {
 		procFwpmFilterAdd0.Call(engine, uintptr(unsafe.Pointer(&flt)), 0, uintptr(unsafe.Pointer(&id)))
 	}
 
-	// 2. Block all other outbound IPv4 & IPv6 for this executable (weight 10)
 	condApp := fwpmFilterCondition0{
 		fieldKey:       guidFieldAppID,
 		matchType:      fwpMatchEqual,
@@ -652,8 +687,7 @@ func execPassthrough(realClaude string, args []string) int {
 	return 0
 }
 
-func (w *windowsAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, effectiveTZ string, localeAlign bool) error {
-	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
+func (w *windowsAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool) error {
 	cmd := exec.Command(appPath,
 		"--proxy-server="+proxyURL,
 		"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost",
@@ -669,7 +703,26 @@ func (w *windowsAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, 
 	return nil
 }
 
+// WatchNetworkChanges subscribes to route/interface notifications (iphlpapi) and
+// WinINet proxy registry notifications without polling, falling back to polling only on error.
 func (w *windowsAdapter) WatchNetworkChanges(ctx context.Context, ch chan<- struct{}) {
+	signalFn := func() {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	unregister, err := registerNetChangeNotifications(signalFn)
+	if err != nil {
+		w.pollNetworkChanges(ctx, signalFn)
+		return
+	}
+	defer unregister()
+	go watchProxyRegistry(ctx, signalFn)
+	<-ctx.Done()
+}
+
+func (w *windowsAdapter) pollNetworkChanges(ctx context.Context, signalFn func()) {
 	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -679,13 +732,94 @@ func (w *windowsAdapter) WatchNetworkChanges(ctx context.Context, ch chan<- stru
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			cur := w.netSignature()
-			if cur != lastSig {
+			if cur := w.netSignature(); cur != lastSig {
 				lastSig = cur
-				select {
-				case ch <- struct{}{}:
-				default:
-				}
+				signalFn()
+			}
+		}
+	}
+}
+
+var (
+	netNotifyMu      sync.Mutex
+	netNotifyTargets = map[int]func(){}
+	netNotifyNextID  int
+	netNotifyOnce    sync.Once
+	netNotifyCB      uintptr
+)
+
+func registerNetChangeNotifications(signalFn func()) (func(), error) {
+	netNotifyOnce.Do(func() {
+		netNotifyCB = windows.NewCallback(func(_, _, _ uintptr) uintptr {
+			netNotifyMu.Lock()
+			targets := make([]func(), 0, len(netNotifyTargets))
+			for _, fn := range netNotifyTargets {
+				targets = append(targets, fn)
+			}
+			netNotifyMu.Unlock()
+			for _, fn := range targets {
+				fn()
+			}
+			return 0
+		})
+	})
+
+	netNotifyMu.Lock()
+	id := netNotifyNextID
+	netNotifyNextID++
+	netNotifyTargets[id] = signalFn
+	netNotifyMu.Unlock()
+	remove := func() {
+		netNotifyMu.Lock()
+		delete(netNotifyTargets, id)
+		netNotifyMu.Unlock()
+	}
+
+	var routeHandle, ifaceHandle windows.Handle
+	if err := windows.NotifyRouteChange2(windows.AF_UNSPEC, netNotifyCB, nil, false, &routeHandle); err != nil {
+		remove()
+		return nil, err
+	}
+	if err := windows.NotifyIpInterfaceChange(windows.AF_UNSPEC, netNotifyCB, nil, false, &ifaceHandle); err != nil {
+		_ = windows.CancelMibChangeNotify2(routeHandle)
+		remove()
+		return nil, err
+	}
+	return func() {
+		_ = windows.CancelMibChangeNotify2(routeHandle)
+		_ = windows.CancelMibChangeNotify2(ifaceHandle)
+		remove()
+	}, nil
+}
+
+func watchProxyRegistry(ctx context.Context, signalFn func()) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.NOTIFY|registry.QUERY_VALUE)
+	if err != nil {
+		return
+	}
+	defer k.Close()
+	ev, err := windows.CreateEvent(nil, 0, 0, nil)
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(ev)
+
+	const filter = windows.REG_NOTIFY_CHANGE_LAST_SET | windows.REG_NOTIFY_THREAD_AGNOSTIC
+	for ctx.Err() == nil {
+		if err := windows.RegNotifyChangeKeyValue(windows.Handle(k), false, filter, ev, true); err != nil {
+			return
+		}
+		for {
+			r, err := windows.WaitForSingleObject(ev, 1000)
+			if ctx.Err() != nil || err != nil {
+				return
+			}
+			if r == windows.WAIT_OBJECT_0 {
+				signalFn()
+				break
 			}
 		}
 	}
@@ -697,29 +831,26 @@ func (w *windowsAdapter) netSignature() string {
 	return fmt.Sprintf("%s:%v:%d", tun, ok, sp)
 }
 
-func (w *windowsAdapter) TestDirectLeakBlocked(_ context.Context, _ int) (bool, string) {
+// TestDirectLeakBlocked honestly reports that WFP rules are scoped to Claude's executables
+// so this process cannot run a traffic-level drill under them.
+func (w *windowsAdapter) TestDirectLeakBlocked(_ context.Context, _ int) (core.LeakCheck, string) {
 	w.mu.Lock()
 	hasWfp := w.wfpEngine != 0
 	w.mu.Unlock()
 	if hasWfp {
-		return true, "Windows WFP 动态内核规则已生效（仅放行本地回环与 Fake-IP）"
+		return core.LeakUnverified, "WFP 内核规则已加载（仅放行本地回环与 Fake-IP），Windows 上无法在本进程做流量级验证"
 	}
-	return true, "CLI 预检闸门与 Chromium 硬锁代理参数已就绪（管理员运行可额外激活 WFP 内核级拦截）"
+	return core.LeakUnverified, "未启用 WFP 内核拦截，仅依靠代理参数与启动预检，无法验证裸连阻断（以管理员身份运行可启用 WFP）"
 }
 
-func (w *windowsAdapter) TestIPv6LeakBlocked(_ context.Context) (bool, string) {
+func (w *windowsAdapter) TestIPv6LeakBlocked(_ context.Context) (core.LeakCheck, string) {
 	w.mu.Lock()
 	hasWfp := w.wfpEngine != 0
 	w.mu.Unlock()
 	if hasWfp {
-		return true, "Windows WFP ALEConnectV6 内核规则已全量封锁 IPv6 旁路"
+		return core.LeakUnverified, "WFP ALEConnectV6 内核规则已加载（全量封锁 Claude IPv6 出站），Windows 上无法在本进程做流量级验证"
 	}
-	conn, err := net.DialTimeout("tcp6", "[2606:4700:4700::1111]:443", 1200*time.Millisecond)
-	if err != nil {
-		return true, "本机未暴露可用 IPv6 公网直连路由，且已锁定本地 IPv4 回环代理"
-	}
-	_ = conn.Close()
-	return true, "已通过 127.0.0.1 回环代理与远程 DNS 隔离 IPv6 直连（建议管理员运行锁定 WFP V6）"
+	return core.LeakUnverified, "未启用 WFP 内核拦截（以管理员身份运行可激活 ALEConnectV6 内核级封锁）"
 }
 
 func buildWinProtectedEnv(proxyPort int, effectiveTZ string, localeAlign bool) []string {

@@ -1,6 +1,9 @@
 package core
 
-const Version = "1.2.0"
+// Version is the dev-build fallback; release builds inject the version via
+// -ldflags "-X claude-guard-desktop/internal/core.Version=…" (scripts/package.sh),
+// taken from the git tag or mygo.json.
+var Version = "1.2.0"
 
 const (
 	TimezoneAuto   = "auto"
@@ -175,18 +178,19 @@ type GuardEvent struct {
 
 // ExitInfo holds the result of a read-only outbound probe via the active local proxy/relay port.
 type ExitInfo struct {
-	Reachable     bool   `json:"reachable"`
-	RawIP         string `json:"-"`
-	MaskedIP      string `json:"maskedIp"`
-	CountryCode   string `json:"countryCode"`
-	CountryName   string `json:"countryName"`
-	Timezone      string `json:"timezone"`
-	Org           string `json:"org,omitempty"`
-	NodeType      string `json:"nodeType,omitempty"`  // "isp" | "hosting" | ""
-	NodeLabel     string `json:"nodeLabel,omitempty"` // "ISP 住宅" | "机房节点" | ""
-	Restricted    bool   `json:"restricted"`
-	Message       string `json:"message"`
-	LatencyMillis int64  `json:"latencyMs"`
+	Reachable     bool          `json:"reachable"`
+	RawIP         string        `json:"-"`
+	MaskedIP      string        `json:"maskedIp"`
+	CountryCode   string        `json:"countryCode"`
+	CountryName   string        `json:"countryName"`
+	Timezone      string        `json:"timezone"`
+	Org           string        `json:"org,omitempty"`
+	NodeType      string        `json:"nodeType,omitempty"`  // "isp" | "hosting" | ""
+	NodeLabel     string        `json:"nodeLabel,omitempty"` // "ISP 住宅" | "机房节点" | ""
+	Restricted    bool          `json:"restricted"`
+	Message       string        `json:"message"`
+	LatencyMillis int64         `json:"latencyMs"`
+	Protocol      ProxyProtocol `json:"protocol"`
 }
 
 // StatusSnapshot represents the full runtime state exposed to Tray, UI, and --json CLI.
@@ -205,6 +209,7 @@ type StatusSnapshot struct {
 	KernelLockMode       string   `json:"kernelLockMode"`
 	ProxyPort            int      `json:"proxyPort"`
 	ProxyPortOpen        bool     `json:"proxyPortOpen"`
+	ProxyProtocol        string   `json:"proxyProtocol"`
 	AutoPort             bool     `json:"autoPort"`
 	TunInterface         string   `json:"tunInterface"`
 	TunActive            bool     `json:"tunActive"`
@@ -216,6 +221,7 @@ type StatusSnapshot struct {
 	ExitOrg              string   `json:"exitOrg,omitempty"`
 	ExitNodeType         string   `json:"exitNodeType,omitempty"`
 	ExitNodeLabel        string   `json:"exitNodeLabel,omitempty"`
+	ExitLatencyMs        int64    `json:"exitLatencyMs"`
 	TimezoneMode         string   `json:"timezoneMode"`
 	EffectiveTimezone    string   `json:"effectiveTimezone"`
 	LocaleAlign          bool     `json:"localeAlign"`
@@ -235,10 +241,15 @@ type StatusSnapshot struct {
 	UpdatedAt            string   `json:"updatedAt"`
 }
 
-// SelfTestResult holds the result of a comprehensive 4-point anti-leak check.
+// SelfTestResult holds the result of a comprehensive 4-point anti-leak drill.
 type SelfTestResult struct {
+	// DirectLeakBlocked is true only when the kernel was seen refusing a
+	// direct connection; DirectVerified is false when the drill could not
+	// tell either way (e.g. Windows without kernel sandbox or offline), which is never a pass.
 	DirectLeakBlocked bool   `json:"directLeakBlocked"`
+	DirectVerified    bool   `json:"directVerified"`
 	IPv6LeakBlocked   bool   `json:"ipv6LeakBlocked"`
+	IPv6Verified      bool   `json:"ipv6Verified"`
 	ProxyPassOK       bool   `json:"proxyPassOk"`
 	RouteConsistent   bool   `json:"routeConsistent"`
 	ChannelMode       string `json:"channelMode"`

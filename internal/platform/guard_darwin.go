@@ -4,7 +4,9 @@ package platform
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +17,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"claude-guard-desktop/internal/core"
 )
@@ -28,7 +32,10 @@ const darwinSeatbeltProfile = `(version 1)
 (allow network-bind (local ip "localhost:*"))
 `
 
-const darwinLaunchAgentLabel = "com.claudeguard.desktop"
+const (
+	darwinLaunchAgentLabel = "com.claudeguard.desktop"
+	systemProxyPrefs       = "/Library/Preferences/SystemConfiguration/preferences.plist"
+)
 
 type darwinAdapter struct{}
 
@@ -148,8 +155,24 @@ func (d *darwinAdapter) FindClaudeDesktopApp() string {
 	return ""
 }
 
+// IsClaudeDesktopRunning queries kern.proc.all via sysctl instead of spawning pgrep,
+// so 2-second watchdog checks cost zero subprocesses.
 func (d *darwinAdapter) IsClaudeDesktopRunning() bool {
-	return len(d.claudeDesktopPIDs()) > 0
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return len(d.claudeDesktopPIDs()) > 0
+	}
+	self := os.Getpid()
+	for i := range procs {
+		p := &procs[i].Proc
+		if int(p.P_pid) == self {
+			continue
+		}
+		if comm := unix.ByteSliceToString(p.P_comm[:]); comm == "Claude" || strings.HasPrefix(comm, "Claude Helper") {
+			return true
+		}
+	}
+	return false
 }
 
 // IsClaudeDesktopUnprotected reports whether the main Claude.app browser process was launched
@@ -177,11 +200,10 @@ func (d *darwinAdapter) IsClaudeDesktopUnprotected() bool {
 		if !strings.Contains(cmdStr, "/Claude.app/Contents/MacOS/Claude") {
 			continue
 		}
-		// Ignore Electron child helpers (--type=renderer / gpu-process / utility / crashpad)
 		if strings.Contains(cmdStr, "--type=") || strings.Contains(cmdStr, "crashpad") {
 			continue
 		}
-		if !strings.Contains(cmdStr, "--proxy-server=http://127.0.0.1:") {
+		if !strings.Contains(cmdStr, "--proxy-server=") {
 			return true
 		}
 	}
@@ -415,9 +437,6 @@ func (d *darwinAdapter) IsAutoStartEnabled() bool {
 	return err == nil
 }
 
-// ExecProtectedClaudeCLI launches realClaude inside macOS Seatbelt.
-// When keepAliveProcess is true (e.g. an in-process Dedicated IP relay is serving this CLI invocation
-// because the tray app is closed), it supervises the child process until exit instead of replacing PID.
 func (d *darwinAdapter) ExecProtectedClaudeCLI(realClaude string, args []string, proxyPort int, effectiveTZ string, localeAlign bool, keepAliveProcess bool) int {
 	env := buildProtectedEnv(proxyPort, effectiveTZ, localeAlign)
 	if !keepAliveProcess {
@@ -476,8 +495,7 @@ func execPassthrough(realClaude string, args []string) int {
 	return 0
 }
 
-func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, effectiveTZ string, localeAlign bool) error {
-	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
+func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, _ int, proxyURL string, effectiveTZ string, localeAlign bool) error {
 	openArgs := []string{
 		"-a", appPath,
 		"--env", "HTTP_PROXY=" + proxyURL,
@@ -502,6 +520,41 @@ func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, e
 }
 
 func (d *darwinAdapter) WatchNetworkChanges(ctx context.Context, ch chan<- struct{}) {
+	sig := func() {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	go watchFileStamp(ctx, systemProxyPrefs, 2*time.Second, sig)
+	d.watchRoutes(ctx, sig)
+}
+
+func watchFileStamp(ctx context.Context, path string, every time.Duration, signalFn func()) {
+	stamp := func() string {
+		st, err := os.Stat(path)
+		if err != nil {
+			return ""
+		}
+		return fmt.Sprintf("%d:%d", st.ModTime().UnixNano(), st.Size())
+	}
+	last := stamp()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if cur := stamp(); cur != last {
+				last = cur
+				signalFn()
+			}
+		}
+	}
+}
+
+func (d *darwinAdapter) watchRoutes(ctx context.Context, signalFn func()) {
 	for {
 		if ctx.Err() != nil {
 			return
@@ -516,32 +569,73 @@ func (d *darwinAdapter) WatchNetworkChanges(ctx context.Context, ch chan<- struc
 		}
 		scanner := bufio.NewScanner(stdout)
 		for scanner.Scan() {
-			select {
-			case ch <- struct{}{}:
-			default:
-			}
+			signalFn()
 		}
 		_ = cmd.Wait()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
 	}
 }
 
-func (d *darwinAdapter) TestDirectLeakBlocked(ctx context.Context, _ int) (bool, string) {
-	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", darwinSeatbeltProfile,
-		"/usr/bin/curl", "-4", "-sS", "--noproxy", "*", "--max-time", "2", "https://1.1.1.1/cdn-cgi/trace")
-	err := cmd.Run()
+// TestDirectLeakBlocked runs this binary's IPv4 leak probe inside the Seatbelt profile:
+// only a kernel denial (EPERM/EACCES) is a verified pass; offline/other errors report LeakUnverified.
+func (d *darwinAdapter) TestDirectLeakBlocked(ctx context.Context, _ int) (core.LeakCheck, string) {
+	return runDarwinSandboxLeakProbe(ctx, false)
+}
+
+func (d *darwinAdapter) TestIPv6LeakBlocked(ctx context.Context) (core.LeakCheck, string) {
+	return runDarwinSandboxLeakProbe(ctx, true)
+}
+
+func runDarwinSandboxLeakProbe(ctx context.Context, ipv6 bool) (core.LeakCheck, string) {
+	self, err := os.Executable()
 	if err != nil {
-		return true, "macOS Seatbelt 内核毫秒级拒绝 IPv4 裸连"
+		return core.LeakUnverified, "无法定位自身可执行文件：" + err.Error()
 	}
-	return false, "警告：沙盒内 IPv4 直连测试未被阻断"
+	sbArgs := []string{"-p", darwinSeatbeltProfile, self, "__leakprobe"}
+	label := "1.1.1.1:443"
+	if ipv6 {
+		sbArgs = append(sbArgs, "-6")
+		label = "IPv6 [2606:4700:4700::1111]:443"
+	}
+
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", sbArgs...)
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+
+	code := 0
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+	case errors.As(err, &exitErr):
+		code = exitErr.ExitCode()
+	default:
+		return core.LeakUnverified, "无法启动 sandbox-exec：" + err.Error()
+	}
+	reason := lastLine(stderr.String())
+	switch {
+	case ctx.Err() != nil:
+		return core.LeakUnverified, "自检超时，未能完成裸连测试"
+	case code == core.LeakProbeConnected:
+		return core.LeakOpen, "警告：沙盒内直连 " + label + " 成功，裸连未被阻断"
+	case code == core.LeakProbeDenied:
+		return core.LeakBlocked, "Seatbelt 内核已拒绝沙盒内直连 " + label + " (operation not permitted)"
+	case ipv6 && code == core.LeakProbeNoRoute:
+		return core.LeakBlocked, "Seatbelt 沙盒已挂载且本机无公网 IPv6 直连路由"
+	case code == core.LeakProbeOtherError, code == core.LeakProbeNoRoute:
+		return core.LeakUnverified, "沙盒内直连失败，但并非被沙盒拒绝（可能未联网）：" + reason
+	default:
+		return core.LeakUnverified, fmt.Sprintf("沙盒测试异常退出 (code %d)：%s", code, reason)
+	}
 }
 
-func (d *darwinAdapter) TestIPv6LeakBlocked(ctx context.Context) (bool, string) {
-	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", darwinSeatbeltProfile,
-		"/usr/bin/curl", "-6", "-sS", "--noproxy", "*", "--max-time", "2", "https://[2606:4700:4700::1111]/cdn-cgi/trace")
-	if err := cmd.Run(); err != nil {
-		return true, "IPv6 旁路直连已被内核沙盒完全阻断"
-	}
-	return false, "警告：检测到 IPv6 旁路裸连风险"
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
 }
 
 func buildProtectedEnv(proxyPort int, effectiveTZ string, localeAlign bool) []string {

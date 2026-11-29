@@ -23,7 +23,7 @@ import (
 func main() {
 	selfExe, _ := os.Executable()
 
-	// Fast CLI / Shim / IDE Wrapper dispatch before initializing desktop runtime
+	// Fast CLI / Shim / IDE Wrapper / Sandbox Leak Probe dispatch before initializing desktop runtime
 	if len(os.Args) > 1 {
 		sub := os.Args[1]
 		rest := os.Args[2:]
@@ -34,6 +34,11 @@ func main() {
 		case "__wrap":
 			ctrl := platform.NewController(selfExe, nil)
 			os.Exit(ctrl.RunIDEWrapper(rest))
+		case "__leakprobe":
+			if len(rest) > 0 && rest[0] == "-6" {
+				os.Exit(core.RunLeakProbeV6())
+			}
+			os.Exit(core.RunLeakProbe())
 		case "on", "off", "status", "test", "uninstall", "gen-preset", "--help", "-h", "help":
 			os.Exit(runCLI(selfExe, sub, rest))
 		case "--render-preview":
@@ -86,7 +91,6 @@ func main() {
 		desktop.MarkQuitting()
 		ctrl.Shutdown()
 	})
-	// Stay resident in system tray when control window is closed
 	mygo.App.OnWindowAllClosed(func() {})
 	mygo.App.WhenReady(desktop.Ready)
 
@@ -196,10 +200,27 @@ func runCLI(selfExe, sub string, args []string) int {
 			enc, _ := json.MarshalIndent(res, "", "  ")
 			fmt.Println(string(enc))
 		} else {
-			fmt.Printf("[1/4] IPv4 直连阻断: %v — %s\n", res.DirectLeakBlocked, res.DirectDetail)
-			fmt.Printf("[2/4] IPv6 旁路阻断: %v — %s\n", res.IPv6LeakBlocked, res.IPv6Detail)
-			fmt.Printf("[3/4] 代理出口核验: %v — %s\n", res.ProxyPassOK, res.ProxyDetail)
-			fmt.Printf("[4/4] 分流路由一致: %v — %s\n", res.RouteConsistent, res.RouteDetail)
+			statusLabel := func(verified, ok bool) string {
+				if !verified {
+					return "UNVERIFIED"
+				}
+				if ok {
+					return "PASS"
+				}
+				return "FAIL"
+			}
+			proxyLbl := "FAIL"
+			if res.ProxyPassOK {
+				proxyLbl = "PASS"
+			}
+			routeLbl := "FAIL"
+			if res.RouteConsistent {
+				routeLbl = "PASS"
+			}
+			fmt.Printf("[1/4] IPv4 直连阻断: %s — %s\n", statusLabel(res.DirectVerified, res.DirectLeakBlocked), res.DirectDetail)
+			fmt.Printf("[2/4] IPv6 旁路阻断: %s — %s\n", statusLabel(res.IPv6Verified, res.IPv6LeakBlocked), res.IPv6Detail)
+			fmt.Printf("[3/4] 代理出口核验: %s — %s\n", proxyLbl, res.ProxyDetail)
+			fmt.Printf("[4/4] 分流路由一致: %s — %s\n", routeLbl, res.RouteDetail)
 		}
 	case "uninstall":
 		if err := ctrl.UninstallAll(); err != nil {
@@ -280,7 +301,7 @@ func printOutput(snap core.StatusSnapshot, asJSON bool) {
 
 func renderPreviewFiles(outDir string) int {
 	_ = os.MkdirAll(outDir, 0o755)
-	snapLocalOn := core.StatusSnapshot{
+	snapOn := core.StatusSnapshot{
 		Version:              core.Version,
 		Platform:             "darwin",
 		Enabled:              true,
@@ -288,6 +309,7 @@ func renderPreviewFiles(outDir string) int {
 		WatchdogActive:       true,
 		ProxyPort:            7890,
 		ProxyPortOpen:        true,
+		ProxyProtocol:        "mixed",
 		AutoPort:             true,
 		TunInterface:         "utun5",
 		TunActive:            true,
@@ -305,15 +327,18 @@ func renderPreviewFiles(outDir string) int {
 		GuardDesktopLaunch:   true,
 		ProtectIDEExtensions: true,
 		ProtectedIDEs:        []string{"Cursor", "VS Code"},
+		ExitRestricted:       false,
+		ExitLatencyMs:        128,
 		StatusNote:           "出口地区受支持",
 		ClaudeCLIPath:        "/Users/user/.local/bin/claude",
+		ClaudeAppPath:        "/Applications/Claude.app",
 		ClaudeAppInstalled:   true,
-		LastEventSummary:     "00:18 · 四合一防漏自检通过",
-		EventCount:           3,
-		UpdatedAt:            "00:18:20",
+		ClaudeAppRunning:     true,
+		KernelLockMode:       "macOS Seatbelt 内核级防直连 + 路由断连急停",
+		UpdatedAt:            "19:18:00",
 	}
 
-	snapUpstream := snapLocalOn
+	snapUpstream := snapOn
 	snapUpstream.ChannelMode = core.ChannelUpstream
 	snapUpstream.UpstreamConfigured = true
 	snapUpstream.UpstreamSummary = "美西原生 ISP · us-west.isp.example:10002"
@@ -323,30 +348,68 @@ func renderPreviewFiles(outDir string) int {
 	snapUpstream.LocalChainPort = 7890
 	snapUpstream.ProxyPort = 17890
 
-	snapManualOff := snapLocalOn
-	snapManualOff.Enabled = false
-	snapManualOff.AutoPort = false
-	snapManualOff.TimezoneMode = "America/New_York"
-	snapManualOff.EffectiveTimezone = "America/New_York"
+	snapOff := snapOn
+	snapOff.Enabled = false
+	snapOff.AutoPort = false
+
+	snapBlocked := snapOn
+	snapBlocked.ProxyPortOpen = false
+	snapBlocked.ExitReachable = false
+	snapBlocked.TunActive = false
+
+	test := &core.SelfTestResult{
+		DirectLeakBlocked: true,
+		DirectVerified:    true,
+		IPv6LeakBlocked:   true,
+		IPv6Verified:      true,
+		ProxyPassOK:       true,
+		RouteConsistent:   true,
+		ProxyPort:         7890,
+		DirectDetail:      "Seatbelt 内核已拒绝沙盒内直连 1.1.1.1:443 (operation not permitted)",
+		IPv6Detail:        "Seatbelt 内核已拒绝沙盒内直连 IPv6 [2606:4700:4700::1111]:443 (operation not permitted)",
+		ProxyDetail:       "经 127.0.0.1:7890 → 美国 (179.253.*.* · ISP 住宅) · America/Los_Angeles",
+		RouteDetail:       "claude.ai 路由出口与主节点一致",
+	}
+	unverified := &core.SelfTestResult{
+		DirectVerified:  false,
+		IPv6Verified:    false,
+		ProxyPassOK:     true,
+		RouteConsistent: true,
+		ProxyPort:       7890,
+		DirectDetail:    "未启用 WFP 内核拦截，仅依靠代理参数与启动预检，无法验证裸连阻断（以管理员身份运行可启用 WFP）",
+		IPv6Detail:      "未启用 WFP 内核拦截（以管理员身份运行可激活 ALEConnectV6 内核级封锁）",
+		ProxyDetail:     "经 127.0.0.1:7890 → 美国 (179.253.*.* · ISP 住宅)",
+		RouteDetail:     "claude.ai 路由出口与主节点一致",
+	}
+	events := [][3]string{
+		{"19:12:04", "ok", "已开启防直连保护，终端、桌面端与编辑器插件即刻生效"},
+		{"19:14:37", "warn", "代理通道已断开，已阻断 Claude 联网"},
+		{"19:14:41", "ok", "代理通道已恢复监听 (127.0.0.1:7890)"},
+		{"19:16:02", "", "已切换至 Claude 专属静态 IP 通道（与本机梯子零冲突）"},
+		{"19:18:00", "ok", "自检通过 · 裸连已阻断 · 经 127.0.0.1:17890 → 美国 (179.253.*.*)"},
+	}
+	okMsg := "自检通过 · 裸连已阻断 · 经 127.0.0.1:7890 → 美国 (179.253.*.*)"
 
 	previews := []struct {
-		name      string
-		snap      core.StatusSnapshot
-		portMode  int
-		feedback  string
-		level     int
-		dark      bool
-		openModal bool
+		name string
+		pv   uiapp.Preview
 	}{
-		{"panel_on", snapLocalOn, 0, "✓ 裸连已阻断 · 美国 (179.253.*.* · ISP 住宅) · America/Los_Angeles", 1, false, false},
-		{"panel_upstream", snapUpstream, 0, "✓ 专属 IP 已就绪：美国 (179.253.*.*) · 仅接管 Claude 零冲突", 1, false, false},
-		{"panel_modal", snapUpstream, 0, "", 0, false, true},
-		{"panel_on_dark", snapUpstream, 0, "✓ 裸连已阻断 · 美国 (179.253.*.* · ISP 住宅) · IPv6防漏通过", 1, true, false},
-		{"panel_off_manual", snapManualOff, 1, "已切换为手动指定端口", 0, false, false},
+		{"overview", uiapp.Preview{Snap: snapOn, Page: "overview", Feedback: okMsg, Tone: 1, Events: events}},
+		{"overview_dark", uiapp.Preview{Snap: snapUpstream, Page: "overview", Feedback: okMsg, Tone: 1, Events: events, Dark: true}},
+		{"overview_blocked", uiapp.Preview{Snap: snapBlocked, Page: "overview", Feedback: "已阻止启动：未检测到运行中的代理软件", Tone: 3, Events: events}},
+		{"network", uiapp.Preview{Snap: snapOn, Page: "network", Events: events}},
+		{"network_upstream", uiapp.Preview{Snap: snapUpstream, Page: "network", Events: events}},
+		{"network_modal", uiapp.Preview{Snap: snapUpstream, Page: "network", OpenUpstreamModal: true, Events: events}},
+		{"network_manual_dark", uiapp.Preview{Snap: snapOff, Page: "network", PortMode: 1, Dark: true}},
+		{"guard", uiapp.Preview{Snap: snapOn, Page: "guard", Events: events}},
+		{"diagnostics", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Feedback: okMsg, Tone: 1, Test: test, Events: events}},
+		{"diagnostics_dark", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Test: test, Events: events, Dark: true}},
+		{"diagnostics_unverified", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Test: unverified, Events: events,
+			Feedback: "裸连阻断未验证 · " + unverified.DirectDetail, Tone: 2}},
+		{"system", uiapp.Preview{Snap: snapOn, Page: "system"}},
 	}
 	for _, p := range previews {
-		img := uiapp.RenderPreview(p.snap, p.portMode, p.feedback, p.level, p.dark, p.openModal)
-		if err := savePNG(outDir+"/"+p.name+".png", img); err != nil {
+		if err := savePNG(outDir+"/"+p.name+".png", uiapp.RenderPreview(p.pv)); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -19,12 +20,64 @@ import (
 )
 
 const (
-	PanelWidth  = 424
-	PanelHeight = 668
+	PanelWidth  = 800
+	PanelHeight = 640
+
+	minPanelWidth  = 720
+	minPanelHeight = 520
+
+	sidebarWidth = 212
+	maxEvents    = 60
 )
 
-// DesktopUI manages the system tray icon, native context menu, and single-focus control window.
-// When closed, the window is destroyed so GPU buffers are completely freed while resident in tray.
+// Pages of the control window.
+const (
+	pageOverview = "overview"
+	pageNetwork  = "network"
+	pageGuard    = "guard"
+	pageDiag     = "diagnostics"
+	pageSystem   = "system"
+)
+
+type navEntry struct {
+	id, title, desc string
+	icon            *ui.SVG
+}
+
+type navGroup struct {
+	title string
+	items []navEntry
+}
+
+var navGroups = []navGroup{
+	{"MONITOR", []navEntry{
+		{pageOverview, "概览", "实时防护状态与网络环境总览", NavOverviewSVG},
+		{pageNetwork, "网络", "专属 IP / 本地代理通道、出口与虚拟时区", NavNetworkSVG},
+	}},
+	{"DEFENSE", []navEntry{
+		{pageGuard, "防护", "终端 CLI、编辑器插件与桌面端的防直连接管", NavGuardSVG},
+		{pageDiag, "诊断", "四合一防漏自检与运行事件日志", NavDiagSVG},
+	}},
+	{"SYSTEM", []navEntry{
+		{pageSystem, "系统", "版本信息、受限地区与维护操作", NavSystemSVG},
+	}},
+}
+
+var navOrder = func() []navEntry {
+	var all []navEntry
+	for _, g := range navGroups {
+		all = append(all, g.items...)
+	}
+	return all
+}()
+
+type logEvent struct {
+	at   string
+	tone tone
+	text string
+}
+
+// DesktopUI manages the system tray icon, native context menu, and the control window.
 type DesktopUI struct {
 	ctrl       *platform.Controller
 	win        *mygo.Window
@@ -32,16 +85,29 @@ type DesktopUI struct {
 	quitting   bool
 	startShown bool
 
-	// Main panel UI state
+	// UI-thread state
+	page             string
 	snap             core.StatusSnapshot
+	hasSnap          bool
+	snapAt           time.Time
+	cfg              core.Config
 	switchOn         bool
 	channelSeg       int // 0 = 本地代理, 1 = 专属 IP
 	portMode         int // 0 = 自动识别, 1 = 手动指定
 	portInput        string
 	tzMode           string
+	localeOn         bool
+	autoStartOn      bool
+	guardDeskOn      bool
+	ideProtectOn     bool
 	busy             bool
+	testing          bool
 	feedback         string
-	feedbackLevel    int // 0 = neutral, 1 = success, 2 = danger
+	feedbackTone     tone
+	events           []logEvent
+	lastTest         *core.SelfTestResult
+	lastTestAt       string
+	lastTestDuration time.Duration
 	confirmUninstall bool
 
 	// Dedicated IP modal state
@@ -57,72 +123,104 @@ type DesktopUI struct {
 	modalBusy         bool
 	modalFeedback     string
 	modalLevel        int
-
-	// Events log modal state
-	showEventsModal bool
-	cachedEvents    []core.GuardEvent
 }
 
 func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
 	cfg := core.LoadConfig()
-	pmode := 0
+	mode := 0
 	if !cfg.AutoPort {
-		pmode = 1
+		mode = 1
 	}
 	cseg := 0
 	if cfg.ChannelMode == core.ChannelUpstream {
 		cseg = 1
 	}
 	d := &DesktopUI{
-		ctrl:       ctrl,
-		startShown: showOnLaunch,
-		switchOn:   cfg.Enabled,
-		channelSeg: cseg,
-		portMode:   pmode,
-		portInput:  strconv.Itoa(cfg.CustomPort),
-		tzMode:     cfg.TimezoneMode,
+		ctrl:         ctrl,
+		startShown:   showOnLaunch,
+		page:         pageOverview,
+		cfg:          cfg,
+		switchOn:     cfg.Enabled,
+		channelSeg:   cseg,
+		portMode:     mode,
+		portInput:    strconv.Itoa(cfg.CustomPort),
+		tzMode:       cfg.TimezoneMode,
+		localeOn:     cfg.LocaleAlign,
+		autoStartOn:  cfg.AutoStart,
+		guardDeskOn:  cfg.GuardDesktopLaunch,
+		ideProtectOn: cfg.ProtectIDEExtensions,
+		events:       loadEventLog(),
 	}
 	d.loadUpstreamDraft(cfg.Upstream)
 	return d
 }
 
-// RenderPreview generates an offscreen @2x Retina image of the control panel for visual verification.
-func RenderPreview(snap core.StatusSnapshot, portMode int, feedback string, level int, dark bool, openUpstreamModal bool) *image.RGBA {
-	tzm := snap.TimezoneMode
+// Preview describes one offscreen rendering of the control window.
+type Preview struct {
+	Snap              core.StatusSnapshot
+	Page              string
+	PortMode          int
+	Feedback          string
+	Tone              int // 0 = neutral, 1 = success, 2 = warning, 3 = danger
+	Dark              bool
+	OpenUpstreamModal bool
+	Test              *core.SelfTestResult
+	Events            [][3]string // time, tone ("ok"/"warn"/"err"/""), text
+}
+
+// RenderPreview generates an offscreen @2x Retina image of the control window for visual verification.
+func RenderPreview(pv Preview) *image.RGBA {
+	cseg := 0
+	if pv.Snap.ChannelMode == core.ChannelUpstream {
+		cseg = 1
+	}
+	tzm := pv.Snap.TimezoneMode
 	if tzm == "" {
 		tzm = core.TimezoneAuto
 	}
-	cseg := 0
-	if snap.ChannelMode == core.ChannelUpstream {
-		cseg = 1
-	}
-	pport := snap.ProxyPort
+	pport := pv.Snap.ProxyPort
 	if pport <= 0 {
 		pport = 7890
 	}
 	d := &DesktopUI{
-		snap:              snap,
-		switchOn:          snap.Enabled,
+		page:              pv.Page,
+		snap:              pv.Snap,
+		hasSnap:           true,
+		cfg:               core.DefaultConfig(),
+		switchOn:          pv.Snap.Enabled,
 		channelSeg:        cseg,
-		portMode:          portMode,
+		portMode:          pv.PortMode,
 		portInput:         strconv.Itoa(pport),
 		tzMode:            tzm,
-		feedback:          feedback,
-		feedbackLevel:     level,
-		showUpstreamModal: openUpstreamModal,
+		localeOn:          pv.Snap.LocaleAlign,
+		autoStartOn:       pv.Snap.AutoStart,
+		guardDeskOn:       pv.Snap.GuardDesktopLaunch,
+		ideProtectOn:      pv.Snap.ProtectIDEExtensions,
+		feedback:          pv.Feedback,
+		feedbackTone:      tone(pv.Tone),
+		lastTest:          pv.Test,
+		showUpstreamModal: pv.OpenUpstreamModal,
 		upLabel:           "美西原生 ISP",
 		upHost:            "us-west.isp.example",
 		upPort:            "10002",
 		upUser:            "example",
-		upProtoSeg:        0,
-		upDialSeg:         0,
 	}
-	if openUpstreamModal {
+	if pv.OpenUpstreamModal {
 		d.modalFeedback = "✓ 连通正常：美国 · 179.253.*.* · ISP 住宅 (借道 :7890)"
 		d.modalLevel = 1
 	}
+	if d.page == "" {
+		d.page = pageOverview
+	}
+	if pv.Test != nil {
+		d.lastTestAt, d.lastTestDuration = pv.Snap.UpdatedAt, 1240*time.Millisecond
+	}
+	for _, e := range pv.Events {
+		tn := map[string]tone{"ok": toneGood, "warn": toneWarn, "err": toneBad}[e[1]]
+		d.events = append(d.events, logEvent{at: e[0], tone: tn, text: e[2]})
+	}
 	view := d.View
-	if dark {
+	if pv.Dark {
 		view = func(c *ui.Context) {
 			c.SetTheme(ui.DarkTheme())
 			d.View(c)
@@ -161,8 +259,24 @@ func (d *DesktopUI) loadUpstreamDraft(u core.UpstreamConfig) {
 	}
 }
 
+func (d *DesktopUI) applyParsedUpstream(u core.UpstreamConfig) {
+	d.upHost = u.Host
+	d.upPort = strconv.Itoa(u.Port)
+	d.upUser = u.Username
+	d.upPass = u.Password
+	switch u.Protocol {
+	case core.UpstreamProtoHTTP:
+		d.upProtoSeg = 1
+	case core.UpstreamProtoSOCKS5:
+		d.upProtoSeg = 2
+	case core.UpstreamProtoHTTPS:
+		d.upProtoSeg = 3
+	default:
+		d.upProtoSeg = 0
+	}
+}
+
 func (d *DesktopUI) buildUpstreamFromDraft() (core.UpstreamConfig, error) {
-	// If quick-paste line is non-empty and host is still blank, parse it first
 	if strings.TrimSpace(d.upHost) == "" && strings.TrimSpace(d.upQuickLine) != "" {
 		if parsed, err := core.ParseProxyLine(d.upQuickLine); err == nil {
 			d.applyParsedUpstream(parsed)
@@ -202,21 +316,62 @@ func (d *DesktopUI) buildUpstreamFromDraft() (core.UpstreamConfig, error) {
 	}, nil
 }
 
-func (d *DesktopUI) applyParsedUpstream(u core.UpstreamConfig) {
-	d.upHost = u.Host
-	d.upPort = strconv.Itoa(u.Port)
-	d.upUser = u.Username
-	d.upPass = u.Password
-	switch u.Protocol {
-	case core.UpstreamProtoHTTP:
-		d.upProtoSeg = 1
-	case core.UpstreamProtoSOCKS5:
-		d.upProtoSeg = 2
-	case core.UpstreamProtoHTTPS:
-		d.upProtoSeg = 3
-	default:
-		d.upProtoSeg = 0
+func (d *DesktopUI) openUpstreamEditor() {
+	cfg := core.LoadConfig()
+	d.loadUpstreamDraft(cfg.Upstream)
+	d.upQuickLine = ""
+	d.modalFeedback = ""
+	d.modalLevel = 0
+	d.showUpstreamModal = true
+}
+
+func (d *DesktopUI) timezoneSummaryText() string {
+	mode := d.tzMode
+	if mode == "" {
+		mode = core.TimezoneAuto
 	}
+	if mode == core.TimezoneAuto {
+		if d.snap.EffectiveTimezone != "" {
+			return "自动 · " + d.snap.EffectiveTimezone
+		}
+		return "自动跟随节点"
+	}
+	if mode == core.TimezoneSystem {
+		return "保持系统默认"
+	}
+	return core.TimezoneOptionLabel(mode)
+}
+
+func (d *DesktopUI) popTimezoneMenu() {
+	if d.win == nil || d.win.IsDestroyed() {
+		return
+	}
+	var items []*mygo.MenuItem
+	for _, opt := range core.TimezoneOptions {
+		val := opt.Value
+		sub := ""
+		if val == core.TimezoneAuto && d.snap.EffectiveTimezone != "" {
+			sub = "当前匹配: " + d.snap.EffectiveTimezone
+		} else if val != core.TimezoneAuto && val != core.TimezoneSystem {
+			sub = val
+		}
+		items = append(items, &mygo.MenuItem{
+			Label:    opt.Label,
+			Subtitle: sub,
+			Type:     mygo.MenuItemRadio,
+			Checked:  d.tzMode == val || (d.tzMode == "" && val == core.TimezoneAuto),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				d.triggerTimezoneChange(val)
+			},
+		})
+	}
+	mygo.NewMenu(items).Popup(d.win)
+}
+
+func (d *DesktopUI) clearAllLogs() {
+	d.events = nil
+	_ = os.Remove(eventLogPath())
+	core.ClearEvents()
 }
 
 func (d *DesktopUI) Ready() {
@@ -269,31 +424,40 @@ func (d *DesktopUI) Ready() {
 	}
 }
 
+// dispatchUI runs fn on the main thread, which owns all UI state, and redraws
+// the window if one is open. Background goroutines never mutate DesktopUI directly.
 func (d *DesktopUI) dispatchUI(fn func()) {
-	if d.win != nil && !d.win.IsDestroyed() {
-		d.win.Update(fn)
-		return
-	}
-	fn()
+	mygo.App.WhenReady(func() {
+		if d.win != nil && !d.win.IsDestroyed() {
+			d.win.Update(fn)
+			return
+		}
+		fn()
+	})
 }
 
 func (d *DesktopUI) ensureWindow() *mygo.Window {
 	if d.win != nil && !d.win.IsDestroyed() {
 		return d.win
 	}
+	width, height := PanelWidth, PanelHeight
+	if wa := mygo.Screen.PrimaryDisplay().WorkArea; wa.Width > 0 && wa.Height > 0 {
+		width = max(min(width, wa.Width-48), minPanelWidth)
+		height = max(min(height, wa.Height-64), minPanelHeight)
+	}
 	opts := mygo.WindowOptions{
 		Title:             "Claude Guard",
-		Width:             PanelWidth,
-		Height:            PanelHeight,
+		Width:             width,
+		Height:            height,
+		MinWidth:          minPanelWidth,
+		MinHeight:         minPanelHeight,
 		Hidden:            true,
-		DisableResize:     true,
-		DisableMaximize:   true,
 		DisableFullScreen: true,
 		Content:           ui.View(d.View),
 	}
 	if runtime.GOOS == "darwin" {
 		opts.TitleBarStyle = mygo.TitleBarHidden
-		opts.TrafficLightPosition = &mygo.Point{X: 16, Y: 16}
+		opts.TrafficLightPosition = &mygo.Point{X: 18, Y: 18}
 	}
 	win := mygo.NewWindow(opts)
 	_ = win.SetIcon(AppIconPNG(256))
@@ -321,7 +485,9 @@ func (d *DesktopUI) closeWindowToTray() {
 }
 
 func (d *DesktopUI) applySnapshot(snap core.StatusSnapshot) {
-	d.snap = snap
+	prev, had := d.snap, d.hasSnap
+	d.snap, d.hasSnap, d.snapAt = snap, true, time.Now()
+	d.cfg = core.LoadConfig()
 	d.switchOn = snap.Enabled
 	if snap.ChannelMode == core.ChannelUpstream {
 		d.channelSeg = 1
@@ -333,16 +499,65 @@ func (d *DesktopUI) applySnapshot(snap core.StatusSnapshot) {
 	} else {
 		d.portMode = 1
 	}
-	if snap.ProxyPort > 0 && d.portMode == 0 && snap.ChannelMode == core.ChannelLocal {
+	if snap.ProxyPort > 0 && d.portMode == 0 && snap.ChannelMode != core.ChannelUpstream {
 		d.portInput = strconv.Itoa(snap.ProxyPort)
 	}
 	if snap.TimezoneMode != "" {
 		d.tzMode = snap.TimezoneMode
 	}
+	d.localeOn = snap.LocaleAlign
+	d.autoStartOn = snap.AutoStart
+	d.guardDeskOn = snap.GuardDesktopLaunch
+	d.ideProtectOn = snap.ProtectIDEExtensions
+
+	if had {
+		switch {
+		case !prev.ClaudeAppFrozen && snap.ClaudeAppFrozen:
+			d.logEvent(toneBad, "检测到节点异常或断开，已急停冻结 Claude 桌面端")
+		case prev.ClaudeAppFrozen && !snap.ClaudeAppFrozen:
+			d.logEvent(toneGood, "安全代理出口已恢复，Claude 桌面端已自动唤醒")
+		}
+		if snap.Enabled && prev.Enabled {
+			switch {
+			case prev.ProxyPortOpen && !snap.ProxyPortOpen:
+				d.logEvent(toneWarn, "代理通道已断开，已阻断 Claude 联网")
+			case !prev.ProxyPortOpen && snap.ProxyPortOpen:
+				d.logEvent(toneGood, fmt.Sprintf("代理通道已恢复监听 (127.0.0.1:%d)", snap.ProxyPort))
+			}
+		}
+	}
+
 	if d.tray != nil {
 		d.tray.SetIcon(TrayIconPNG(snap.Enabled), runtime.GOOS == "darwin")
 		d.tray.SetToolTip(d.trayStatusLine())
 	}
+}
+
+func (d *DesktopUI) progress(text string) {
+	d.feedback, d.feedbackTone = text, toneNeutral
+}
+
+func (d *DesktopUI) report(tn tone, text string) {
+	d.feedback, d.feedbackTone = text, tn
+	d.logEvent(tn, text)
+	if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
+		title := map[tone]string{toneGood: "Claude Guard ✓", toneWarn: "Claude Guard · 注意", toneBad: "Claude Guard · 已拦截"}[tn]
+		if title == "" {
+			title = "Claude Guard"
+		}
+		if mygo.NotificationsSupported() {
+			_ = mygo.NewNotification(mygo.NotificationOptions{Title: title, Body: text}).Show()
+		}
+	}
+}
+
+func (d *DesktopUI) logEvent(tn tone, text string) {
+	now := time.Now()
+	d.events = append(d.events, logEvent{at: now.Format("15:04:05"), tone: tn, text: text})
+	if len(d.events) > maxEvents {
+		d.events = d.events[len(d.events)-maxEvents:]
+	}
+	appendEventLog(now, tn, text)
 }
 
 func (d *DesktopUI) trayStatusLine() string {
@@ -356,11 +571,11 @@ func (d *DesktopUI) trayStatusLine() string {
 		return "Claude Guard：已开启（通道未就绪，已阻断联网）"
 	}
 	if d.snap.ExitReachable {
-		tag := ""
+		tag := "保护中"
 		if d.snap.ChannelMode == core.ChannelUpstream {
-			tag = "专属IP · "
+			tag = "专属IP"
 		}
-		return fmt.Sprintf("Claude Guard：%s%s (%s)", tag, d.snap.ExitCountryName, d.snap.ExitIPMasked)
+		return fmt.Sprintf("Claude Guard：%s · %s (%s)", tag, d.snap.ExitCountryName, d.snap.ExitIPMasked)
 	}
 	return "Claude Guard：已开启 · " + d.snap.StatusNote
 }
@@ -398,6 +613,7 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 			Checked: d.snap.ChannelMode == core.ChannelUpstream,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				if !d.snap.UpstreamConfigured {
+					d.page = pageNetwork
 					d.ShowWindow()
 					d.openUpstreamEditor()
 					return
@@ -409,6 +625,7 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 		{
 			Label: "配置专属静态 IP…",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
+				d.page = pageNetwork
 				d.ShowWindow()
 				d.openUpstreamEditor()
 			},
@@ -436,6 +653,7 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 			d.triggerOpenClaude()
 		}},
 		{Label: "运行防漏自检", Click: func(*mygo.MenuItem, *mygo.Window) {
+			d.page = pageDiag
 			d.ShowWindow()
 			d.triggerSelfTest()
 		}},
@@ -450,15 +668,6 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 	})
 }
 
-func (d *DesktopUI) openUpstreamEditor() {
-	cfg := core.LoadConfig()
-	d.loadUpstreamDraft(cfg.Upstream)
-	d.upQuickLine = ""
-	d.modalFeedback = ""
-	d.modalLevel = 0
-	d.showUpstreamModal = true
-}
-
 func (d *DesktopUI) ShowWindow() {
 	win := d.ensureWindow()
 	if !win.IsVisible() {
@@ -466,6 +675,9 @@ func (d *DesktopUI) ShowWindow() {
 	}
 	win.Show()
 	mygo.App.Focus()
+	if d.hasSnap && !d.busy && time.Since(d.snapAt) > 30*time.Second {
+		d.triggerRefresh()
+	}
 }
 
 func (d *DesktopUI) ToggleWindow() {
@@ -480,15 +692,14 @@ func (d *DesktopUI) MarkQuitting() {
 	d.quitting = true
 }
 
-// View renders the Apple-style single-focus utility panel with clean modal sheets for Dedicated IP & Event Logs.
 func (d *DesktopUI) View(c *ui.Context) {
 	base := *c.Theme()
-	p := applePalette(base.Dark)
+	p := newPalette(base.Dark)
 	t := p.theme(base)
 	c.SetTheme(&t)
-	c.Root().Background(p.canvas)
+	c.Root().Background(p.window)
 
-	if !d.showUpstreamModal && !d.showEventsModal {
+	if !d.showUpstreamModal {
 		if c.Shortcut(ui.Cmd, ui.KeyW) || c.Shortcut(0, ui.KeyEscape) {
 			d.closeWindowToTray()
 		}
@@ -497,6 +708,14 @@ func (d *DesktopUI) View(c *ui.Context) {
 		d.quitting = true
 		mygo.App.Quit()
 	})
+	for i, e := range navOrder {
+		if c.Shortcut(ui.Cmd, ui.Key1+ui.Key(i)) {
+			d.page = e.id
+		}
+	}
+	if c.Shortcut(ui.Cmd, ui.KeyR) && !d.busy {
+		d.triggerRefresh()
+	}
 
 	if choice := ui.AlertDialog(c, &d.confirmUninstall,
 		"还原并清除保护配置？",
@@ -507,700 +726,281 @@ func (d *DesktopUI) View(c *ui.Context) {
 	}
 
 	d.upstreamModal(c, p)
-	d.eventsModal(c, p)
 
 	ui.Column(c).Fill().Children(func() {
-		d.titleBar(c, p)
-
-		ui.Column(c).Grow(1).Padding(2, 16, 12, 16).Children(func() {
-			d.heroCard(c, p)
-
-			sectionHeader(c, p, "连接通道")
-			d.channelGroup(c, p)
-
-			sectionHeader(c, p, "环境与守护")
-			groupCard(c, p).Children(func() {
-				exitTint := p.blue
-				if d.snap.ExitRestricted {
-					exitTint = p.red
-				}
-				d.infoRow(c, p, "exit", GlobeSVG, exitTint, "出口地区", d.exitDisplayText(), d.snap.ExitRestricted)
-				rowSeparator(c, p, rowInset)
-				d.timezoneRow(c, p)
-				rowSeparator(c, p, rowInset)
-				d.policyRow(c, p)
-				rowSeparator(c, p, rowInset)
-				d.eventsRow(c, p)
-			})
-
-			if d.feedback != "" {
-				d.feedbackBanner(c, p)
-			}
-
-			ui.Spacer(c)
-
-			ui.Row(c).Gap(8).Padding(12, 0, 0, 0).Children(func() {
-				if capsuleButton(c, p, buttonPlain, RefreshSVG, "刷新状态", d.busy).Clicked() {
-					d.triggerRefresh()
-				}
-				if capsuleButton(c, p, buttonPlain, PulseSVG, "防漏自检", d.busy).Clicked() {
-					d.triggerSelfTest()
-				}
-				if capsuleButton(c, p, buttonPrimary, LaunchSVG, "安全打开 Claude", d.busy).Grow(1).Clicked() {
-					d.triggerOpenClaude()
-				}
-			})
-
-			ui.Row(c).AlignItems(ui.Center).Gap(4).Padding(11, 0, 0, 0).Children(func() {
-				if textLink(c, "还原并卸载", p.secondary, p.redText) {
-					d.confirmUninstall = true
-				}
-				ui.Spacer(c)
-				if d.snap.UpdatedAt != "" {
-					ui.Text(c, "更新于 "+d.snap.UpdatedAt).FontSize(11.5).TextColor(p.tertiary).SingleLine()
-				}
-				ui.Spacer(c)
-				if textLink(c, "退出", p.secondary, p.label) {
-					d.quitting = true
-					mygo.App.Quit()
-				}
-			})
-		})
-	})
-}
-
-const rowInset = 14 + 26 + 11
-
-func (d *DesktopUI) titleBar(c *ui.Context, p palette) {
-	bar := c.TitleBar()
-	height := bar.Height
-	if height < 40 {
-		height = 40
-	}
-	left := float32(18)
-	if bar.Left > 0 {
-		left = bar.Left + 12
-	}
-	ui.Row(c).Height(height).Padding(0, 18+bar.Right, 0, left).AlignItems(ui.Center).Gap(8).DragWindow().Children(func() {
-		ui.Text(c, "Claude Guard").FontSize(13).FontWeight(semibold).TextColor(p.label).SingleLine()
-		ui.Spacer(c)
-		d.statusCapsule(c, p)
-	})
-}
-
-func (d *DesktopUI) statusCapsule(c *ui.Context, p palette) {
-	tn, text := d.statusTone()
-	base, fg := p.tint(tn)
-	pill := ui.Row(c).Key("status-pill").AlignItems(ui.Center).Gap(6).Padding(3, 10, 3, 8).Radius(999)
-	bg := pill.AnimateColor("bg", base.Alpha(0.14), colorEase)
-	pill.Background(bg).Children(func() {
-		dot := ui.Box(c).Size(6, 6).Radius(3)
-		dot.Background(dot.AnimateColor("dot", base, colorEase))
-		ui.Text(c, text).FontSize(11.5).FontWeight(500).TextColor(fg).SingleLine()
-	})
-}
-
-func (d *DesktopUI) heroCard(c *ui.Context, p palette) {
-	tn, _ := d.statusTone()
-	base, _ := p.tint(tn)
-	icon := ShieldOffSVG
-	switch tn {
-	case toneGood:
-		icon = ShieldSVG
-	case toneWarn, toneBad:
-		icon = ShieldAlertSVG
-	}
-
-	groupCard(c, p).Padding(13, 14, 13, 14).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(12).Children(func() {
-			iconTile(c, "hero-tile", icon, base, 46, 12, 26)
-			ui.Column(c).Grow(1).Shrink(1).Gap(3).Children(func() {
-				ui.Text(c, "Claude 专属防直连保护").FontSize(15).FontWeight(semibold).TextColor(p.label).SingleLine()
-				ui.Text(c, d.primarySubtitle()).FontSize(11.5).LineHeight(1.35).TextColor(d.subtitleColor(p)).MaxLines(2)
-			})
-			if appleSwitch(c, p, &d.switchOn, "防直连保护", d.busy).Changed() {
-				d.triggerToggle(d.switchOn)
-			}
-		})
-	})
-}
-
-// channelGroup renders the 3-row Connection Channel card (Local Proxy vs Dedicated Static IP).
-func (d *DesktopUI) channelGroup(c *ui.Context, p palette) {
-	groupCard(c, p).Children(func() {
-		settingsRow(c, "chan-mode", PlugSVG, p.blue, "通道模式", p, func() {
-			if appleSegmented(c, p, &d.channelSeg, "连接通道模式", "本地代理", "专属 IP") {
-				if d.channelSeg == 1 {
-					if !d.snap.UpstreamConfigured {
-						d.openUpstreamEditor()
-					} else {
-						d.triggerChannelChange(core.ChannelUpstream)
+		ui.Row(c).Grow(1).AlignItems(ui.Stretch).Children(func() {
+			d.sidebar(c, p)
+			ui.Column(c).Grow(1).Shrink(1).Children(func() {
+				d.pageHeader(c, p)
+				ui.Scroll(c.Key("scroll-"+d.page)).Grow(1).Padding(2, 24, 22, 24).Gap(14).Children(func() {
+					switch d.page {
+					case pageNetwork:
+						d.networkPage(c, p)
+					case pageGuard:
+						d.guardPage(c, p)
+					case pageDiag:
+						d.diagnosticsPage(c, p)
+					case pageSystem:
+						d.systemPage(c, p)
+					default:
+						d.overviewPage(c, p)
 					}
-				} else {
-					d.triggerChannelChange(core.ChannelLocal)
-				}
-			}
-		})
-		rowSeparator(c, p, rowInset)
-
-		if d.channelSeg == 1 {
-			// Dedicated Static IP mode (3 rows total, zero height jump)
-			settingsRow(c, "up-node", ServerSVG, p.indigo, "专属节点", p, func() {
-				summary := d.snap.UpstreamSummary
-				if !d.snap.UpstreamConfigured || summary == "" {
-					summary = "未配置静态 IP"
-				}
-				ui.Text(c, summary).FontSize(12).TextColor(p.secondary).SingleLine().Shrink(1)
-				d.pillActionButton(c, p, "配置", func() {
-					d.openUpstreamEditor()
 				})
 			})
-			rowSeparator(c, p, rowInset)
-
-			relayText := "待配置节点后自动启动"
-			warn := false
-			if d.snap.UpstreamConfigured {
-				if d.snap.RelayActive && d.snap.RelayPort > 0 {
-					if d.snap.LocalChainPort > 0 {
-						relayText = fmt.Sprintf("127.0.0.1:%d · 借道本地 :%d", d.snap.RelayPort, d.snap.LocalChainPort)
-					} else if d.snap.UpstreamDialMode == core.DialDirect {
-						relayText = fmt.Sprintf("127.0.0.1:%d · 独立直连", d.snap.RelayPort)
-					} else {
-						relayText = fmt.Sprintf("127.0.0.1:%d · 零冲突隔离", d.snap.RelayPort)
-					}
-				} else {
-					relayText = "本地中转未就绪"
-					warn = d.snap.Enabled
-				}
-			} else if d.snap.Enabled {
-				warn = true
-			}
-			d.infoRow(c, p, "up-relay", LinkSVG, p.teal, "本地中转", relayText, warn)
-			return
-		}
-
-		// Local Proxy Software mode
-		settingsRow(c, "port-mode", NetworkSVG, p.indigo, "端口识别", p, func() {
-			if appleSegmented(c, p, &d.portMode, "端口识别方式", "自动识别", "手动指定") {
-				if d.portMode == 0 {
-					d.triggerPortSave(0, true)
-				}
-			}
 		})
-		rowSeparator(c, p, rowInset)
+		d.statusBar(c, p)
+	})
+}
 
-		if d.portMode == 1 {
-			settingsRow(c, "channel", LinkSVG, p.teal, "本地端口", p, func() {
-				ui.Text(c, "127.0.0.1 :").FontSize(12.5).TextColor(p.secondary).SingleLine()
-				field := ui.TextInput(c, &d.portInput).Width(76).FontSize(12.5).Padding(4, 10).Radius(7).
-					Background(p.fill).Border(1, p.fill).Placeholder("7890").Label("本地代理端口")
-				clicked := d.pillActionButton(c, p, "应用", nil)
-				if clicked || field.Submitted() {
-					if port, err := strconv.Atoi(strings.TrimSpace(d.portInput)); err == nil && port > 0 && port <= 65535 && !core.IsGuardRelayPort(port) {
-						d.triggerPortSave(port, false)
-					} else {
-						d.feedback = "请填写有效代理端口（避开 17890~17899 内部保留段）"
-						d.feedbackLevel = 2
-					}
-				}
+func (d *DesktopUI) currentEntry() navEntry {
+	for _, e := range navOrder {
+		if e.id == d.page {
+			return e
+		}
+	}
+	return navOrder[0]
+}
+
+func modKey() string {
+	if runtime.GOOS == "darwin" {
+		return "⌘"
+	}
+	return "Ctrl+"
+}
+
+func shortcutLabel(n int) string {
+	return fmt.Sprintf("%s%d", modKey(), n)
+}
+
+func (d *DesktopUI) sidebar(c *ui.Context, p palette) {
+	bar := c.TitleBar()
+	top := float32(18)
+	if bar.Bottom > 0 {
+		top = bar.Bottom + 16
+	}
+	sb := ui.Column(c).Width(sidebarWidth).Shrink(0).Background(p.sidebar).
+		BorderWidth(0, 1, 0, 0).BorderColor(p.edge).Padding(top, 10, 12, 10)
+	if bar.Height > 0 {
+		sb.DragWindow()
+	}
+	sb.Children(func() {
+		ui.Row(c).Gap(10).Padding(0, 6, 6, 6).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Size(30, 30).Radius(8).Shrink(0).Center().
+				Gradient(p.accent, p.neon, 135).Shadow(0, 3, 10, 0, p.accent.Alpha(0.35)).Children(func() {
+				ui.Icon(c, PromptSVG).FontSize(16).TextColor(ui.RGB(255, 255, 255))
 			})
-		} else {
-			portLabel := "未检测到监听端口"
-			if d.snap.ProxyPortOpen && d.snap.ProxyPort > 0 {
-				if d.snap.TunActive && d.snap.TunInterface != "" {
-					portLabel = fmt.Sprintf("127.0.0.1:%d · %s", d.snap.ProxyPort, d.snap.TunInterface)
-				} else {
-					portLabel = fmt.Sprintf("127.0.0.1:%d · 正常监听", d.snap.ProxyPort)
-				}
-			}
-			warn := !d.snap.ProxyPortOpen && d.snap.Enabled
-			tint := p.teal
-			if warn {
-				tint = p.red
-			}
-			d.infoRow(c, p, "channel", LinkSVG, tint, "当前通道", portLabel, warn)
-		}
-	})
-}
+			ui.Column(c).Gap(1).Children(func() {
+				ui.Text(c, "Claude Guard").FontSize(13.5).FontWeight(semibold).TextColor(p.label).SingleLine()
+				mono(c, "v"+core.Version+" · "+runtime.GOOS, 10.5, p.tertiary)
+			})
+		})
 
-func (d *DesktopUI) pillActionButton(c *ui.Context, p palette, text string, onClick func()) bool {
-	btn := ui.ButtonBase(c).Label(text).Padding(4, 11).Radius(999).Disabled(d.busy).Cursor(ui.CursorPointer).Shrink(0)
-	bg := p.blue.Alpha(0.12)
-	if !d.busy {
-		if btn.Pressed() {
-			bg = p.blue.Alpha(0.24)
-		} else if btn.Hovered() {
-			bg = p.blue.Alpha(0.18)
+		n := 0
+		for _, g := range navGroups {
+			eyebrow(c, g.title, p.tertiary).Padding(16, 8, 6, 8)
+			for _, e := range g.items {
+				n++
+				d.navItem(c, p, e, n)
+			}
 		}
-	}
-	btn.Background(bg).Children(func() {
-		ui.Text(c, text).FontSize(12).FontWeight(semibold).TextColor(p.blue).SingleLine()
-	})
-	if btn.Clicked() {
-		if onClick != nil {
-			onClick()
-		}
-		return true
-	}
-	return false
-}
 
-func settingsRow(c *ui.Context, key string, icon *ui.SVG, tint ui.Color, label string, p palette, trailing func()) {
-	ui.Row(c).MinHeight(43).Padding(6, 14).AlignItems(ui.Center).Gap(11).Children(func() {
-		iconTile(c, key, icon, tint, 26, 7, 15)
-		ui.Text(c, label).FontSize(13).TextColor(p.label).SingleLine().Shrink(0)
 		ui.Spacer(c)
-		trailing()
+		d.sidebarStatus(c, p)
 	})
 }
 
-func (d *DesktopUI) infoRow(c *ui.Context, p palette, key string, icon *ui.SVG, tint ui.Color, label, value string, warn bool) {
-	valCol := p.secondary
-	if warn {
-		valCol = p.redText
+func (d *DesktopUI) navItem(c *ui.Context, p palette, e navEntry, n int) {
+	selected := d.page == e.id
+	b := ui.ButtonBase(c).Key("nav-"+e.id).Label(e.title).Height(32).Padding(0, 8).Gap(10).Radius(7).
+		AlignItems(ui.Center).Cursor(ui.CursorPointer).Margin(1, 0)
+	bg := ui.Transparent
+	switch {
+	case selected:
+		bg = p.accent.Alpha(0.14)
+	case b.Hovered():
+		bg = p.hover
 	}
-	settingsRow(c, key, icon, tint, label, p, func() {
-		ui.Text(c, value).FontSize(12.5).TextColor(valCol).SingleLine().Shrink(1).TextAlign(ui.End)
+	b.Background(bg).Transition(ui.ElementTransition{Colors: true, Duration: 120 * time.Millisecond})
+
+	iconCol, textCol, weight := p.secondary, p.secondary, 400
+	if selected {
+		iconCol, textCol, weight = p.accent, p.label, 500
+	}
+	b.Children(func() {
+		ui.Icon(c, e.icon).FontSize(16).TextColor(iconCol)
+		ui.Text(c, e.title).FontSize(13).FontWeight(weight).TextColor(textCol).SingleLine().Grow(1)
+		if tn := d.navAlert(e.id); tn != toneNeutral {
+			base, _ := p.tint(tn)
+			ui.Box(c).Size(6, 6).Radius(1).Background(base)
+		}
+		mono(c, shortcutLabel(n), 10.5, p.tertiary)
 	})
-}
-
-func (d *DesktopUI) timezoneRow(c *ui.Context, p palette) {
-	settingsRow(c, "tz", ClockSVG, p.purple, "虚拟时区", p, func() {
-		d.popupPillButton(c, p, "选择虚拟时区", d.timezoneSummaryText(), d.popTimezoneMenu)
-	})
-}
-
-func (d *DesktopUI) policyRow(c *ui.Context, p palette) {
-	enabledCount := 0
-	if d.snap.AutoStart {
-		enabledCount++
-	}
-	if d.snap.GuardDesktopLaunch {
-		enabledCount++
-	}
-	if d.snap.ProtectIDEExtensions {
-		enabledCount++
-	}
-	if d.snap.LocaleAlign {
-		enabledCount++
-	}
-	summary := fmt.Sprintf("已启用 %d/4 项", enabledCount)
-	if len(d.snap.ProtectedIDEs) > 0 && d.snap.Enabled && d.snap.ProtectIDEExtensions {
-		summary = fmt.Sprintf("已启用 %d/4 · 含编辑器", enabledCount)
-	}
-	settingsRow(c, "policy", SlidersSVG, p.green, "守护策略", p, func() {
-		d.popupPillButton(c, p, "配置守护策略", summary, d.popPolicyMenu)
-	})
-}
-
-func (d *DesktopUI) eventsRow(c *ui.Context, p palette) {
-	settingsRow(c, "events", ListSVG, p.gray, "守护记录", p, func() {
-		text := "暂无拦截异常"
-		if d.snap.LastEventSummary != "" {
-			text = d.snap.LastEventSummary
-		}
-		btn := ui.ButtonBase(c).Label("查看守护记录").Padding(4, 8, 4, 10).Gap(4).Radius(7).
-			AlignItems(ui.Center).Cursor(ui.CursorPointer)
-		if btn.Hovered() {
-			btn.Background(p.fill)
-		}
-		btn.Children(func() {
-			ui.Text(c, text).FontSize(12).TextColor(p.secondary).SingleLine()
-			ui.Icon(c, ChevronSVG).FontSize(12).TextColor(p.tertiary)
-		})
-		if btn.Clicked() {
-			d.cachedEvents = core.LoadEvents()
-			d.showEventsModal = true
-		}
-	})
-}
-
-func (d *DesktopUI) popupPillButton(c *ui.Context, p palette, ariaLabel, text string, onClick func()) {
-	btn := ui.ButtonBase(c).Label(ariaLabel).Padding(4, 10, 4, 11).Gap(5).Radius(7).
-		AlignItems(ui.Center).Disabled(d.busy).Cursor(ui.CursorPointer)
-	bg := p.fill
-	if !d.busy {
-		if btn.Pressed() {
-			bg = p.elevatedLo
-		} else if btn.Hovered() {
-			bg = p.elevatedHi
-		}
-	}
-	btn.Background(bg).Children(func() {
-		ui.Text(c, text).FontSize(12).TextColor(p.label).SingleLine()
-		ui.Icon(c, UpDownSVG).FontSize(12).TextColor(p.secondary)
-	})
-	if btn.Clicked() && onClick != nil {
-		onClick()
+	if b.Clicked() {
+		d.page = e.id
 	}
 }
 
-func (d *DesktopUI) timezoneSummaryText() string {
-	mode := d.tzMode
-	if mode == "" {
-		mode = core.TimezoneAuto
-	}
-	if mode == core.TimezoneAuto {
-		if d.snap.EffectiveTimezone != "" {
-			return "自动 · " + d.snap.EffectiveTimezone
+func (d *DesktopUI) navAlert(id string) tone {
+	switch id {
+	case pageNetwork:
+		if d.snap.Enabled && (!d.snap.ProxyPortOpen || d.snap.ExitRestricted) {
+			return toneWarn
 		}
-		return "自动跟随节点"
+	case pageGuard:
+		if d.snap.ClaudeAppFrozen {
+			return toneBad
+		}
+	case pageDiag:
+		switch {
+		case d.lastTest == nil:
+		case (d.lastTest.DirectVerified && !d.lastTest.DirectLeakBlocked) || !d.lastTest.RouteConsistent:
+			return toneBad
+		case !d.lastTest.DirectVerified:
+			return toneWarn
+		}
 	}
-	if mode == core.TimezoneSystem {
-		return "保持系统默认"
-	}
-	return core.TimezoneOptionLabel(mode)
+	return toneNeutral
 }
 
-func (d *DesktopUI) popTimezoneMenu() {
-	if d.win == nil || d.win.IsDestroyed() {
-		return
-	}
-	var items []*mygo.MenuItem
-	for _, opt := range core.TimezoneOptions {
-		val := opt.Value
-		sub := ""
-		if val == core.TimezoneAuto && d.snap.EffectiveTimezone != "" {
-			sub = "当前匹配: " + d.snap.EffectiveTimezone
-		} else if val != core.TimezoneAuto && val != core.TimezoneSystem {
-			sub = val
-		}
-		items = append(items, &mygo.MenuItem{
-			Label:    opt.Label,
-			Subtitle: sub,
-			Type:     mygo.MenuItemRadio,
-			Checked:  d.tzMode == val || (d.tzMode == "" && val == core.TimezoneAuto),
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				d.triggerTimezoneChange(val)
-			},
-		})
-	}
-	mygo.NewMenu(items).Popup(d.win)
-}
-
-func (d *DesktopUI) popPolicyMenu() {
-	if d.win == nil || d.win.IsDestroyed() {
-		return
-	}
-	ideSub := "同步保护 VS Code / Cursor / Windsurf 内置插件"
-	if len(d.snap.ProtectedIDEs) > 0 {
-		ideSub = "当前已绑定: " + strings.Join(d.snap.ProtectedIDEs, ", ")
-	}
-	items := []*mygo.MenuItem{
-		{
-			Label:    "开机自动启动并驻留托盘",
-			Subtitle: "登录系统后静默后台守护，不弹窗打扰",
-			Type:     mygo.MenuItemCheckbox,
-			Checked:  d.snap.AutoStart,
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				d.triggerPolicyToggle("autoStart", !d.snap.AutoStart)
-			},
-		},
-		{
-			Label:    "桌面端裸开自动安全接管",
-			Subtitle: "从 Dock/桌面直接点开 Claude 时自动重启注入保护",
-			Type:     mygo.MenuItemCheckbox,
-			Checked:  d.snap.GuardDesktopLaunch,
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				d.triggerPolicyToggle("guardDesktop", !d.snap.GuardDesktopLaunch)
-			},
-		},
-		{
-			Label:    "保护编辑器 Claude Code 插件",
-			Subtitle: ideSub,
-			Type:     mygo.MenuItemCheckbox,
-			Checked:  d.snap.ProtectIDEExtensions,
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				d.triggerPolicyToggle("protectIDE", !d.snap.ProtectIDEExtensions)
-			},
-		},
-		{
-			Label:    "英文环境指纹对齐 (en_US)",
-			Subtitle: "仅作用于 Claude 进程变量，不影响中文输入与回答",
-			Type:     mygo.MenuItemCheckbox,
-			Checked:  d.snap.LocaleAlign,
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				d.triggerPolicyToggle("localeAlign", !d.snap.LocaleAlign)
-			},
-		},
-	}
-	mygo.NewMenu(items).Popup(d.win)
-}
-
-// upstreamModal renders the clean single-layer Dedicated Static IP configuration sheet.
-func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
-	ui.DialogBase(c, &d.showUpstreamModal, func(backdrop, panel ui.Element) {
-		backdrop.Background(ui.RGBA(0, 0, 0, 0.44))
-		panel.Width(392).Padding(16).Gap(10).Radius(14).Background(p.card).Border(0.5, p.cardEdge)
-		if !p.dark {
-			panel.Shadow(0, 14, 34, 0, ui.RGBA(0, 0, 0, 0.18))
-		}
-
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "配置 Claude 专属静态 IP").FontSize(14.5).FontWeight(semibold).TextColor(p.label).SingleLine()
-			ui.Spacer(c)
-			if textLink(c, "关闭", p.secondary, p.label) {
-				d.showUpstreamModal = false
-			}
-		})
-
-		ui.Text(c, "仅转发 Claude 流量，不改动系统代理，与本地梯子零冲突。").FontSize(11.5).TextColor(p.secondary)
-
-		// 1. One-click smart paste bar
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			inp := ui.TextInput(c, &d.upQuickLine).Grow(1).FontSize(12).Padding(6, 10).Radius(8).
-				Background(p.fill).Border(1, p.fill).Placeholder("粘贴 host:port:账号:密码 或 socks5://...").Label("一键粘贴代理串")
-			pasteClicked := d.pillActionButton(c, p, "粘贴识别", func() {
-				clip := strings.TrimSpace(mygo.Clipboard.ReadText())
-				if clip != "" {
-					d.upQuickLine = clip
-				}
-				if u, err := core.ParseProxyLine(d.upQuickLine); err == nil {
-					d.applyParsedUpstream(u)
-					d.modalFeedback = fmt.Sprintf("✓ 已自动填充 %s:%d", u.Host, u.Port)
-					d.modalLevel = 1
-				} else {
-					d.modalFeedback = err.Error()
-					d.modalLevel = 2
-				}
-			})
-			if !pasteClicked && inp.Submitted() && strings.TrimSpace(d.upQuickLine) != "" {
-				if u, err := core.ParseProxyLine(d.upQuickLine); err == nil {
-					d.applyParsedUpstream(u)
-					d.modalFeedback = fmt.Sprintf("✓ 已识别 %s:%d", u.Host, u.Port)
-					d.modalLevel = 1
-				} else {
-					d.modalFeedback = err.Error()
-					d.modalLevel = 2
-				}
-			}
-		})
-
-		// 2. Structured fields
-		ui.Column(c).Gap(8).Padding(4, 0, 2, 0).Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "节点备注").Width(58).FontSize(12.5).TextColor(p.secondary).SingleLine()
-				ui.TextInput(c, &d.upLabel).Grow(1).FontSize(12.5).Padding(5, 10).Radius(7).
-					Background(p.fill).Border(1, p.fill).Placeholder("选填，如 美西原生独享").Label("节点备注")
-			})
-
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "主机端口").Width(58).FontSize(12.5).TextColor(p.secondary).SingleLine()
-				ui.TextInput(c, &d.upHost).Grow(1).FontSize(12.5).Padding(5, 10).Radius(7).
-					Background(p.fill).Border(1, p.fill).Placeholder("如 gate.isp.example").Label("代理主机")
-				ui.Text(c, ":").FontSize(12.5).TextColor(p.tertiary)
-				ui.TextInput(c, &d.upPort).Width(70).FontSize(12.5).Padding(5, 8).Radius(7).
-					Background(p.fill).Border(1, p.fill).Placeholder("10002").Label("代理端口")
-			})
-
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "账号密码").Width(58).FontSize(12.5).TextColor(p.secondary).SingleLine()
-				ui.TextInput(c, &d.upUser).Grow(1).FontSize(12.5).Padding(5, 10).Radius(7).
-					Background(p.fill).Border(1, p.fill).Placeholder("账号 (无密可空)").Label("代理账号")
-				ui.TextInput(c, &d.upPass).Grow(1).FontSize(12.5).Padding(5, 10).Radius(7).
-					Background(p.fill).Border(1, p.fill).Placeholder("密码 (已掩码)").Password().Label("代理密码")
-			})
-
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "代理协议").Width(58).FontSize(12.5).TextColor(p.secondary).SingleLine()
-				appleSegmented(c, p, &d.upProtoSeg, "代理协议", "自动", "HTTP", "SOCKS5", "HTTPS")
-			})
-
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "拨号兼容").Width(58).FontSize(12.5).TextColor(p.secondary).SingleLine()
-				appleSegmented(c, p, &d.upDialSeg, "本地梯子兼容方式", "智能兼容", "借道梯子", "强制直连")
-			})
-
-			dialHint := "有本地代理时自动借道穿墙（不受香港节点影响），无代理则直连"
-			switch d.upDialSeg {
-			case 1:
-				dialHint = "强制经本机小火箭/Clash 端口前置中转后再落地该静态 IP"
-			case 2:
-				dialHint = "绕过本地代理端口，直接连接该中转专线静态 IP"
-			}
-			ui.Text(c, dialHint).FontSize(11).TextColor(p.tertiary).Padding(0, 0, 0, 66)
-		})
-
-		if d.modalFeedback != "" {
-			col := p.secondary
-			if d.modalLevel == 1 {
-				col = p.greenText
-			} else if d.modalLevel == 2 {
-				col = p.redText
-			}
-			ui.Text(c, d.modalFeedback).FontSize(11.5).FontWeight(500).TextColor(col).MaxLines(2)
-		}
-
-		ui.Row(c).Gap(8).Padding(4, 0, 0, 0).Children(func() {
-			if capsuleButton(c, p, buttonPlain, PulseSVG, "测试连通", d.modalBusy).Clicked() {
-				d.triggerTestUpstreamModal()
-			}
-			if capsuleButton(c, p, buttonPrimary, CheckSVG, "保存并启用专属 IP", d.modalBusy).Grow(1).Clicked() {
-				d.triggerSaveUpstreamModal()
-			}
-		})
-	})
-}
-
-// eventsModal renders recent interception, emergency freeze, and self-test logs.
-func (d *DesktopUI) eventsModal(c *ui.Context, p palette) {
-	ui.DialogBase(c, &d.showEventsModal, func(backdrop, panel ui.Element) {
-		backdrop.Background(ui.RGBA(0, 0, 0, 0.44))
-		panel.Width(388).Height(380).Padding(16).Gap(10).Radius(14).Background(p.card).Border(0.5, p.cardEdge)
-		if !p.dark {
-			panel.Shadow(0, 14, 34, 0, ui.RGBA(0, 0, 0, 0.18))
-		}
-
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "最近守护记录").FontSize(14.5).FontWeight(semibold).TextColor(p.label).SingleLine()
-			ui.Spacer(c)
-			if len(d.cachedEvents) > 0 {
-				if textLink(c, "清空", p.secondary, p.redText) {
-					core.ClearEvents()
-					d.cachedEvents = nil
-					d.snap.LastEventSummary = ""
-					d.snap.EventCount = 0
-				}
-			}
-			if textLink(c, "关闭", p.secondary, p.label) {
-				d.showEventsModal = false
-			}
-		})
-
-		if len(d.cachedEvents) == 0 {
-			ui.Column(c).Grow(1).Center().Children(func() {
-				ui.Text(c, "暂无拦截或急停异常记录").FontSize(12.5).TextColor(p.tertiary)
-			})
-			return
-		}
-
-		ui.Scroll(c).Grow(1).Children(func() {
-			ui.Column(c).Gap(8).Children(func() {
-				for _, ev := range d.cachedEvents {
-					dotCol := p.blue
-					switch ev.Level {
-					case "block":
-						dotCol = p.red
-					case "warn":
-						dotCol = p.orange
-					}
-					ui.Column(c).Padding(8, 10).Gap(3).Radius(9).Background(p.fill).Children(func() {
-						ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-							ui.Box(c).Size(6, 6).Radius(3).Background(dotCol)
-							ui.Text(c, ev.Title).FontSize(12.5).FontWeight(500).TextColor(p.label).SingleLine().Grow(1)
-							ui.Text(c, ev.Time).FontSize(11).TextColor(p.tertiary).SingleLine()
-						})
-						if ev.Detail != "" {
-							ui.Text(c, ev.Detail).FontSize(11.5).TextColor(p.secondary).MaxLines(2)
-						}
-					})
-				}
-			})
-		})
-	})
-}
-
-func (d *DesktopUI) feedbackBanner(c *ui.Context, p palette) {
-	tn := toneNeutral
-	icon := InfoSVG
-	switch d.feedbackLevel {
-	case 1:
-		tn, icon = toneGood, CheckSVG
-	case 2:
-		tn, icon = toneBad, WarnSVG
-	}
+func (d *DesktopUI) sidebarStatus(c *ui.Context, p palette) {
+	tn, word, text := d.statusTone()
 	base, fg := p.tint(tn)
-	bg := base.Alpha(0.12)
-	if tn == toneNeutral {
-		bg, fg = p.card, p.secondary
+	b := ui.ButtonBase(c).Key("sidebar-status").Label("防护状态："+text).Padding(10, 12).Radius(9).
+		Cursor(ui.CursorPointer).Border(1, p.cardEdge)
+	bg := b.AnimateColor("bg", base.Alpha(0.08), colorEase)
+	if b.Hovered() {
+		bg = base.Alpha(0.14)
 	}
-	text := strings.TrimSpace(strings.TrimPrefix(d.feedback, "✓"))
+	b.Background(bg).Children(func() {
+		ui.Column(c).Grow(1).Gap(5).Children(func() {
+			ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+				dot := ui.Box(c).Size(7, 7).Radius(1)
+				dot.Background(dot.AnimateColor("dot", base, colorEase))
+				eyebrow(c, word, fg).FontWeight(600)
+			})
+			ui.Text(c, text).FontSize(12).TextColor(p.label).SingleLine()
+			channel := "proxy: offline"
+			if d.snap.ProxyPortOpen && d.snap.ProxyPort > 0 {
+				prefix := "proxy"
+				if d.snap.ChannelMode == core.ChannelUpstream {
+					prefix = "relay"
+				}
+				channel = fmt.Sprintf("%s: %d", prefix, d.snap.ProxyPort)
+				if d.snap.ExitCountry != "" {
+					channel += " → " + d.snap.ExitCountry
+				}
+			}
+			mono(c, channel, 10.5, p.tertiary)
+		})
+	})
+	if b.Clicked() {
+		d.page = pageOverview
+	}
+}
 
-	banner := ui.Row(c).Key("feedback").AlignItems(ui.Center).Gap(8).Padding(8, 12).Radius(10).Margin(10, 0, 0, 0)
-	banner.Background(banner.AnimateColor("bg", bg, colorEase))
-	if tn == toneNeutral {
-		banner.Border(0.5, p.cardEdge)
+func (d *DesktopUI) pageHeader(c *ui.Context, p palette) {
+	e := d.currentEntry()
+	h := ui.Row(c).Padding(20, 24, 14, 24).AlignItems(ui.End).Gap(12)
+	if c.TitleBar().Height > 0 {
+		h.DragWindow()
 	}
-	if len([]rune(text)) > 38 {
-		banner.Tooltip(text)
-	}
-	banner.Children(func() {
-		if d.busy {
-			ui.Spinner(c).TextColor(p.secondary).Size(14, 14)
-		} else {
-			ui.Icon(c, icon).FontSize(15).TextColor(fg)
-		}
-		ui.Text(c, text).FontSize(12).FontWeight(500).LineHeight(1.32).TextColor(fg).Grow(1).Shrink(1).MaxLines(2)
+	h.Children(func() {
+		ui.Column(c).Grow(1).Shrink(1).Gap(3).Children(func() {
+			mono(c, "~/claude-guard/"+e.id, 11, p.neon)
+			ui.Text(c, e.title).FontSize(21).FontWeight(semibold).TextColor(p.label).SingleLine()
+			ui.Text(c, e.desc).FontSize(12.5).TextColor(p.secondary).SingleLine()
+		})
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			switch d.page {
+			case pageOverview, pageNetwork:
+				if button(c, p, buttonPlain, RefreshSVG, "刷新", d.busy).Tooltip("刷新状态 (" + modKey() + "R)").Clicked() {
+					d.triggerRefresh()
+				}
+				if d.page == pageOverview {
+					if button(c, p, buttonPrimary, LaunchSVG, "安全打开 Claude", d.busy).Clicked() {
+						d.triggerOpenClaude()
+					}
+				}
+			case pageGuard:
+				if button(c, p, buttonPrimary, LaunchSVG, "安全打开 Claude", d.busy).Clicked() {
+					d.triggerOpenClaude()
+				}
+			case pageDiag:
+				if button(c, p, buttonPrimary, PlaySVG, "运行自检", d.busy).Clicked() {
+					d.triggerSelfTest()
+				}
+			}
+		})
 	})
 }
 
-func (d *DesktopUI) statusTone() (tone, string) {
+func (d *DesktopUI) statusBar(c *ui.Context, p palette) {
+	ui.Row(c).Height(28).Padding(0, 14).Gap(14).AlignItems(ui.Center).Shrink(0).
+		Background(p.sidebar).BorderWidth(1, 0, 0, 0).BorderColor(p.edge).Children(func() {
+		base, fg := p.tint(d.feedbackTone)
+		msg := strings.TrimSpace(strings.TrimPrefix(d.feedback, "✓"))
+		if msg == "" {
+			msg, fg = "就绪", p.tertiary
+		}
+		ui.Row(c).Grow(1).Shrink(1).Gap(7).AlignItems(ui.Center).Children(func() {
+			if d.busy {
+				ui.Spinner(c).Size(12, 12).TextColor(p.secondary)
+			} else {
+				ui.Box(c).Size(6, 6).Radius(1).Background(base)
+			}
+			text := ui.Text(c, msg).FontSize(11.5).TextColor(fg).SingleLine().Shrink(1)
+			if len([]rune(msg)) > 36 {
+				text.Tooltip(msg)
+			}
+		})
+
+		segment := func(icon *ui.SVG, s string) {
+			ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Icon(c, icon).FontSize(12).TextColor(p.tertiary)
+				mono(c, s, 11, p.secondary)
+			})
+		}
+		port := "offline"
+		if d.snap.ProxyPortOpen && d.snap.ProxyPort > 0 {
+			port = fmt.Sprintf("127.0.0.1:%d", d.snap.ProxyPort)
+		}
+		segment(LinkSVG, port)
+		exit := "—"
+		if d.snap.ExitReachable && d.snap.ExitCountry != "" {
+			exit = d.snap.ExitCountry
+			if d.snap.ExitLatencyMs > 0 {
+				exit += fmt.Sprintf(" %dms", d.snap.ExitLatencyMs)
+			}
+		}
+		segment(GlobeSVG, exit)
+		if d.snap.UpdatedAt != "" {
+			segment(ClockSVG, d.snap.UpdatedAt)
+		}
+	})
+}
+
+func (d *DesktopUI) statusTone() (tone, string, string) {
 	if !d.snap.Enabled {
-		return toneNeutral, "未启用"
+		return toneNeutral, "DISARMED", "防直连保护未开启"
 	}
 	if d.snap.ClaudeAppFrozen {
-		return toneBad, "急停保护中"
+		return toneBad, "FROZEN", "急停保护中"
 	}
 	if !d.snap.ProxyPortOpen || !d.snap.ExitReachable || d.snap.ExitRestricted {
-		return toneWarn, "已阻断风险连接"
+		return toneWarn, "BLOCKING", "已阻断风险连接"
 	}
-	return toneGood, "防直连已生效"
-}
-
-func (d *DesktopUI) primarySubtitle() string {
-	if !d.snap.Enabled {
-		return "已关闭 · 仅对 Claude 生效，当前保持默认直通"
-	}
-	if d.snap.ClaudeAppFrozen {
-		return "检测到节点受限或断连，已冻结桌面端防发包"
-	}
-	if !d.snap.ProxyPortOpen {
-		if d.snap.ChannelMode == core.ChannelUpstream && !d.snap.UpstreamConfigured {
-			return "请点击下方「配置」添加专属静态 IP"
-		}
-		return "代理通道未就绪 · 已自动阻断 Claude 联网防漏"
-	}
-	if d.snap.ExitRestricted {
-		return fmt.Sprintf("受限出口（%s）· 已拦截 Claude 启动与发包", d.snap.ExitCountryName)
-	}
-	if d.snap.ExitReachable {
-		if d.snap.ChannelMode == core.ChannelUpstream {
-			return "仅接管 Claude 走专属 IP，不影响其他软件"
-		}
-		return "断梯或切香港节点即阻断，杜绝真实 IP 暴露"
-	}
-	return d.snap.StatusNote
-}
-
-func (d *DesktopUI) subtitleColor(p palette) ui.Color {
-	if d.snap.Enabled && (!d.snap.ProxyPortOpen || d.snap.ExitRestricted || d.snap.ClaudeAppFrozen) {
-		return p.orangeText
-	}
-	return p.secondary
-}
-
-func (d *DesktopUI) exitDisplayText() string {
-	if !d.snap.ProxyPortOpen {
-		if d.snap.ChannelMode == core.ChannelUpstream && !d.snap.UpstreamConfigured {
-			return "待配置专属 IP"
-		}
-		return "通道未开启"
-	}
-	if !d.snap.ExitReachable {
-		return "不可达"
-	}
-	if d.snap.ExitNodeLabel != "" {
-		return fmt.Sprintf("%s · %s · %s", d.snap.ExitCountryName, d.snap.ExitIPMasked, d.snap.ExitNodeLabel)
-	}
-	return fmt.Sprintf("%s · %s", d.snap.ExitCountryName, d.snap.ExitIPMasked)
+	return toneGood, "ARMED", "防直连保护已生效"
 }
 
 // Async UI triggers
 
 func (d *DesktopUI) triggerToggle(enable bool) {
+	if d.busy {
+		d.switchOn = d.snap.Enabled
+		return
+	}
 	d.busy = true
-	d.feedback = "正在切换防直连状态…"
-	d.feedbackLevel = 0
+	d.progress("正在切换保护状态…")
 	customPort, _ := strconv.Atoi(strings.TrimSpace(d.portInput))
 	auto := d.portMode == 0
 
@@ -1218,23 +1018,22 @@ func (d *DesktopUI) triggerToggle(enable bool) {
 			d.busy = false
 			d.applySnapshot(snap)
 			if err != nil {
-				d.feedback = "操作失败：" + err.Error()
-				d.feedbackLevel = 2
+				d.report(toneBad, "操作失败："+err.Error())
 			} else if enable {
-				d.feedback = "已开启保护（终端、桌面端与编辑器插件同步生效）"
-				d.feedbackLevel = 1
+				d.report(toneGood, "已开启防直连保护（终端、桌面端与编辑器插件即刻生效）")
 			} else {
-				d.feedback = "已关闭保护，恢复默认直通"
-				d.feedbackLevel = 0
+				d.report(toneNeutral, "已关闭防直连保护，恢复默认直通")
 			}
 		})
 	}()
 }
 
 func (d *DesktopUI) triggerChannelChange(mode string) {
+	if d.busy {
+		return
+	}
 	d.busy = true
-	d.feedback = "正在切换连接通道…"
-	d.feedbackLevel = 0
+	d.progress("正在切换连接通道…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
@@ -1243,20 +1042,20 @@ func (d *DesktopUI) triggerChannelChange(mode string) {
 			d.busy = false
 			d.applySnapshot(snap)
 			if err != nil {
-				d.feedback = "通道切换失败：" + err.Error()
-				d.feedbackLevel = 2
+				d.report(toneBad, "通道切换失败："+err.Error())
 			} else if mode == core.ChannelUpstream {
-				d.feedback = "已切换至 Claude 专属静态 IP 通道（与本机梯子零冲突）"
-				d.feedbackLevel = 1
+				d.report(toneGood, "已切换至 Claude 专属静态 IP 通道（与本机梯子零冲突）")
 			} else {
-				d.feedback = fmt.Sprintf("已切换为复用本地代理端口 (127.0.0.1:%d)", snap.ProxyPort)
-				d.feedbackLevel = 1
+				d.report(toneGood, fmt.Sprintf("已切换为复用本地代理端口 (127.0.0.1:%d)", snap.ProxyPort))
 			}
 		})
 	}()
 }
 
 func (d *DesktopUI) triggerTestUpstreamModal() {
+	if d.modalBusy {
+		return
+	}
 	u, err := d.buildUpstreamFromDraft()
 	if err != nil {
 		d.modalFeedback = err.Error()
@@ -1302,6 +1101,9 @@ func (d *DesktopUI) triggerTestUpstreamModal() {
 }
 
 func (d *DesktopUI) triggerSaveUpstreamModal() {
+	if d.modalBusy {
+		return
+	}
 	u, err := d.buildUpstreamFromDraft()
 	if err != nil {
 		d.modalFeedback = err.Error()
@@ -1325,20 +1127,20 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 			}
 			d.showUpstreamModal = false
 			if snap.ExitReachable && !snap.ExitRestricted {
-				d.feedback = fmt.Sprintf("✓ 专属 IP 已就绪：%s (%s)", snap.ExitCountryName, snap.ExitIPMasked)
-				d.feedbackLevel = 1
+				d.report(toneGood, fmt.Sprintf("专属 IP 已就绪：%s (%s)", snap.ExitCountryName, snap.ExitIPMasked))
 			} else {
-				d.feedback = "已保存专属 IP：" + snap.StatusNote
-				d.feedbackLevel = 2
+				d.report(toneWarn, "已保存专属 IP："+snap.StatusNote)
 			}
 		})
 	}()
 }
 
 func (d *DesktopUI) triggerPortSave(port int, auto bool) {
+	if d.busy {
+		return
+	}
 	d.busy = true
-	d.feedback = "正在检测本地代理通道…"
-	d.feedbackLevel = 0
+	d.progress("正在检测代理通道…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
@@ -1347,24 +1149,23 @@ func (d *DesktopUI) triggerPortSave(port int, auto bool) {
 			d.busy = false
 			d.applySnapshot(snap)
 			if err != nil {
-				d.feedback = "保存失败：" + err.Error()
-				d.feedbackLevel = 2
+				d.report(toneBad, "保存失败："+err.Error())
 			} else if auto {
-				d.feedback = fmt.Sprintf("已切换为自动识别端口 (127.0.0.1:%d)", snap.ProxyPort)
-				d.feedbackLevel = 1
+				d.report(toneGood, fmt.Sprintf("已切换为自动识别端口 (127.0.0.1:%d)", snap.ProxyPort))
 			} else {
-				d.feedback = fmt.Sprintf("已锁定本地端口 127.0.0.1:%d", port)
-				d.feedbackLevel = 1
+				d.report(toneGood, fmt.Sprintf("已锁定本地端口 127.0.0.1:%d", port))
 			}
 		})
 	}()
 }
 
 func (d *DesktopUI) triggerTimezoneChange(mode string) {
+	if d.busy {
+		return
+	}
 	d.tzMode = mode
 	d.busy = true
-	d.feedback = "正在更新虚拟时区设置…"
-	d.feedbackLevel = 0
+	d.progress("正在更新虚拟时区设置…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
@@ -1373,24 +1174,24 @@ func (d *DesktopUI) triggerTimezoneChange(mode string) {
 			d.busy = false
 			d.applySnapshot(snap)
 			if err != nil {
-				d.feedback = "时区保存失败：" + err.Error()
-				d.feedbackLevel = 2
+				d.report(toneBad, "时区保存失败："+err.Error())
 			} else if mode == core.TimezoneSystem {
-				d.feedback = "已切换为保持电脑系统默认时区"
-				d.feedbackLevel = 0
+				d.report(toneNeutral, "已切换为保持电脑系统默认时区")
 			} else if mode == core.TimezoneAuto {
-				d.feedback = fmt.Sprintf("已开启自动匹配节点时区 → %s", snap.EffectiveTimezone)
-				d.feedbackLevel = 1
+				d.report(toneGood, fmt.Sprintf("已开启自动匹配节点时区 → %s", snap.EffectiveTimezone))
 			} else {
-				d.feedback = fmt.Sprintf("已固定 Claude 运行时区 → %s", snap.EffectiveTimezone)
-				d.feedbackLevel = 1
+				d.report(toneGood, fmt.Sprintf("已固定 Claude 运行时区 → %s", snap.EffectiveTimezone))
 			}
 		})
 	}()
 }
 
 func (d *DesktopUI) triggerPolicyToggle(key string, enabled bool) {
+	if d.busy {
+		return
+	}
 	d.busy = true
+	d.progress("正在更新守护策略…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1399,20 +1200,20 @@ func (d *DesktopUI) triggerPolicyToggle(key string, enabled bool) {
 			d.busy = false
 			d.applySnapshot(snap)
 			if err != nil {
-				d.feedback = "策略更新失败：" + err.Error()
-				d.feedbackLevel = 2
+				d.report(toneBad, "策略更新失败："+err.Error())
 				return
 			}
-			d.feedback = "守护策略已更新"
-			d.feedbackLevel = 1
+			d.report(toneGood, "守护策略已更新")
 		})
 	}()
 }
 
 func (d *DesktopUI) triggerRefresh() {
+	if d.busy {
+		return
+	}
 	d.busy = true
-	d.feedback = "正在刷新网络与出口状态…"
-	d.feedbackLevel = 0
+	d.progress("正在刷新网络与出口状态…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
@@ -1420,47 +1221,51 @@ func (d *DesktopUI) triggerRefresh() {
 		d.dispatchUI(func() {
 			d.busy = false
 			d.applySnapshot(snap)
-			d.feedback = "状态已更新"
-			d.feedbackLevel = 0
+			d.progress("状态已更新")
 		})
 	}()
 }
 
 func (d *DesktopUI) triggerSelfTest() {
-	d.busy = true
-	d.feedback = "正在执行四合一防漏体检（IPv4/IPv6/节点属性/分流一致性）…"
-	d.feedbackLevel = 0
+	if d.busy {
+		return
+	}
+	d.busy, d.testing = true, true
+	d.progress("正在执行四合一防直连自检…")
+	start := time.Now()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		res := d.ctrl.RunSelfTest(ctx)
 		d.dispatchUI(func() {
-			d.busy = false
-			if !res.DirectLeakBlocked || !res.IPv6LeakBlocked {
-				d.feedback = "自检未通过：" + res.DirectDetail
-				d.feedbackLevel = 2
-			} else if !res.RouteConsistent {
-				d.feedback = res.RouteDetail
-				d.feedbackLevel = 2
-			} else if res.ProxyPassOK {
-				d.feedback = fmt.Sprintf("✓ 裸连已阻断 · %s", res.ProxyDetail)
-				d.feedbackLevel = 1
-			} else {
-				d.feedback = fmt.Sprintf("裸连已阻断 · %s", res.ProxyDetail)
-				if res.ExitRestricted {
-					d.feedbackLevel = 2
-				} else {
-					d.feedbackLevel = 0
-				}
+			d.busy, d.testing = false, false
+			d.lastTest = &res
+			d.lastTestAt = time.Now().Format("15:04:05")
+			d.lastTestDuration = time.Since(start)
+			switch {
+			case res.DirectVerified && !res.DirectLeakBlocked:
+				d.report(toneBad, "自检未通过："+res.DirectDetail)
+			case !res.RouteConsistent:
+				d.report(toneBad, res.RouteDetail)
+			case !res.DirectVerified:
+				d.report(toneWarn, "裸连阻断未验证 · "+res.DirectDetail)
+			case res.ProxyPassOK:
+				d.report(toneGood, "自检通过 · 裸连已阻断 · "+res.ProxyDetail)
+			case res.ExitRestricted:
+				d.report(toneBad, "裸连已阻断 · "+res.ProxyDetail)
+			default:
+				d.report(toneWarn, "裸连已阻断 · "+res.ProxyDetail)
 			}
 		})
 	}()
 }
 
 func (d *DesktopUI) triggerOpenClaude() {
+	if d.busy {
+		return
+	}
 	d.busy = true
-	d.feedback = "正在核验出口并启动受保护的 Claude…"
-	d.feedbackLevel = 0
+	d.progress("正在核验代理出口并启动 Claude…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
@@ -1468,26 +1273,28 @@ func (d *DesktopUI) triggerOpenClaude() {
 		d.dispatchUI(func() {
 			d.busy = false
 			if err != nil {
-				d.feedback = "已阻止启动：" + err.Error()
-				d.feedbackLevel = 2
+				d.report(toneBad, "已阻止启动："+err.Error())
 			} else {
-				d.feedback = "已按防直连与虚拟时区参数安全启动 Claude"
-				d.feedbackLevel = 1
+				d.report(toneGood, "已按防直连与虚拟时区参数安全启动 Claude 桌面客户端")
 			}
 		})
 	}()
 }
 
 func (d *DesktopUI) triggerUninstall() {
+	if d.busy {
+		return
+	}
 	d.busy = true
+	d.progress("正在还原配置…")
 	go func() {
 		_ = d.ctrl.UninstallAll()
 		snap := d.ctrl.RefreshStatus(context.Background())
 		d.dispatchUI(func() {
 			d.busy = false
+			d.events = nil
 			d.applySnapshot(snap)
-			d.feedback = "已彻底还原终端、编辑器与本地配置"
-			d.feedbackLevel = 0
+			d.report(toneNeutral, "已还原全部终端、编辑器与本地配置")
 		})
 	}()
 }

@@ -23,7 +23,7 @@ func TestSyncIDEWrapperSettingsPreservesJSONAndJSONC(t *testing.T) {
 	jsoncContent := "{\n  // Keep user comment intact\n  \"workbench.colorTheme\": \"Default Dark+\",\n}\n"
 	_ = os.WriteFile(filepath.Join(cursorDir, "settings.json"), []byte(jsoncContent), 0o644)
 
-	wrapper := "/Users/test/.claude-guard/bin/claude-ide-wrapper"
+	wrapper := filepath.Join(tmp, "bin", "claude-ide-wrapper")
 	active := SyncIDEWrapperSettings(true, wrapper)
 	if len(active) != 2 {
 		t.Fatalf("expected 2 active IDEs, got %v", active)
@@ -35,11 +35,10 @@ func TestSyncIDEWrapperSettingsPreservesJSONAndJSONC(t *testing.T) {
 	}
 
 	cursorAfter, _ := os.ReadFile(filepath.Join(cursorDir, "settings.json"))
-	if !strings.Contains(string(cursorAfter), "// Keep user comment intact") || !strings.Contains(string(cursorAfter), wrapper) {
+	if !strings.Contains(string(cursorAfter), "// Keep user comment intact") || !strings.Contains(string(cursorAfter), "claude-ide-wrapper") {
 		t.Fatalf("JSONC comment or wrapper lost: %s", string(cursorAfter))
 	}
 
-	// Remove wrapper cleanly while preserving user's other settings & comments
 	SyncIDEWrapperSettings(false, wrapper)
 	if got := DetectProtectedIDEs(wrapper); len(got) != 0 {
 		t.Fatalf("expected 0 detected IDEs after disable, got %v", got)

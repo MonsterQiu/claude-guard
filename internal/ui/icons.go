@@ -11,56 +11,104 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// SF Symbols–style line glyphs (24×24 grid, 1.9pt strokes) drawn in the current text color.
+// glyph builds a geek-style line icon: a 24×24 grid, 1.6pt strokes with square
+// caps and miter joins, drawn from straight runs and right angles like a schematic.
 func glyph(body string) *ui.SVG {
-	return ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">` + body + `</svg>`))
+	return ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter">` + body + `</svg>`))
 }
 
-const shieldPath = `<path d="M12 21.5s7.5-3.6 7.5-9.6V5.4L12 2.6 4.5 5.4v6.5c0 6 7.5 9.6 7.5 9.6z"/>`
+const shieldPath = `<path d="M12 2.5 20 5.5v7L12 21.5 4 12.5v-7z"/>`
 
 var (
-	ShieldSVG      = glyph(shieldPath + `<path d="m8.9 12 2.2 2.2 4-4.4"/>`)
-	ShieldOffSVG   = glyph(shieldPath)
-	ShieldAlertSVG = glyph(shieldPath + `<path d="M12 7.8v4.6"/><path d="M12 16h.01"/>`)
+	// Protection state
+	GuardOnSVG    = glyph(shieldPath + `<path d="m8.5 12 2.5 2.5 4.5-5"/>`)
+	GuardOffSVG   = glyph(shieldPath + `<path d="M9 12h6"/>`)
+	GuardAlertSVG = glyph(shieldPath + `<path d="M12 8v4.5"/><path d="M12 15.5h.01"/>`)
 
-	// Settings-style tile glyphs
-	PlugSVG     = glyph(`<path d="M9 2.5v5"/><path d="M15 2.5v5"/><path d="M6.5 7.5h11v3.2a5.5 5.5 0 0 1-11 0z"/><path d="M12 16.2v5.3"/>`)
-	LinkSVG     = glyph(`<path d="M10 13.5a4.6 4.6 0 0 0 6.9.5l2.8-2.8a4.6 4.6 0 0 0-6.5-6.5L11.6 6.3"/><path d="M14 10.5a4.6 4.6 0 0 0-6.9-.5l-2.8 2.8a4.6 4.6 0 0 0 6.5 6.5l1.6-1.6"/>`)
-	ServerSVG   = glyph(`<rect x="3" y="4" width="18" height="6.5" rx="1.8"/><rect x="3" y="13.5" width="18" height="6.5" rx="1.8"/><path d="M7 7.25h.01"/><path d="M7 16.75h.01"/>`)
-	GlobeSVG    = glyph(`<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.4 2.5 3.6 5.5 3.6 9s-1.2 6.5-3.6 9c-2.4-2.5-3.6-5.5-3.6-9S9.6 5.5 12 3z"/>`)
-	ClockSVG    = glyph(`<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/>`)
-	SlidersSVG  = glyph(`<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/><circle cx="9" cy="6" r="2.2" fill="currentColor"/><circle cx="15" cy="12" r="2.2" fill="currentColor"/><circle cx="10" cy="18" r="2.2" fill="currentColor"/>`)
-	ListSVG     = glyph(`<path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/><path d="M4.5 6h.01"/><path d="M4.5 12h.01"/><path d="M4.5 18h.01"/>`)
-	UpDownSVG   = glyph(`<path d="m8.2 9.2 3.8-3.8 3.8 3.8"/><path d="m15.8 14.8-3.8 3.8-3.8-3.8"/>`)
-	ChevronSVG  = glyph(`<path d="m9.5 6.5 5.5 5.5-5.5 5.5"/>`)
-	NetworkSVG  = glyph(`<rect x="9" y="2.5" width="6" height="5.5" rx="1.2"/><rect x="2.5" y="16" width="6" height="5.5" rx="1.2"/><rect x="15.5" y="16" width="6" height="5.5" rx="1.2"/><path d="M12 8v4"/><path d="M5.5 16v-2.5a1.5 1.5 0 0 1 1.5-1.5h10a1.5 1.5 0 0 1 1.5 1.5V16"/>`)
-	TerminalSVG = glyph(`<path d="m5 7.5 4.5 4.5L5 16.5"/><path d="M12.5 17h6.5"/>`)
+	// Navigation
+	NavOverviewSVG = glyph(`<rect x="3.5" y="3.5" width="7" height="7"/><rect x="13.5" y="3.5" width="7" height="7"/><rect x="3.5" y="13.5" width="7" height="7"/><path d="M17 13.5v7M13.5 17h7"/>`)
+	NavNetworkSVG  = glyph(`<rect x="9.5" y="2.5" width="5" height="5"/><rect x="2.5" y="16.5" width="5" height="5"/><rect x="16.5" y="16.5" width="5" height="5"/><path d="M12 7.5V12M5 16.5V12h14v4.5"/>`)
+	NavGuardSVG    = glyph(shieldPath + `<rect x="10" y="9.5" width="4" height="4"/>`)
+	NavDiagSVG     = glyph(`<rect x="2.5" y="4" width="19" height="16"/><path d="m6.5 9 3 3-3 3"/><path d="M12.5 15h5"/>`)
+	NavSystemSVG   = glyph(`<path d="M3.5 6H13M17 6h3.5M3.5 12H7M11 12h9.5M3.5 18H15M19 18h1.5"/><rect x="13" y="4" width="4" height="4"/><rect x="7" y="10" width="4" height="4"/><rect x="15" y="16" width="4" height="4"/>`)
 
-	// Action & feedback glyphs
-	RefreshSVG = glyph(`<path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><path d="M20.5 3.5V9H15"/>`)
-	PulseSVG   = glyph(`<path d="M2.5 12h4l3-7.5 5 15 3-7.5h4"/>`)
-	LaunchSVG  = glyph(`<path d="M7 17 17 7"/><path d="M8.5 7H17v8.5"/>`)
-	CheckSVG   = glyph(`<circle cx="12" cy="12" r="9"/><path d="m8.3 12.2 2.6 2.6 4.8-5.3"/>`)
-	WarnSVG    = glyph(`<path d="M10.3 4.1 2.6 17.6A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-2.9L13.7 4.1a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4"/><path d="M12 17h.01"/>`)
-	InfoSVG    = glyph(`<circle cx="12" cy="12" r="9"/><path d="M12 16.2v-4.7"/><path d="M12 7.9h.01"/>`)
+	// Data rows
+	PortSVG    = glyph(`<path d="M3.5 4.5h17v11h-3.5v3h-3v2h-4v-2h-3v-3H3.5z"/><path d="M8.5 8v3.5M12 8v3.5M15.5 8v3.5"/>`)
+	ServerSVG  = glyph(`<rect x="3" y="4" width="18" height="6.5"/><rect x="3" y="13.5" width="18" height="6.5"/><path d="M7 7.25h.01M7 16.75h.01"/>`)
+	LinkSVG    = glyph(`<path d="M9 7H7a5 5 0 0 0 0 10h2"/><path d="M15 7h2a5 5 0 0 1 0 10h-2"/><path d="M8.5 12h7"/>`)
+	GlobeSVG   = glyph(`<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="3.8" ry="9"/><path d="M3 12h18"/>`)
+	ChipSVG    = glyph(`<rect x="6.5" y="6.5" width="11" height="11"/><rect x="10" y="10" width="4" height="4"/><path d="M9.5 3v3.5M14.5 3v3.5M9.5 17.5V21M14.5 17.5V21M3 9.5h3.5M3 14.5h3.5M17.5 9.5H21M17.5 14.5H21"/>`)
+	PromptSVG  = glyph(`<path d="m4.5 6.5 5.5 5.5-5.5 5.5"/><path d="M12.5 17.5h7"/>`)
+	AppSVG     = glyph(`<rect x="2.5" y="4" width="19" height="16"/><path d="M2.5 8.5h19"/><path d="M5.5 6.25h.01M8 6.25h.01M10.5 6.25h.01"/>`)
+	LockSVG    = glyph(`<rect x="4.5" y="10.5" width="15" height="10"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/><path d="M12 14.5v2"/>`)
+	RadarSVG   = glyph(`<path d="M12 3a9 9 0 1 0 9 9"/><path d="M12 7.5a4.5 4.5 0 1 0 4.5 4.5"/><path d="m12 12 6.5-6.5"/><path d="M12 12h.01"/>`)
+	RouteSVG   = glyph(`<rect x="3" y="16" width="4.5" height="4.5"/><rect x="16.5" y="3.5" width="4.5" height="4.5"/><path d="M7.5 18.25H15a3.25 3.25 0 0 0 0-6.5H9a3.25 3.25 0 0 1 0-6.5h7.5"/>`)
+	LatencySVG = glyph(`<circle cx="12" cy="13" r="8"/><path d="M12 13l3.5-3.5"/><path d="M10 2.5h4"/>`)
+	FlagSVG    = glyph(`<path d="M5 21V3.5h13l-3 4.25 3 4.25H5"/>`)
+	ClockSVG   = glyph(`<circle cx="12" cy="12" r="9"/><path d="M12 7v5h4"/>`)
+	UpDownSVG  = glyph(`<path d="m8.5 9 3.5-3.5L15.5 9"/><path d="m15.5 15-3.5 3.5L8.5 15"/>`)
+	FolderSVG  = glyph(`<path d="M3 5h6.5l2 2.5H21v12H3z"/><path d="M3 10.5h18"/>`)
+	TagSVG     = glyph(`<path d="M3.5 3.5h8l9 9-8 8-9-9z"/><path d="M8 8h.01"/>`)
+	ScanSVG    = glyph(`<path d="M3.5 8V3.5H8M16 3.5h4.5V8M20.5 16v4.5H16M8 20.5H3.5V16"/><path d="M7 12h10"/>`)
+	KillSVG    = glyph(`<path d="M12 3v8"/><path d="M6.6 6.6a7.6 7.6 0 1 0 10.8 0"/>`)
+	RestoreSVG = glyph(`<path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4 9.5"/><path d="M4 4.5v5h5"/>`)
+	LogSVG     = glyph(`<path d="M9 6h11.5M9 12h11.5M9 18h11.5"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>`)
+	AboutSVG   = glyph(`<circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><path d="M12 7.75h.01"/>`)
+
+	// Actions & feedback
+	RefreshSVG = glyph(`<path d="M19.5 10A8 8 0 0 0 5.2 7.5"/><path d="M4.5 3.5v4.5H9"/><path d="M4.5 14a8 8 0 0 0 14.3 2.5"/><path d="M19.5 20.5V16H15"/>`)
+	PlaySVG    = glyph(`<path d="M7 4.5v15L19 12z"/>`)
+	LaunchSVG  = glyph(`<path d="M13.5 3.5h7v7"/><path d="M20.5 3.5 11 13"/><path d="M18 14v6.5H3.5V6H10"/>`)
+	ArrowSVG   = glyph(`<path d="M4 12h15"/><path d="M13.5 6.5 19 12l-5.5 5.5"/>`)
+	TrashSVG   = glyph(`<path d="M4 6.5h16"/><path d="M9.5 6.5v-3h5v3"/><path d="M6 6.5l1 14h10l1-14"/><path d="M10 10.5v6M14 10.5v6"/>`)
+	PowerSVG   = KillSVG
+	CheckSVG   = glyph(`<rect x="3.5" y="3.5" width="17" height="17"/><path d="m8 12.5 3 3 5-6"/>`)
+	WarnSVG    = glyph(`<path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/>`)
+	InfoSVG    = glyph(`<rect x="3.5" y="3.5" width="17" height="17"/><path d="M12 11v5.5"/><path d="M12 7.75h.01"/>`)
 )
 
-// TrayIconPNG renders a crisp 36x36 anti-aliased shield icon (18pt @2x menu bar).
-// Filled shield with check knocked out = ON; hollow shield outline = OFF.
+var shieldPolygon = [][2]float64{{12, 2.5}, {20, 5.5}, {20, 12.5}, {12, 21.5}, {4, 12.5}, {4, 5.5}}
+
+func shieldInside(px, py float64) bool {
+	in := false
+	n := len(shieldPolygon)
+	for i, j := 0, n-1; i < n; j, i = i, i+1 {
+		xi, yi := shieldPolygon[i][0], shieldPolygon[i][1]
+		xj, yj := shieldPolygon[j][0], shieldPolygon[j][1]
+		if (yi > py) != (yj > py) && px < (xj-xi)*(py-yi)/(yj-yi)+xi {
+			in = !in
+		}
+	}
+	return in
+}
+
+func shieldDistance(px, py float64) float64 {
+	best := math.Inf(1)
+	n := len(shieldPolygon)
+	for i := 0; i < n; i++ {
+		a, b := shieldPolygon[i], shieldPolygon[(i+1)%n]
+		best = math.Min(best, distToSeg(px, py, a[0], a[1], b[0], b[1]))
+	}
+	if shieldInside(px, py) {
+		return -best
+	}
+	return best
+}
+
 func TrayIconPNG(enabled bool) []byte {
 	const size = 36
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
 
-	baseColor := color.NRGBA{R: 0, G: 122, B: 255, A: 255} // systemBlue
+	baseColor := color.NRGBA{R: 91, G: 91, B: 214, A: 255}
 	if !enabled {
-		baseColor = color.NRGBA{R: 142, G: 142, B: 147, A: 255} // systemGray
+		baseColor = color.NRGBA{R: 142, G: 142, B: 147, A: 255}
 	}
 	if runtime.GOOS == "darwin" {
 		baseColor = color.NRGBA{R: 0, G: 0, B: 0, A: 255}
 	}
 
 	const ss = 4
-	const stroke = 1.9
+	const stroke = 2.0
 	for y := 0; y < size; y++ {
 		for x := 0; x < size; x++ {
 			var cov float64
@@ -90,8 +138,6 @@ func TrayIconPNG(enabled bool) []byte {
 	return buf.Bytes()
 }
 
-// AppIconPNG renders an Apple-style application icon: a continuous-corner squircle
-// filled with a soft blue gradient and a white shield whose checkmark is knocked out.
 func AppIconPNG(size int) []byte {
 	if size <= 0 {
 		size = 256
@@ -104,8 +150,16 @@ func AppIconPNG(size int) []byte {
 	cy := half - s*0.008
 	glyphBox := a * 1.62
 
-	top := [3]float64{0x5A, 0xA6, 0xFF}
-	bot := [3]float64{0x0F, 0x55, 0xE0}
+	bgTop := [3]float64{0x26, 0x26, 0x31}
+	bgBot := [3]float64{0x0b, 0x0b, 0x10}
+	neonA := [3]float64{0x8b, 0x7c, 0xff}
+	neonB := [3]float64{0x3e, 0xe6, 0xc4}
+	white := [3]float64{0xf4, 0xf4, 0xf8}
+	const stroke = 1.55
+
+	mix := func(x, y [3]float64, t float64) [3]float64 {
+		return [3]float64{x[0] + (y[0]-x[0])*t, x[1] + (y[1]-x[1])*t, x[2] + (y[2]-x[2])*t}
+	}
 
 	const ss = 4
 	for y := 0; y < size; y++ {
@@ -117,30 +171,41 @@ func AppIconPNG(size int) []byte {
 					py := float64(y) + (float64(sy)+0.5)/ss
 					dx, dy := px-half, py-cy
 
-					if squircle(dx, dy, a) <= 0 {
-						gx := 12 + dx/glyphBox*24
-						gy := 12.2 + dy/glyphBox*24
-						var col [3]float64
-						if shieldInside(gx, gy) && !inCheckmark(gx, gy) {
-							col = [3]float64{255, 255, 255}
-						} else {
-							t := math.Min(math.Max((dy+a)/(2*a), 0), 1)
-							for i := range col {
-								col[i] = top[i] + (bot[i]-top[i])*t
-							}
+					if squircle(dx, dy, a) > 0 {
+						if d := squircle(dx, dy-s*0.012, a); d < s*0.05 {
+							f := 1 - math.Max(d, 0)/(s*0.05)
+							pa += 0.25 * f * f
 						}
-						pr += col[0]
-						pg += col[1]
-						pb += col[2]
-						pa++
 						continue
 					}
 
-					d := squircle(dx, dy-s*0.012, a)
-					if d < s*0.05 {
-						f := 1 - math.Max(d, 0)/(s*0.05)
-						pa += 0.22 * f * f
+					gx := 12 + dx/glyphBox*24
+					gy := 12 + dy/glyphBox*24
+					col := mix(bgTop, bgBot, math.Min(math.Max((dy+a)/(2*a), 0), 1))
+
+					fx, fy := math.Mod(gx+48, 2), math.Mod(gy+48, 2)
+					if fx < 0.16 && fy < 0.16 {
+						col = mix(col, white, 0.07)
 					}
+
+					d := shieldDistance(gx, gy)
+					neon := mix(neonA, neonB, math.Min(math.Max((gx+gy-6)/30, 0), 1))
+					if d < 0 {
+						col = mix(col, neon, 0.07)
+					}
+					col = mix(col, neon, 0.42*math.Exp(-math.Pow(math.Abs(d)/1.9, 2)))
+					if math.Abs(d) <= stroke/2 {
+						col = neon
+					}
+					if onSegSquare(gx, gy, 8.4, 9.3, 10.9, 11.8, 0.72) || onSegSquare(gx, gy, 10.9, 11.8, 8.4, 14.3, 0.72) ||
+						onSegSquare(gx, gy, 12.4, 14.3, 15.4, 14.3, 0.72) {
+						col = white
+					}
+
+					pr += col[0]
+					pg += col[1]
+					pb += col[2]
+					pa++
 				}
 			}
 			if pa <= 0 {
@@ -167,81 +232,19 @@ func squircle(dx, dy, a float64) float64 {
 	return (q - 1) * a
 }
 
-const (
-	shieldCX       = 12.0
-	shieldHalfW    = 7.5
-	shieldTop      = 2.6
-	shieldShoulder = 5.4
-	shieldWaist    = 11.9
-	shieldTip      = 21.5
-)
-
-func cubic(p0, p1, p2, p3, t float64) float64 {
-	u := 1 - t
-	return u*u*u*p0 + 3*u*u*t*p1 + 3*u*t*t*p2 + t*t*t*p3
-}
-
-func shieldHalfWidthAt(y float64) float64 {
-	lo, hi := 0.0, 1.0
-	for i := 0; i < 28; i++ {
-		mid := (lo + hi) / 2
-		if cubic(shieldWaist, shieldWaist+6, shieldTip, shieldTip, mid) < y {
-			lo = mid
-		} else {
-			hi = mid
-		}
-	}
-	x := cubic(shieldCX-shieldHalfW, shieldCX-shieldHalfW, shieldCX, shieldCX, (lo+hi)/2)
-	return shieldCX - x
-}
-
-func shieldInside(px, py float64) bool {
-	dx := math.Abs(px - shieldCX)
-	if py < shieldTop || py > shieldTip || dx > shieldHalfW {
-		return false
-	}
-	switch {
-	case py < shieldShoulder:
-		return py >= shieldTop+dx/shieldHalfW*(shieldShoulder-shieldTop)
-	case py <= shieldWaist:
-		return true
-	default:
-		return dx <= shieldHalfWidthAt(py)
-	}
-}
-
-var shieldOutline = func() [][2]float64 {
-	pts := [][2]float64{
-		{shieldCX, shieldTop},
-		{shieldCX + shieldHalfW, shieldShoulder},
-		{shieldCX + shieldHalfW, shieldWaist},
-	}
-	const steps = 48
-	for i := 1; i <= steps; i++ {
-		t := float64(i) / steps
-		x := cubic(shieldCX+shieldHalfW, shieldCX+shieldHalfW, shieldCX, shieldCX, t)
-		y := cubic(shieldWaist, shieldWaist+6, shieldTip, shieldTip, t)
-		pts = append(pts, [2]float64{x, y})
-	}
-	return pts
-}()
-
-func shieldDistance(px, py float64) float64 {
-	mx := shieldCX + math.Abs(px-shieldCX)
-	best := math.Inf(1)
-	for i := 1; i < len(shieldOutline); i++ {
-		a, b := shieldOutline[i-1], shieldOutline[i]
-		best = math.Min(best, distToSeg(mx, py, a[0], a[1], b[0], b[1]))
-	}
-	if shieldInside(px, py) {
-		return -best
-	}
-	return best
+func onSegSquare(px, py, x1, y1, x2, y2, hw float64) bool {
+	vx, vy := x2-x1, y2-y1
+	l := math.Hypot(vx, vy)
+	ux, uy := vx/l, vy/l
+	wx, wy := px-x1, py-y1
+	along := wx*ux + wy*uy
+	perp := math.Abs(-wx*uy + wy*ux)
+	return along >= -hw && along <= l+hw && perp <= hw
 }
 
 func inCheckmark(px, py float64) bool {
-	return distToSeg(px, py, 8.8, 12.2, 11.1, 14.5) <= 1.05 ||
-		distToSeg(px, py, 11.1, 14.5, 15.4, 9.8) <= 1.05
+	return distToSeg(px, py, 8.5, 12, 11, 14.5) <= 1.1 ||
+		distToSeg(px, py, 11, 14.5, 15.5, 9.5) <= 1.1
 }
 
 func distToSeg(px, py, x1, y1, x2, y2 float64) float64 {

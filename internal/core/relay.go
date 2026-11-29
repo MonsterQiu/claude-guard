@@ -349,21 +349,25 @@ func (r *RelayServer) dialCarrier(ctx context.Context, u UpstreamConfig, selfPor
 	return d.DialContext(ctx, "tcp", upstreamAddr)
 }
 
-// DetectLocalProxyExcluding finds an open local proxy port (OS proxy or CommonProxyPorts) while strictly
-// excluding Claude Guard's own relay port range to guarantee zero self-loop conflict.
+// DetectLocalProxyExcluding finds an open local proxy port (OS proxy or CommonProxyPorts) concurrently
+// while strictly excluding Claude Guard's own relay port range to guarantee zero self-loop conflict.
 func DetectLocalProxyExcluding(excludePort int, sysPortFn func() int) int {
 	isExcluded := func(p int) bool {
 		return p <= 0 || p > 65535 || p == excludePort || IsGuardRelayPort(p)
 	}
+	var candidates []int
 	if sysPortFn != nil {
-		if sp := sysPortFn(); !isExcluded(sp) && IsLocalPortOpen(sp, 250*time.Millisecond) {
-			return sp
+		if sp := sysPortFn(); !isExcluded(sp) {
+			candidates = append(candidates, sp)
 		}
 	}
 	for _, p := range CommonProxyPorts {
-		if !isExcluded(p) && IsLocalPortOpen(p, 180*time.Millisecond) {
-			return p
+		if !isExcluded(p) {
+			candidates = append(candidates, p)
 		}
+	}
+	if p, ok := FirstOpenPort(candidates, 260*time.Millisecond); ok {
+		return p
 	}
 	return 0
 }
@@ -375,11 +379,22 @@ func dialViaLocalHTTPProxy(ctx context.Context, localPort int, targetAddr string
 		return nil, err
 	}
 	tunneled, err := handshakeHTTPConnect(ctx, conn, "", "", targetAddr)
-	if err != nil {
-		_ = conn.Close()
+	if err == nil {
+		return tunneled, nil
+	}
+	_ = conn.Close()
+
+	// Fallback if the user's local proxy port (e.g. v2rayN 10808) speaks SOCKS5 only
+	sConn, sErr := d.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", localPort))
+	if sErr != nil {
 		return nil, err
 	}
-	return tunneled, nil
+	sTun, sErr := handshakeSOCKS5(ctx, sConn, "", "", targetAddr)
+	if sErr != nil {
+		_ = sConn.Close()
+		return nil, err
+	}
+	return sTun, nil
 }
 
 func handshakeHTTPConnect(ctx context.Context, conn net.Conn, user, pass, targetAddr string) (net.Conn, error) {
