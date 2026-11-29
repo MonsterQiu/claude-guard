@@ -316,7 +316,7 @@ func renderPreviewFiles(outDir string) int {
 	snapUpstream := snapLocalOn
 	snapUpstream.ChannelMode = core.ChannelUpstream
 	snapUpstream.UpstreamConfigured = true
-	snapUpstream.UpstreamSummary = "美西原生 ISP · gate.decodo.com:10002"
+	snapUpstream.UpstreamSummary = "美西原生 ISP · us-west.isp.example:10002"
 	snapUpstream.UpstreamDialMode = core.DialAuto
 	snapUpstream.RelayPort = 17890
 	snapUpstream.RelayActive = true

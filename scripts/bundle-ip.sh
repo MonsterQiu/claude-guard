@@ -1,14 +1,14 @@
 #!/bin/zsh
 # 一键将专属静态 IP 预置进 macOS (.app) 与 Windows (.exe) 安装包，买家解压双击即开箱可用
 # 用法示例：
-#   ./scripts/bundle-ip.sh "gate.decodo.com:10002:账号:密码" --label "美西原生独享"
-#   ./scripts/bundle-ip.sh "socks5://账号:密码@154.21.x.x:1080" --label "日本原生ISP" --dial direct
+#   ./scripts/bundle-ip.sh "gate.isp.example:10002:<账号>:<密码>" --label "美西原生独享"
+#   ./scripts/bundle-ip.sh "socks5://<账号>:<密码>@198.51.100.10:1080" --label "日本原生ISP" --dial direct
 emulate -L zsh
 setopt ERR_EXIT PIPE_FAIL
 
 if (( $# < 1 )); then
   print -u2 "用法: ./scripts/bundle-ip.sh <代理串> [--label 备注名] [--dial auto|chain|direct] [--tz auto|America/Los_Angeles|...]"
-  print -u2 "示例: ./scripts/bundle-ip.sh \"gate.decodo.com:10002:user:pass\" --label \"美西原生ISP\""
+  print -u2 "示例: ./scripts/bundle-ip.sh \"gate.isp.example:10002:<账号>:<密码>\" --label \"美西原生ISP\""
   exit 1
 fi
 

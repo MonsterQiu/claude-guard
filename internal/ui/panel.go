@@ -111,10 +111,9 @@ func RenderPreview(snap core.StatusSnapshot, portMode int, feedback string, leve
 		feedbackLevel:     level,
 		showUpstreamModal: openUpstreamModal,
 		upLabel:           "美西原生 ISP",
-		upHost:            "gate.decodo.com",
+		upHost:            "us-west.isp.example",
 		upPort:            "10002",
-		upUser:            "sp_user_01",
-		upPass:            "hidden_secret",
+		upUser:            "example",
 		upProtoSeg:        0,
 		upDialSeg:         0,
 	}
@@ -988,7 +987,7 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "主机端口").Width(58).FontSize(12.5).TextColor(p.secondary).SingleLine()
 				ui.TextInput(c, &d.upHost).Grow(1).FontSize(12.5).Padding(5, 10).Radius(7).
-					Background(p.fill).Border(1, p.fill).Placeholder("如 gate.decodo.com").Label("代理主机")
+					Background(p.fill).Border(1, p.fill).Placeholder("如 gate.isp.example").Label("代理主机")
 				ui.Text(c, ":").FontSize(12.5).TextColor(p.tertiary)
 				ui.TextInput(c, &d.upPort).Width(70).FontSize(12.5).Padding(5, 8).Radius(7).
 					Background(p.fill).Border(1, p.fill).Placeholder("10002").Label("代理端口")

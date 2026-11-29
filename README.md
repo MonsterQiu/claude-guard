@@ -34,6 +34,6 @@ go test ./...
 
 # 3. 预置静态 IP 打包分发（买家解压双击即自动开启保护并连入该 IP，密码界面全程掩码隐藏）
 chmod +x ./scripts/bundle-ip.sh
-./scripts/bundle-ip.sh "gate.decodo.com:10002:账号:密码" --label "美西原生ISP"
+./scripts/bundle-ip.sh "gate.isp.example:10002:<账号>:<密码>" --label "美西原生ISP"
 # 产物位于 dist/bundle/ClaudeGuard-macOS-Universal.zip 与 dist/bundle/ClaudeGuard-Windows-x64.zip
 ```

@@ -68,11 +68,11 @@ func (u UpstreamConfig) HostPortString() string {
 }
 
 // ParseProxyLine parses any mainstream proxy delivery string into UpstreamConfig:
-//   - socks5://user:pass@host:port  /  http://user:pass@host:port  /  https://user:pass@host:port
-//   - user:pass@host:port
-//   - host:port:user:pass  (Decodo / IPRoyal / Oxylabs / Webshare / 922 residential format)
-//   - [ipv6]:port:user:pass
-//   - host:port
+//   - socks5://<user>:<pass>@<host>:<port>  /  http(s)://<user>:<pass>@<host>:<port>
+//   - <user>:<pass>@<host>:<port>
+//   - <host>:<port>:<user>:<pass>
+//   - [<ipv6>]:<port>:<user>:<pass>
+//   - <host>:<port>
 func ParseProxyLine(raw string) (UpstreamConfig, error) {
 	s := strings.TrimSpace(raw)
 	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {

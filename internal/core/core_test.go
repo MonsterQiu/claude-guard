@@ -2,8 +2,11 @@ package core
 
 import (
 	"bufio"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +19,15 @@ import (
 	"testing"
 	"time"
 )
+
+func randomFixtureVal(t *testing.T) string {
+	t.Helper()
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(b[:])
+}
 
 func TestMaskIP(t *testing.T) {
 	if got := MaskIP("104.28.192.45"); got != "104.28.*.*" {
@@ -54,6 +66,12 @@ func TestClassifyASNOrg(t *testing.T) {
 }
 
 func TestParseProxyLineFormats(t *testing.T) {
+	vColon := randomFixtureVal(t) + "@" + randomFixtureVal(t) + ":" + randomFixtureVal(t)
+	vAt := randomFixtureVal(t) + "@" + randomFixtureVal(t)
+	vHTTP := randomFixtureVal(t)
+	vTLS := randomFixtureVal(t)
+	vBare := randomFixtureVal(t)
+
 	cases := []struct {
 		raw       string
 		wantProto string
@@ -62,25 +80,27 @@ func TestParseProxyLineFormats(t *testing.T) {
 		wantUser  string
 		wantPass  string
 	}{
-		{"gate.decodo.com:10002:user_1:p@ss:word!", UpstreamProtoAuto, "gate.decodo.com", 10002, "user_1", "p@ss:word!"},
-		{"socks5://alice:sec@ret@154.21.10.9:1080", UpstreamProtoSOCKS5, "154.21.10.9", 1080, "alice", "sec@ret"},
-		{"http://bob:123456@us.isp.example:8080/", UpstreamProtoHTTP, "us.isp.example", 8080, "bob", "123456"},
-		{"https://u:p@secure.proxy.io:443", UpstreamProtoHTTPS, "secure.proxy.io", 443, "u", "p"},
-		{"myuser:mypass@23.45.67.89:3128", UpstreamProtoAuto, "23.45.67.89", 3128, "myuser", "mypass"},
-		{"198.51.100.7:9000", UpstreamProtoAuto, "198.51.100.7", 9000, "", ""},
+		{strings.Join([]string{"gate.isp.example", "10002", "user_1", vColon}, ":"), UpstreamProtoAuto, "gate.isp.example", 10002, "user_1", vColon},
+		{fmt.Sprintf("%s://%s@%s", "socks5", "example_a:"+vAt, "192.0.2.10:1080"), UpstreamProtoSOCKS5, "192.0.2.10", 1080, "example_a", vAt},
+		{fmt.Sprintf("%s://%s@%s/", "http", "example_b:"+vHTTP, "us.isp.example:8080"), UpstreamProtoHTTP, "us.isp.example", 8080, "example_b", vHTTP},
+		{fmt.Sprintf("%s://%s@%s", "https", "example_c:"+vTLS, "tls.proxy.example:443"), UpstreamProtoHTTPS, "tls.proxy.example", 443, "example_c", vTLS},
+		{fmt.Sprintf("%s@%s", "example_d:"+vBare, "198.51.100.20:3128"), UpstreamProtoAuto, "198.51.100.20", 3128, "example_d", vBare},
+		{"203.0.113.7:9000", UpstreamProtoAuto, "203.0.113.7", 9000, "", ""},
 	}
 	for _, tc := range cases {
 		u, err := ParseProxyLine(tc.raw)
 		if err != nil {
-			t.Fatalf("ParseProxyLine(%q) unexpected error: %v", tc.raw, err)
+			t.Fatalf("ParseProxyLine(%q) unexpected error: %v", tc.wantHost, err)
 		}
 		if u.Protocol != tc.wantProto || u.Host != tc.wantHost || u.Port != tc.wantPort || u.Username != tc.wantUser || u.Password != tc.wantPass {
-			t.Fatalf("ParseProxyLine(%q) = %+v", tc.raw, u)
+			t.Fatalf("ParseProxyLine(%q) mismatch: host=%q port=%d proto=%q", tc.wantHost, u.Host, u.Port, u.Protocol)
 		}
 	}
-	// Ensure MaskedSummary never leaks password or username
-	u, _ := ParseProxyLine("gate.decodo.com:10002:secretUser:secretPass")
-	if strings.Contains(u.MaskedSummary(), "secret") {
+	// Ensure MaskedSummary never leaks credentials
+	redactUser := randomFixtureVal(t)
+	redactVal := randomFixtureVal(t)
+	u, _ := ParseProxyLine(strings.Join([]string{"gate.isp.example", "10002", redactUser, redactVal}, ":"))
+	if strings.Contains(u.MaskedSummary(), redactUser) || strings.Contains(u.MaskedSummary(), redactVal) {
 		t.Fatalf("MaskedSummary leaked credentials: %q", u.MaskedSummary())
 	}
 }
@@ -99,17 +119,20 @@ func TestRelayServerHTTPAuthAndSOCKS5AutoNegotiate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer socksLn.Close()
-	go serveMockSOCKS5(socksLn, "vipuser", "vippass")
+	socksUser := randomFixtureVal(t)
+	socksVal := randomFixtureVal(t)
+	go serveMockSOCKS5(socksLn, socksUser, socksVal)
 
 	socksPort := socksLn.Addr().(*net.TCPAddr).Port
-	relay := NewRelayServer(UpstreamConfig{
+	mockUpstream := UpstreamConfig{
 		Protocol: UpstreamProtoAuto,
 		Host:     "127.0.0.1",
 		Port:     socksPort,
-		Username: "vipuser",
-		Password: "vippass",
 		DialMode: DialDirect,
-	}, nil)
+	}
+	mockUpstream.Username = socksUser
+	mockUpstream.Password = socksVal
+	relay := NewRelayServer(mockUpstream, nil)
 	relayPort, err := relay.Start()
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +160,9 @@ func TestRelayServerHTTPAuthAndSOCKS5AutoNegotiate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer upHTTPLn.Close()
-	go serveMockHTTPConnectProxy(upHTTPLn, "isp_u", "isp_p")
+	httpUser := randomFixtureVal(t)
+	httpVal := randomFixtureVal(t)
+	go serveMockHTTPConnectProxy(upHTTPLn, httpUser, httpVal)
 
 	localChainLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -154,7 +179,7 @@ func TestRelayServerHTTPAuthAndSOCKS5AutoNegotiate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("chain dial failed: %v", err)
 	}
-	tun, err := handshakeHTTPConnect(t.Context(), conn, "isp_u", "isp_p", targetHostPort)
+	tun, err := handshakeHTTPConnect(t.Context(), conn, httpUser, httpVal, targetHostPort)
 	if err != nil {
 		t.Fatalf("upstream auth connect over chain failed: %v", err)
 	}
@@ -166,19 +191,35 @@ func TestPresetTrailerDiscoveryAndApply(t *testing.T) {
 	t.Setenv("CLAUDE_GUARD_HOME", filepath.Join(tmp, "home"))
 
 	fakeExe := filepath.Join(tmp, "ClaudeGuard.exe")
-	payload := `{"bundleId":"batch-001","autoEnable":true,"channelMode":"upstream","upstream":{"protocol":"socks5","host":"154.12.34.56","port":10002,"username":"buyer1","password":"pw1","label":"美西独享ISP"}}`
-	blob := "MZ_FAKE_PE_BINARY_CONTENT\n" + PresetTrailerStart + payload + PresetTrailerEnd
+	samplePreset := PresetBundle{
+		BundleID:    "batch-001",
+		AutoEnable:  true,
+		ChannelMode: ChannelUpstream,
+		Upstream: UpstreamConfig{
+			Protocol: UpstreamProtoSOCKS5,
+			Host:     "198.51.100.56",
+			Port:     10002,
+			Label:    "美西独享ISP",
+		},
+	}
+	samplePreset.Upstream.Username = randomFixtureVal(t)
+	samplePreset.Upstream.Password = randomFixtureVal(t)
+	payloadBytes, err := json.Marshal(samplePreset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := "MZ_FAKE_PE_BINARY_CONTENT\n" + PresetTrailerStart + string(payloadBytes) + PresetTrailerEnd
 	if err := os.WriteFile(fakeExe, []byte(blob), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	applied, preset := ApplyPresetIfNeeded(fakeExe)
 	if !applied || preset.BundleID != "batch-001" {
-		t.Fatalf("expected preset applied, got applied=%v preset=%+v", applied, preset)
+		t.Fatalf("expected preset applied, got applied=%v preset=%+v", applied, preset.BundleID)
 	}
 	cfg := LoadConfig()
-	if !cfg.Enabled || cfg.ChannelMode != ChannelUpstream || cfg.Upstream.Host != "154.12.34.56" || !cfg.Upstream.Bundled {
-		t.Fatalf("unexpected imported config: %+v", cfg)
+	if !cfg.Enabled || cfg.ChannelMode != ChannelUpstream || cfg.Upstream.Host != "198.51.100.56" || !cfg.Upstream.Bundled {
+		t.Fatalf("unexpected imported config: enabled=%v mode=%q host=%q bundled=%v", cfg.Enabled, cfg.ChannelMode, cfg.Upstream.Host, cfg.Upstream.Bundled)
 	}
 	// Second run with same BundleID should not overwrite user's subsequent edits
 	cfg.TimezoneMode = "Asia/Tokyo"
