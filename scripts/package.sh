@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 一键编译并打包 macOS (.app + .zip) 与 Windows (.exe + .zip) 分发包
+# 一键编译并打包 macOS (.app + .dmg + .zip) 与 Windows (.exe + .zip) 分发包
 #
 # 版本号：优先取环境变量 VERSION，其次是当前提交上的 git tag（v1.2.3 → 1.2.3），
 # 最后取 mygo.json 的 version；统一注入二进制（core.Version）、Info.plist 与 exe 版本信息。
@@ -14,6 +14,16 @@ setopt ERR_EXIT PIPE_FAIL
 ROOT_DIR="${0:A:h:h}"
 cd "$ROOT_DIR"
 
+SYSO=""
+DMG_STAGE=""
+cleanup() {
+  rm -f "${SYSO:-}"
+  if [[ -n "${DMG_STAGE:-}" && -d "$DMG_STAGE" ]]; then
+    rm -rf "$DMG_STAGE"
+  fi
+}
+trap cleanup EXIT
+
 VERSION="${VERSION:-}"
 if [[ -z "$VERSION" && "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
   VERSION="${GITHUB_REF_NAME#v}"
@@ -25,7 +35,7 @@ if [[ -z "$VERSION" ]]; then
   VERSION="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' mygo.json | head -1)"
 fi
 if [[ ! "$VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+' ]]; then
-  print -u2 "版本号无效：'$VERSION'（应形如 1.2.3）"
+  print -u2 "版本号无效：'$VERSION'（应形如 1.3.0）"
   exit 1
 fi
 LDFLAGS="-s -w -X claude-guard-desktop/internal/core.Version=$VERSION"
@@ -106,12 +116,12 @@ go run github.com/tc-hib/go-winres@v0.3.3 simply \
   --product-version "$VERSION" --file-version "$VERSION" \
   --original-filename "ClaudeGuard-windows-amd64.exe" \
   --out cmd/claude-guard/rsrc
-trap 'rm -f "$SYSO"' EXIT
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS -H=windowsgui" -o dist/ClaudeGuard-windows-amd64.exe ./cmd/claude-guard
 rm -f "$SYSO"
+SYSO=""
 
-print "==> [4/5] 生成可直接发给小伙伴的压缩包..."
-rm -f dist/ClaudeGuard-macOS-Universal.zip dist/ClaudeGuard-Windows-x64.zip
+print "==> [4/5] 生成 macOS 拖拽镜像 (.dmg) 与双端压缩包 (.zip)..."
+rm -f dist/ClaudeGuard-macOS-Universal.dmg dist/ClaudeGuard-macOS-Universal.zip dist/ClaudeGuard-Windows-x64.zip
 (cd dist && /usr/bin/ditto -c -k --keepParent "Claude Guard.app" "ClaudeGuard-macOS-Universal.zip")
 (cd dist && /usr/bin/zip -q -j "ClaudeGuard-Windows-x64.zip" "ClaudeGuard-windows-amd64.exe")
 
@@ -123,5 +133,25 @@ if [[ -n "${CODESIGN_IDENTITY:-}" && -n "${NOTARY_PROFILE:-}" ]]; then
   (cd dist && /usr/bin/ditto -c -k --keepParent "Claude Guard.app" "ClaudeGuard-macOS-Universal.zip")
 fi
 
+DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/cg-dmg.XXXXXX")"
+cp -R "$APP_BUNDLE" "$DMG_STAGE/Claude Guard.app"
+ln -s /Applications "$DMG_STAGE/Applications"
+/usr/bin/hdiutil create -volname "Claude Guard" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/ClaudeGuard-macOS-Universal.dmg" >/dev/null
+rm -rf "$DMG_STAGE"
+DMG_STAGE=""
+
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+  /usr/bin/codesign --force --timestamp -s "$CODESIGN_IDENTITY" dist/ClaudeGuard-macOS-Universal.dmg
+fi
+if [[ -n "${CODESIGN_IDENTITY:-}" && -n "${NOTARY_PROFILE:-}" ]]; then
+  /usr/bin/xcrun notarytool submit dist/ClaudeGuard-macOS-Universal.dmg --keychain-profile "$NOTARY_PROFILE" --wait
+  /usr/bin/xcrun stapler staple dist/ClaudeGuard-macOS-Universal.dmg
+fi
+
 print "==> [5/5] 打包完成："
-ls -lh dist/ClaudeGuard-macOS-Universal.zip dist/ClaudeGuard-Windows-x64.zip "$APP_BUNDLE/Contents/MacOS/Claude Guard" dist/ClaudeGuard-windows-amd64.exe
+ls -lh \
+  dist/ClaudeGuard-macOS-Universal.dmg \
+  dist/ClaudeGuard-macOS-Universal.zip \
+  dist/ClaudeGuard-Windows-x64.zip \
+  "$APP_BUNDLE/Contents/MacOS/Claude Guard" \
+  dist/ClaudeGuard-windows-amd64.exe
