@@ -78,6 +78,7 @@ type RelayServer struct {
 	backupSince          time.Time
 	primaryRetryInterval time.Duration
 	lastChainPort        atomic.Int32
+	activeTunnels        atomic.Int32 // CONNECT tunnels still splicing; lets tests wait for teardown
 
 	chainMu   sync.Mutex // held while looking, so concurrent dials share one look
 	chainPort int
@@ -298,6 +299,8 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "Claude Guard: Blocked non-Claude domain by AllowClaudeOnly policy", http.StatusForbidden)
 		return
 	}
+	r.activeTunnels.Add(1)
+	defer r.activeTunnels.Add(-1)
 
 	ctx, cancel := context.WithTimeout(req.Context(), 10*time.Second)
 	upConn, err := r.dialUpstreamTarget(ctx, target)
