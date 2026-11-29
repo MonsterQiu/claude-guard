@@ -17,9 +17,11 @@ const (
 	sectionGap = 20   // space between sections of a page
 )
 
-// mono is technical text in the coding font.
-func mono(c *ui.Context, s string, size float32, col ui.Color) ui.Element {
-	return ui.Text(c, s).Font(monoFont).FontSize(size).TextColor(col).SingleLine()
+// tabular is technical text, as ports, addresses, paths and times, in the
+// UI font with digits of one width, so that numbers line up and do not
+// jitter as they change.
+func tabular(c *ui.Context, s string, size float32, col ui.Color) ui.Element {
+	return ui.Text(c, s).FontSize(size).FontFeatures("tnum").TextColor(col).SingleLine()
 }
 
 // section is a group of rows: an optional heading with trailing content
@@ -28,7 +30,7 @@ func section(c *ui.Context, p palette, title string, trailing func(), body func(
 	ui.Column(c).Gap(8).Children(func() {
 		if title != "" || trailing != nil {
 			ui.Row(c).Padding(0, 4).MinHeight(24).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, title).FontSize(13).FontWeight(semibold).TextColor(p.secondary).SingleLine()
+				ui.Text(c, title).FontSize(13).FontWeight(medium).TextColor(p.secondary).SingleLine()
 				ui.Spacer(c)
 				if trailing != nil {
 					trailing()
@@ -60,18 +62,19 @@ func row(c *ui.Context, p palette, label string, trailing func()) {
 	})
 }
 
-// valueText is the read-only value at the end of a row.
-func valueText(c *ui.Context, p palette, s string, isMono bool, col ui.Color) ui.Element {
-	if isMono {
-		return mono(c, s, 13, col).Shrink(1).TruncateMiddle().TextAlign(ui.End)
+// valueText is the read-only value at the end of a row; a technical one
+// (an address, a path) has tabular digits and loses its middle when long.
+func valueText(c *ui.Context, p palette, s string, technical bool, col ui.Color) ui.Element {
+	if technical {
+		return tabular(c, s, textBody, col).Shrink(1).TruncateMiddle().TextAlign(ui.End)
 	}
 	return ui.Text(c, s).FontSize(textBody).TextColor(col).SingleLine().Shrink(1).TextAlign(ui.End)
 }
 
-// kvRow is a read-only row whose value sits right-aligned, mono when technical.
-func kvRow(c *ui.Context, p palette, label, value string, isMono bool) {
+// kvRow is a read-only row whose value sits right-aligned.
+func kvRow(c *ui.Context, p palette, label, value string, technical bool) {
 	row(c, p, label, func() {
-		valueText(c, p, value, isMono, p.secondary)
+		valueText(c, p, value, technical, p.secondary)
 	})
 }
 
@@ -81,7 +84,7 @@ func badge(c *ui.Context, p palette, tn tone, text string) ui.Element {
 	b := ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(3, 10, 3, 8).Radius(999).Background(base.Alpha(0.12)).Shrink(0)
 	b.Children(func() {
 		ui.Box(c).Size(6, 6).Radius(3).Background(base)
-		ui.Text(c, text).FontSize(textSmall).FontWeight(500).TextColor(fg).SingleLine()
+		ui.Text(c, text).FontSize(textSmall).FontWeight(medium).TextColor(fg).SingleLine()
 	})
 	return b
 }
@@ -128,7 +131,7 @@ func segmented(c *ui.Context, p palette, selected *int, label string, labels ...
 			s := parts.Segment(i).Padding(5, 14).Radius(6).MinWidth(64).Justify(ui.Center).Cursor(ui.CursorPointer)
 			weight, col := 400, p.secondary
 			if i == *selected {
-				weight, col = 500, p.label
+				weight, col = medium, p.label
 				s.Background(p.segSelected).Shadow(0, 1, 3, 0, ui.RGBA(0, 0, 0, 0.12))
 			} else if s.Hovered() {
 				s.Background(p.hover)
@@ -210,7 +213,7 @@ func button(c *ui.Context, p palette, kind buttonKind, icon *ui.SVG, label strin
 			ui.Icon(c, icon).FontSize(15).TextColor(iconCol)
 		}
 		if label != "" {
-			ui.Text(c, label).FontSize(13).FontWeight(500).TextColor(fg).SingleLine()
+			ui.Text(c, label).FontSize(13).FontWeight(medium).TextColor(fg).SingleLine()
 		}
 	})
 	return b

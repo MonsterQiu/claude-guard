@@ -1,24 +1,22 @@
 package uiapp
 
 import (
-	"runtime"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 )
 
-// monoFont renders technical values — ports, IPs, paths, shortcuts, logs — in
-// the platform's best coding font, falling back down the list.
+// monoFont is for fields where every character must be told apart, as a
+// pasted proxy line or activation code: the platform's coding font.
 const monoFont = "SF Mono, Menlo, Cascadia Mono, Consolas, monospace"
 
-// semibold is the heading weight: PingFang SC / SF Pro ship a true Semibold on
-// macOS, while Microsoft YaHei on Windows only has Regular and Bold.
-var semibold = func() int {
-	if runtime.GOOS == "darwin" {
-		return 600
-	}
-	return 700
-}()
+// Weights of Guard Rounded, which has Regular, Medium and Bold faces (and
+// of the system fonts it falls back to: PingFang SC and Microsoft YaHei
+// both have a Bold or the Semibold nearest it).
+const (
+	medium = 500 // buttons, badges, section headings, the selected page
+	bold   = 700 // titles, names and the values a page is about
+)
 
 // palette is the app's color system (graphite neutrals, an indigo accent, an
 // aqua highlight and semantic status tints) for light and dark.
@@ -101,6 +99,9 @@ func (p palette) theme(base ui.Theme) ui.Theme {
 	t := base
 	t.Radius = 8
 	t.FontSize = 13.5
+	if loadFonts() {
+		t.Font = uiFont
+	}
 	t.Background = p.card
 	t.Surface = p.fill
 	t.SurfaceHover = p.fill.Mix(p.label, 0.06)

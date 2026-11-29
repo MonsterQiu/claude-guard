@@ -149,6 +149,7 @@ type DesktopUI struct {
 }
 
 func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
+	go loadFonts() // unpacks while the app starts; the first frame waits for it
 	cfg := core.LoadConfig()
 	mode := 0
 	if !cfg.AutoPort {
@@ -1037,7 +1038,7 @@ func (d *DesktopUI) sidebar(c *ui.Context, p palette) {
 				Gradient(p.accent, p.neon, 135).Shadow(0, 3, 10, 0, p.accent.Alpha(0.3)).Children(func() {
 				ui.Icon(c, PromptSVG).FontSize(15).TextColor(ui.RGB(255, 255, 255))
 			})
-			ui.Text(c, "Claude Guard").FontSize(14).FontWeight(semibold).TextColor(p.label).SingleLine()
+			ui.Text(c, "Claude Guard").FontSize(14).FontWeight(bold).TextColor(p.label).SingleLine()
 		})
 
 		n := 0
@@ -1073,7 +1074,7 @@ func (d *DesktopUI) navItem(c *ui.Context, p palette, e navEntry, n int) {
 
 	iconCol, textCol, weight := p.secondary, p.secondary, 400
 	if selected {
-		iconCol, textCol, weight = p.accent, p.label, semibold
+		iconCol, textCol, weight = p.accent, p.label, medium
 	}
 	b.Children(func() {
 		ui.Icon(c, e.icon).FontSize(17).TextColor(iconCol)
@@ -1129,7 +1130,7 @@ func (d *DesktopUI) sidebarStatus(c *ui.Context, p palette) {
 		dot := ui.Box(c).Size(8, 8).Radius(4).Shrink(0)
 		dot.Background(dot.AnimateColor("dot", base, colorEase))
 		ui.Column(c).Grow(1).Shrink(1).Gap(2).Children(func() {
-			ui.Text(c, short).FontSize(13).FontWeight(semibold).TextColor(fg).SingleLine()
+			ui.Text(c, short).FontSize(13).FontWeight(medium).TextColor(fg).SingleLine()
 			if d.snap.Enabled && d.snap.ExitReachable && d.snap.ExitCountryName != "" {
 				ui.Text(c, "出口 "+d.snap.ExitCountryName).FontSize(textSmall).TextColor(p.secondary).SingleLine()
 			}
@@ -1147,7 +1148,7 @@ func (d *DesktopUI) pageHeader(c *ui.Context, p palette) {
 		h.DragWindow()
 	}
 	h.Children(func() {
-		ui.Text(c, e.title).FontSize(textTitle).FontWeight(semibold).TextColor(p.label).SingleLine().Grow(1)
+		ui.Text(c, e.title).FontSize(textTitle).FontWeight(bold).TextColor(p.label).SingleLine().Grow(1)
 		switch d.page {
 		case pageOverview, pageNetwork:
 			if iconButton(c, p, RefreshSVG, "刷新 ("+modKey()+"R)", false, d.busy).Clicked() {

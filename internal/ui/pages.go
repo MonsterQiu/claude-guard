@@ -170,7 +170,7 @@ func (d *DesktopUI) heroCard(c *ui.Context, p palette) {
 	hero.Children(func() {
 		glyphTile(c, p, "hero-tile", icon, &base, 52, 14, 28)
 		ui.Column(c).Grow(1).Shrink(1).Gap(4).Children(func() {
-			ui.Text(c, title).FontSize(18).FontWeight(semibold).TextColor(p.label).SingleLine()
+			ui.Text(c, title).FontSize(18).FontWeight(bold).TextColor(p.label).SingleLine()
 			ui.Text(c, d.primarySubtitle()).FontSize(13).LineHeight(1.4).TextColor(d.subtitleColor(p)).MaxLines(2)
 		})
 		if toggleSwitch(c, p, &d.switchOn, "防直连保护", d.busy).Changed() {
@@ -192,7 +192,7 @@ func statTile(c *ui.Context, p palette, icon *ui.SVG, label, value, caption stri
 			ui.Icon(c, icon).FontSize(15).TextColor(p.tertiary)
 			ui.Text(c, label).FontSize(textSmall).TextColor(p.secondary).SingleLine()
 		})
-		ui.Text(c, value).FontSize(textValue).FontWeight(semibold).TextColor(valCol).SingleLine().TruncateMiddle()
+		ui.Text(c, value).FontSize(textValue).FontWeight(bold).TextColor(valCol).SingleLine().TruncateMiddle()
 		ui.Text(c, caption).FontSize(textSmall).TextColor(p.secondary).SingleLine().Shrink(1).Tooltip(caption)
 	})
 }
@@ -208,7 +208,7 @@ func eventRow(c *ui.Context, p palette, e logEvent) {
 	ui.Row(c).MinHeight(42).Padding(8, rowPadX).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.Box(c).Size(7, 7).Radius(4).Background(base).Shrink(0)
 		ui.Text(c, e.text).FontSize(13).TextColor(p.label).SingleLine().Grow(1).Shrink(1).Tooltip(e.text)
-		mono(c, e.at, 12, p.tertiary).Shrink(0)
+		tabular(c, e.at, textSmall, p.tertiary).Shrink(0)
 	})
 }
 
@@ -216,7 +216,7 @@ func (d *DesktopUI) usageStrip(c *ui.Context, p palette) {
 	metric := func(label, value string) {
 		ui.Column(c).Gap(3).Shrink(0).Children(func() {
 			ui.Text(c, label).FontSize(textSmall).TextColor(p.secondary).SingleLine()
-			ui.Text(c, value).FontSize(15).FontWeight(semibold).TextColor(p.label).SingleLine()
+			ui.Text(c, value).FontSize(15).FontWeight(bold).TextColor(p.label).SingleLine()
 		})
 	}
 	panel(c, p).Row().Padding(12, 16).Gap(24).AlignItems(ui.Center).Children(func() {
@@ -382,7 +382,7 @@ func (d *DesktopUI) localProxyRows(c *ui.Context, p palette) {
 	rowSeparator(c, p)
 	if d.portMode == 1 {
 		row(c, p, "端口", func() {
-			mono(c, "127.0.0.1 :", 13, p.secondary)
+			tabular(c, "127.0.0.1 :", textBody, p.secondary)
 			in := field(c, p, &d.portInput, "7890", "本地代理端口", true).Width(84)
 			if button(c, p, buttonPrimary, nil, "应用", d.busy).Clicked() || in.Submitted() {
 				if port, err := strconv.Atoi(strings.TrimSpace(d.portInput)); err == nil && port > 0 && port <= 65535 && !core.IsGuardRelayPort(port) {
@@ -438,7 +438,7 @@ func (d *DesktopUI) profilesPage(c *ui.Context, p palette) {
 	if len(d.profiles) == 0 {
 		panel(c, p).Padding(36, 24).Gap(10).AlignItems(ui.Center).Children(func() {
 			glyphTile(c, p, "prof-empty", NavProfilesSVG, nil, 48, 12, 24)
-			ui.Text(c, "还没有分身").FontSize(15).FontWeight(semibold).TextColor(p.label).Margin(6, 0, 0, 0)
+			ui.Text(c, "还没有分身").FontSize(15).FontWeight(bold).TextColor(p.label).Margin(6, 0, 0, 0)
 			ui.Text(c, "每个分身有独立的登录状态、出口 IP 和时区").FontSize(13).TextColor(p.secondary)
 			if button(c, p, buttonPrimary, PlusSVG, "新建分身", d.busy).Margin(8, 0, 0, 0).Clicked() {
 				d.openProfileCreator()
@@ -455,7 +455,7 @@ func (d *DesktopUI) profilesPage(c *ui.Context, p palette) {
 			ui.Row(c).Key("prof-row-"+item.ID).Padding(12, rowPadX).Gap(12).AlignItems(ui.Center).Children(func() {
 				avatar(c, p, item.Name)
 				ui.Column(c).Grow(1).Shrink(1).Gap(3).Children(func() {
-					ui.Text(c, item.Name).FontSize(14).FontWeight(semibold).TextColor(p.label).SingleLine()
+					ui.Text(c, item.Name).FontSize(14).FontWeight(bold).TextColor(p.label).SingleLine()
 					meta := item.ChannelSummary() + " · " + profileTimezoneText(item.TimezoneMode)
 					ui.Text(c, meta).FontSize(textSmall).TextColor(p.secondary).SingleLine().Shrink(1).Tooltip(meta)
 				})
@@ -481,7 +481,7 @@ func avatar(c *ui.Context, p palette, name string) {
 		initial = strings.ToUpper(string(r[0]))
 	}
 	ui.Box(c).Size(36, 36).Radius(18).Shrink(0).Center().Background(p.accent.Alpha(0.14)).Children(func() {
-		ui.Text(c, initial).FontSize(15).FontWeight(semibold).TextColor(p.accent).SingleLine()
+		ui.Text(c, initial).FontSize(15).FontWeight(bold).TextColor(p.accent).SingleLine()
 	})
 }
 
@@ -691,13 +691,13 @@ func (d *DesktopUI) checkSummary(c *ui.Context, p palette, items []checkItem) {
 				ui.Spinner(c).Size(20, 20).TextColor(p.accent)
 			})
 			ui.Column(c).Grow(1).Gap(3).Children(func() {
-				ui.Text(c, "正在自检…").FontSize(15).FontWeight(semibold).TextColor(p.label)
+				ui.Text(c, "正在自检…").FontSize(15).FontWeight(bold).TextColor(p.label)
 				ui.Text(c, "约需 2–10 秒").FontSize(13).TextColor(p.secondary)
 			})
 		case len(items) == 0:
 			glyphTile(c, p, "diag-tile", ScanSVG, nil, 44, 12, 22)
 			ui.Column(c).Grow(1).Gap(3).Children(func() {
-				ui.Text(c, "尚未自检").FontSize(15).FontWeight(semibold).TextColor(p.label)
+				ui.Text(c, "尚未自检").FontSize(15).FontWeight(bold).TextColor(p.label)
 				ui.Text(c, "检查直连是否被阻断、出口是否合规、IP 是否纯净").FontSize(13).TextColor(p.secondary).MaxLines(2)
 			})
 		default:
@@ -716,7 +716,7 @@ func (d *DesktopUI) checkSummary(c *ui.Context, p palette, items []checkItem) {
 			}
 			glyphTile(c, p, "diag-tile", icon, &base, 44, 12, 22)
 			ui.Column(c).Grow(1).Gap(3).Children(func() {
-				ui.Text(c, title).FontSize(15).FontWeight(semibold).TextColor(p.label)
+				ui.Text(c, title).FontSize(15).FontWeight(bold).TextColor(p.label)
 				sub := fmt.Sprintf("%d / %d 项通过", passed, len(items))
 				if d.lastTestAt != "" {
 					sub += fmt.Sprintf(" · %s · 用时 %.1f 秒", d.lastTestAt, d.lastTestDuration.Seconds())
@@ -747,7 +747,7 @@ func checkRow(c *ui.Context, p palette, it checkItem) {
 				ui.Text(c, it.detail).FontSize(textSmall).LineHeight(1.4).TextColor(p.secondary).MaxLines(2)
 			}
 		})
-		ui.Text(c, it.result).FontSize(13).FontWeight(500).TextColor(fg).SingleLine().Shrink(0)
+		ui.Text(c, it.result).FontSize(13).FontWeight(medium).TextColor(fg).SingleLine().Shrink(0)
 	})
 }
 
@@ -853,7 +853,7 @@ func dialogPanel(c *ui.Context, p palette, backdrop, pnl ui.Element, width float
 	}
 	pnl.Transition(ui.ElementTransition{Animation: &ui.Snappy, Enter: &ui.Motion{Scale: 0.96, Y: 8}, Exit: &ui.Motion{Scale: 0.98}})
 	ui.Row(c).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, title).FontSize(16).FontWeight(semibold).TextColor(p.label).SingleLine().Grow(1)
+		ui.Text(c, title).FontSize(16).FontWeight(bold).TextColor(p.label).SingleLine().Grow(1)
 		if iconButton(c, p, CloseSVG, "关闭", false, false).Clicked() {
 			*open = false
 		}
