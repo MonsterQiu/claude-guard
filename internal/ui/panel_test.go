@@ -221,3 +221,49 @@ func TestEventLogTrims(t *testing.T) {
 		t.Fatal("newest event lost after trimming")
 	}
 }
+
+func TestCheckItemsVerdicts(t *testing.T) {
+	verdicts := func(res *core.SelfTestResult) map[string]tone {
+		d := &DesktopUI{lastTest: res}
+		got := map[string]tone{}
+		for _, it := range d.checkItems() {
+			got[it.name] = it.tone
+		}
+		return got
+	}
+
+	if items := (&DesktopUI{}).checkItems(); items != nil {
+		t.Fatalf("no test run must list no checks, got %v", items)
+	}
+
+	pass := verdicts(&core.SelfTestResult{
+		DirectVerified: true, DirectLeakBlocked: true, IPv6Verified: true, IPv6LeakBlocked: true,
+		ProxyPassOK: true, RouteConsistent: true,
+		DirectDetail: "ok", IPv6Detail: "ok", ProxyDetail: "ok", RouteDetail: "ok",
+		Purity: &core.PurityResult{Checked: true, Score: 96, Grade: core.PurityGradeNative},
+	})
+	if len(pass) != 5 {
+		t.Fatalf("expected 5 checks, got %v", pass)
+	}
+	for name, tn := range pass {
+		if tn != toneGood {
+			t.Fatalf("%s: expected pass, got %v", name, tn)
+		}
+	}
+
+	// Unverified drills warn, never pass; a leak fails; an inconsistent route fails.
+	mixed := verdicts(&core.SelfTestResult{
+		DirectVerified: false, IPv6Verified: true, IPv6LeakBlocked: false,
+		ProxyPassOK: false, ExitRestricted: true, RouteConsistent: false,
+		DirectDetail: "未验证", IPv6Detail: "leak", ProxyDetail: "受限", RouteDetail: "mismatch",
+	})
+	want := map[string]tone{
+		"IPv4 直连阻断": toneWarn, "IPv6 直连阻断": toneBad, "代理出口": toneBad,
+		"分流一致性": toneBad, "IP 纯净度": toneWarn,
+	}
+	for name, tn := range want {
+		if mixed[name] != tn {
+			t.Fatalf("%s: expected %v, got %v (all: %v)", name, tn, mixed[name], mixed)
+		}
+	}
+}

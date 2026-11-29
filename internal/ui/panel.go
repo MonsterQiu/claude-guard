@@ -26,7 +26,7 @@ const (
 	minPanelWidth  = 720
 	minPanelHeight = 520
 
-	sidebarWidth = 212
+	sidebarWidth = 196
 	maxEvents    = 60
 )
 
@@ -41,34 +41,30 @@ const (
 )
 
 type navEntry struct {
-	id, title, desc string
-	icon            *ui.SVG
+	id, title string
+	icon      *ui.SVG
 }
 
-type navGroup struct {
-	title string
-	items []navEntry
-}
-
-var navGroups = []navGroup{
-	{"MONITOR", []navEntry{
-		{pageOverview, "概览", "实时防护状态、守护流量与网络环境总览", NavOverviewSVG},
-		{pageNetwork, "网络", "专属 IP / 本地代理通道、出口与虚拟时区", NavNetworkSVG},
-	}},
-	{"DEFENSE", []navEntry{
-		{pageProfiles, "分身", "多账号独立会话目录、专属节点与时区隔离", NavProfilesSVG},
-		{pageGuard, "防护", "终端 CLI、编辑器插件与桌面端的防直连接管", NavGuardSVG},
-		{pageDiag, "诊断", "五合一防漏纯净度自检与运行事件日志", NavDiagSVG},
-	}},
-	{"SYSTEM", []navEntry{
-		{pageSystem, "系统", "版本信息、受限地区与维护操作", NavSystemSVG},
-	}},
+// navGroups are the sidebar's pages, in groups set apart by a little space.
+var navGroups = [][]navEntry{
+	{
+		{pageOverview, "概览", NavOverviewSVG},
+		{pageNetwork, "网络", NavNetworkSVG},
+	},
+	{
+		{pageProfiles, "分身", NavProfilesSVG},
+		{pageGuard, "防护", NavGuardSVG},
+		{pageDiag, "诊断", NavDiagSVG},
+	},
+	{
+		{pageSystem, "系统", NavSystemSVG},
+	},
 }
 
 var navOrder = func() []navEntry {
 	var all []navEntry
 	for _, g := range navGroups {
-		all = append(all, g.items...)
+		all = append(all, g...)
 	}
 	return all
 }()
@@ -108,11 +104,16 @@ type DesktopUI struct {
 	testing           bool
 	feedback          string
 	feedbackTone      tone
+	noticeSeq         int  // bumped by every progress or report
+	noticeShown       int  // the noticeSeq last shown as a toast
+	noticeBusy        bool // the toast showing is a progress one
 	events            []logEvent
 	lastTest          *core.SelfTestResult
 	lastTestAt        string
 	lastTestDuration  time.Duration
 	confirmUninstall  bool
+	confirmDelete     bool
+	deleteTarget      core.AccountProfile
 
 	// Dedicated IP modal state
 	showUpstreamModal  bool
@@ -129,6 +130,7 @@ type DesktopUI struct {
 	upAllowClaudeOnly  bool
 	upProtoSeg         int // 0=自动, 1=HTTP, 2=SOCKS5, 3=HTTPS
 	upDialSeg          int // 0=智能兼容, 1=借道梯子, 2=强制直连
+	upAdvanced         bool
 	modalBusy          bool
 	modalFeedback      string
 	modalLevel         int
@@ -254,11 +256,14 @@ func RenderPreview(pv Preview) *image.RGBA {
 		d.upPass = ""
 	}
 	if pv.OpenUpstreamModal {
-		d.modalFeedback = "✓ 连通正常：美国 · 198.51.*.* · ISP 住宅 (借道 :7890)"
+		d.modalFeedback = "连通正常：美国 · 198.51.*.* · ISP 住宅（借道 :7890）"
 		d.modalLevel = 1
 	}
 	if d.page == "" {
 		d.page = pageOverview
+	}
+	if pv.Feedback != "" {
+		d.noticeSeq = 1
 	}
 	if pv.Test != nil {
 		d.lastTestAt, d.lastTestDuration = pv.Snap.UpdatedAt, 1240*time.Millisecond
@@ -626,6 +631,9 @@ func (d *DesktopUI) ensureWindow() *mygo.Window {
 	}
 	win := mygo.NewWindow(opts)
 	_ = win.SetIcon(AppIconPNG(256))
+	// A new window starts without the toasts of the last one: their news,
+	// told meanwhile by system notifications, is stale.
+	d.noticeShown = d.noticeSeq
 	win.OnClosed(func() {
 		d.win = nil
 		go func() {
@@ -701,10 +709,12 @@ func (d *DesktopUI) applySnapshot(snap core.StatusSnapshot) {
 
 func (d *DesktopUI) progress(text string) {
 	d.feedback, d.feedbackTone = text, toneNeutral
+	d.noticeSeq++
 }
 
 func (d *DesktopUI) report(tn tone, text string) {
 	d.feedback, d.feedbackTone = text, tn
+	d.noticeSeq++
 	d.logEvent(tn, text)
 	if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
 		title := map[tone]string{toneGood: "Claude Guard ✓", toneWarn: "Claude Guard · 注意", toneBad: "Claude Guard · 已拦截"}[tn]
@@ -865,7 +875,7 @@ func (d *DesktopUI) View(c *ui.Context) {
 	c.SetTheme(&t)
 	c.Root().Background(p.window)
 
-	if !d.showUpstreamModal && !d.showProfileModal {
+	if !d.showUpstreamModal && !d.showProfileModal && !d.confirmUninstall && !d.confirmDelete {
 		if c.Shortcut(ui.Cmd, ui.KeyW) || c.Shortcut(0, ui.KeyEscape) {
 			d.closeWindowToTray()
 		}
@@ -885,21 +895,33 @@ func (d *DesktopUI) View(c *ui.Context) {
 
 	if choice := ui.AlertDialog(c, &d.confirmUninstall,
 		"还原并清除保护配置？",
-		"将关闭防直连保护、移除终端与编辑器包装器、取消开机自启并清空本地设置，恢复电脑初始状态。",
-		"取消", "确认还原",
+		"将关闭保护、移除终端与编辑器包装器、取消开机自启并清空本地设置。",
+		"取消", "还原",
 	); choice == 1 {
 		d.triggerUninstall()
+	}
+	if choice := ui.AlertDialog(c, &d.confirmDelete,
+		fmt.Sprintf("删除分身「%s」？", d.deleteTarget.Name),
+		"它的独立会话目录会一并删除，登录状态无法恢复。",
+		"取消", "删除",
+	); choice == 1 {
+		d.triggerDeleteProfile(d.deleteTarget.ID)
 	}
 
 	d.upstreamModal(c, p)
 	d.profileModal(c, p)
+	d.flushNotice(c)
+	d.toasts(c, p)
 
-	ui.Column(c).Fill().Children(func() {
-		ui.Row(c).Grow(1).AlignItems(ui.Stretch).Children(func() {
-			d.sidebar(c, p)
-			ui.Column(c).Grow(1).Shrink(1).Children(func() {
-				d.pageHeader(c, p)
-				ui.Scroll(c.Key("scroll-"+d.page)).Grow(1).Padding(2, 24, 22, 24).Gap(14).Children(func() {
+	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
+		d.sidebar(c, p)
+		ui.Column(c).Grow(1).Shrink(1).Children(func() {
+			d.pageHeader(c, p)
+			// Each page fades in as it opens. Only Enter plays: the page's
+			// layout follows the window at once as it resizes.
+			ui.Scroll(c.Key("scroll-"+d.page)).Grow(1).Padding(4, 28, 28, 28).Gap(sectionGap).
+				Transition(ui.ElementTransition{Colors: true, Duration: 180 * time.Millisecond, Enter: &ui.Motion{Y: 6}}).
+				Children(func() {
 					switch d.page {
 					case pageNetwork:
 						d.networkPage(c, p)
@@ -915,9 +937,66 @@ func (d *DesktopUI) View(c *ui.Context) {
 						d.overviewPage(c, p)
 					}
 				})
-			})
 		})
-		d.statusBar(c, p)
+	})
+}
+
+// noticeData is what a status toast needs for its look.
+type noticeData struct {
+	tone tone
+	busy bool
+}
+
+// flushNotice shows the latest progress or result as the window's single
+// status toast: a progress toast stays until its result replaces it.
+func (d *DesktopUI) flushNotice(c *ui.Context) {
+	stale := d.noticeBusy && !d.busy // its operation ended without news
+	if d.noticeSeq == d.noticeShown && !stale {
+		return
+	}
+	d.noticeShown = d.noticeSeq
+	msg := strings.TrimSpace(strings.TrimPrefix(d.feedback, "✓"))
+	if msg == "" {
+		return
+	}
+	timeout := 4 * time.Second
+	switch {
+	case d.busy:
+		timeout = -1
+	case d.feedbackTone == toneBad:
+		timeout = 8 * time.Second
+	case d.feedbackTone == toneWarn:
+		timeout = 6 * time.Second
+	}
+	d.noticeBusy = d.busy
+	c.AddToast(ui.Toast{ID: "notice", Title: msg, Timeout: timeout, Data: noticeData{tone: d.feedbackTone, busy: d.busy}})
+}
+
+// toasts draws status toasts centered over the page, above its bottom edge.
+func (d *DesktopUI) toasts(c *ui.Context, p palette) {
+	ui.ToastViewportBase(c, func(viewport ui.Element, toasts []ui.Toast) {
+		viewport.Padding(0, 24, 22, sidebarWidth+24).AlignItems(ui.Center).Gap(8)
+		for _, t := range toasts {
+			nd, _ := t.Data.(noticeData)
+			base, _ := p.tint(nd.tone)
+			icon := map[tone]*ui.SVG{toneNeutral: InfoSVG, toneGood: PassSVG, toneWarn: WarnSVG, toneBad: FailSVG}[nd.tone]
+			face := p.card
+			if p.dark {
+				face = p.fill
+			}
+			toast := ui.ToastBase(c, t)
+			toast.Root.Row().MaxWidth(460).MinHeight(40).Gap(10).Padding(9, 16, 9, 13).Radius(12).AlignItems(ui.Center).
+				Background(face).Border(1, p.cardEdge).Shadow(0, 10, 28, 0, ui.RGBA(0, 0, 0, 0.18)).
+				Transition(ui.ElementTransition{Animation: &ui.Snappy, Colors: true, Enter: &ui.Motion{Y: 12, Scale: 0.97}, Exit: &ui.Motion{Y: 8}})
+			toast.Root.Children(func() {
+				if nd.busy {
+					ui.Spinner(c).Size(15, 15).TextColor(p.accent).Shrink(0)
+				} else {
+					ui.Icon(c, icon).FontSize(17).TextColor(base).Shrink(0)
+				}
+				ui.Text(c, t.Title).FontSize(13).LineHeight(1.4).TextColor(p.label).MaxLines(2).Shrink(1)
+			})
+		}
 	})
 }
 
@@ -943,31 +1022,30 @@ func shortcutLabel(n int) string {
 
 func (d *DesktopUI) sidebar(c *ui.Context, p palette) {
 	bar := c.TitleBar()
-	top := float32(18)
+	top := float32(20)
 	if bar.Bottom > 0 {
-		top = bar.Bottom + 16
+		top = bar.Bottom + 14
 	}
 	sb := ui.Column(c).Width(sidebarWidth).Shrink(0).Background(p.sidebar).
-		BorderWidth(0, 1, 0, 0).BorderColor(p.edge).Padding(top, 10, 12, 10)
+		BorderWidth(0, 1, 0, 0).BorderColor(p.edge).Padding(top, 12, 14, 12).Gap(2)
 	if bar.Height > 0 {
 		sb.DragWindow()
 	}
 	sb.Children(func() {
-		ui.Row(c).Gap(10).Padding(0, 6, 4, 6).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(30, 30).Radius(8).Shrink(0).Center().
-				Gradient(p.accent, p.neon, 135).Shadow(0, 3, 10, 0, p.accent.Alpha(0.35)).Children(func() {
-				ui.Icon(c, PromptSVG).FontSize(16).TextColor(ui.RGB(255, 255, 255))
+		ui.Row(c).Gap(10).Padding(0, 6, 16, 6).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Size(28, 28).Radius(8).Shrink(0).Center().
+				Gradient(p.accent, p.neon, 135).Shadow(0, 3, 10, 0, p.accent.Alpha(0.3)).Children(func() {
+				ui.Icon(c, PromptSVG).FontSize(15).TextColor(ui.RGB(255, 255, 255))
 			})
-			ui.Column(c).Gap(1).Children(func() {
-				ui.Text(c, "Claude Guard").FontSize(13.5).FontWeight(semibold).TextColor(p.label).SingleLine()
-				mono(c, "v"+core.Version+" · "+runtime.GOOS, 10.5, p.tertiary)
-			})
+			ui.Text(c, "Claude Guard").FontSize(14).FontWeight(semibold).TextColor(p.label).SingleLine()
 		})
 
 		n := 0
-		for _, g := range navGroups {
-			eyebrow(c, g.title, p.tertiary).Padding(12, 8, 5, 8)
-			for _, e := range g.items {
+		for gi, g := range navGroups {
+			if gi > 0 {
+				ui.Box(c).Height(12)
+			}
+			for _, e := range g {
 				n++
 				d.navItem(c, p, e, n)
 			}
@@ -980,29 +1058,30 @@ func (d *DesktopUI) sidebar(c *ui.Context, p palette) {
 
 func (d *DesktopUI) navItem(c *ui.Context, p palette, e navEntry, n int) {
 	selected := d.page == e.id
-	b := ui.ButtonBase(c).Key("nav-"+e.id).Label(e.title).Height(32).Padding(0, 8).Gap(10).Radius(7).
-		AlignItems(ui.Center).Cursor(ui.CursorPointer).Margin(1, 0)
+	b := ui.ButtonBase(c).Key("nav-"+e.id).Label(e.title).Height(36).Padding(0, 10).Gap(10).Radius(8).
+		AlignItems(ui.Center).Cursor(ui.CursorPointer).Tooltip(e.title + "  " + shortcutLabel(n))
 	bg := ui.Transparent
 	switch {
 	case selected:
-		bg = p.accent.Alpha(0.14)
+		bg = p.accent.Alpha(0.13)
+	case b.Pressed():
+		bg = p.hover.Mix(p.label, 0.05)
 	case b.Hovered():
 		bg = p.hover
 	}
-	b.Background(bg).Transition(ui.ElementTransition{Colors: true, Duration: 120 * time.Millisecond})
+	b.Background(bg).Transition(ui.ElementTransition{Colors: true, Duration: 140 * time.Millisecond})
 
 	iconCol, textCol, weight := p.secondary, p.secondary, 400
 	if selected {
-		iconCol, textCol, weight = p.accent, p.label, 500
+		iconCol, textCol, weight = p.accent, p.label, semibold
 	}
 	b.Children(func() {
-		ui.Icon(c, e.icon).FontSize(16).TextColor(iconCol)
-		ui.Text(c, e.title).FontSize(13).FontWeight(weight).TextColor(textCol).SingleLine().Grow(1)
+		ui.Icon(c, e.icon).FontSize(17).TextColor(iconCol)
+		ui.Text(c, e.title).FontSize(textBody).FontWeight(weight).TextColor(textCol).SingleLine().Grow(1)
 		if tn := d.navAlert(e.id); tn != toneNeutral {
 			base, _ := p.tint(tn)
-			ui.Box(c).Size(6, 6).Radius(1).Background(base)
+			ui.Box(c).Size(7, 7).Radius(4).Background(base)
 		}
-		mono(c, shortcutLabel(n), 10.5, p.tertiary)
 	})
 	if b.Clicked() {
 		d.page = e.id
@@ -1036,35 +1115,24 @@ func (d *DesktopUI) navAlert(id string) tone {
 	return toneNeutral
 }
 
+// sidebarStatus is the protection state at a glance, on every page.
 func (d *DesktopUI) sidebarStatus(c *ui.Context, p palette) {
-	tn, word, text := d.statusTone()
+	tn, short, _ := d.statusTone()
 	base, fg := p.tint(tn)
-	b := ui.ButtonBase(c).Key("sidebar-status").Label("防护状态："+text).Padding(10, 12).Radius(9).
-		Cursor(ui.CursorPointer).Border(1, p.cardEdge)
-	bg := b.AnimateColor("bg", base.Alpha(0.08), colorEase)
+	b := ui.ButtonBase(c).Key("sidebar-status").Label("防护状态："+short).Padding(10, 12).Gap(10).Radius(10).
+		AlignItems(ui.Center).Cursor(ui.CursorPointer)
+	bg := b.AnimateColor("bg", base.Alpha(0.1), colorEase)
 	if b.Hovered() {
-		bg = base.Alpha(0.14)
+		bg = base.Alpha(0.16)
 	}
 	b.Background(bg).Children(func() {
-		ui.Column(c).Grow(1).Gap(5).Children(func() {
-			ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-				dot := ui.Box(c).Size(7, 7).Radius(1)
-				dot.Background(dot.AnimateColor("dot", base, colorEase))
-				eyebrow(c, word, fg).FontWeight(600)
-			})
-			ui.Text(c, text).FontSize(12).TextColor(p.label).SingleLine()
-			channel := "proxy: offline"
-			if d.snap.ProxyPortOpen && d.snap.ProxyPort > 0 {
-				prefix := "proxy"
-				if d.snap.ChannelMode == core.ChannelUpstream {
-					prefix = "relay"
-				}
-				channel = fmt.Sprintf("%s: %d", prefix, d.snap.ProxyPort)
-				if d.snap.ExitCountry != "" {
-					channel += " → " + d.snap.ExitCountry
-				}
+		dot := ui.Box(c).Size(8, 8).Radius(4).Shrink(0)
+		dot.Background(dot.AnimateColor("dot", base, colorEase))
+		ui.Column(c).Grow(1).Shrink(1).Gap(2).Children(func() {
+			ui.Text(c, short).FontSize(13).FontWeight(semibold).TextColor(fg).SingleLine()
+			if d.snap.Enabled && d.snap.ExitReachable && d.snap.ExitCountryName != "" {
+				ui.Text(c, "出口 "+d.snap.ExitCountryName).FontSize(textSmall).TextColor(p.secondary).SingleLine()
 			}
-			mono(c, channel, 10.5, p.tertiary)
 		})
 	})
 	if b.Clicked() {
@@ -1074,103 +1142,60 @@ func (d *DesktopUI) sidebarStatus(c *ui.Context, p palette) {
 
 func (d *DesktopUI) pageHeader(c *ui.Context, p palette) {
 	e := d.currentEntry()
-	h := ui.Row(c).Padding(20, 24, 14, 24).AlignItems(ui.End).Gap(12)
+	h := ui.Row(c).MinHeight(68).Padding(20, 28, 12, 28).AlignItems(ui.Center).Gap(10)
 	if c.TitleBar().Height > 0 {
 		h.DragWindow()
 	}
 	h.Children(func() {
-		ui.Column(c).Grow(1).Shrink(1).Gap(3).Children(func() {
-			mono(c, "~/claude-guard/"+e.id, 11, p.neon)
-			ui.Text(c, e.title).FontSize(21).FontWeight(semibold).TextColor(p.label).SingleLine()
-			ui.Text(c, e.desc).FontSize(12.5).TextColor(p.secondary).SingleLine()
-		})
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			switch d.page {
-			case pageOverview, pageNetwork:
-				if button(c, p, buttonPlain, RefreshSVG, "刷新", d.busy).Tooltip("刷新状态 (" + modKey() + "R)").Clicked() {
-					d.triggerRefresh()
+		ui.Text(c, e.title).FontSize(textTitle).FontWeight(semibold).TextColor(p.label).SingleLine().Grow(1)
+		switch d.page {
+		case pageOverview, pageNetwork:
+			if iconButton(c, p, RefreshSVG, "刷新 ("+modKey()+"R)", false, d.busy).Clicked() {
+				d.triggerRefresh()
+			}
+			if d.page == pageOverview {
+				if button(c, p, buttonPrimary, LaunchSVG, "打开 Claude", d.busy).Clicked() {
+					d.triggerOpenClaude()
 				}
-				if d.page == pageOverview {
-					if button(c, p, buttonPrimary, LaunchSVG, "安全打开 Claude", d.busy).Clicked() {
-						d.triggerOpenClaude()
-					}
-				}
-			case pageProfiles:
+			}
+		case pageProfiles:
+			if len(d.profiles) > 0 {
 				if button(c, p, buttonPrimary, PlusSVG, "新建分身", d.busy).Clicked() {
 					d.openProfileCreator()
 				}
-			case pageGuard:
-				if button(c, p, buttonPrimary, LaunchSVG, "安全打开 Claude", d.busy).Clicked() {
-					d.triggerOpenClaude()
-				}
-			case pageDiag:
-				if button(c, p, buttonPlain, CopySVG, "复制脱敏诊断单", d.busy).Clicked() {
-					d.triggerCopySupportReport()
-				}
-				if button(c, p, buttonPrimary, PlaySVG, "运行自检", d.busy).Clicked() {
-					d.triggerSelfTest()
-				}
 			}
-		})
-	})
-}
-
-func (d *DesktopUI) statusBar(c *ui.Context, p palette) {
-	ui.Row(c).Height(28).Padding(0, 14).Gap(14).AlignItems(ui.Center).Shrink(0).
-		Background(p.sidebar).BorderWidth(1, 0, 0, 0).BorderColor(p.edge).Children(func() {
-		base, fg := p.tint(d.feedbackTone)
-		msg := strings.TrimSpace(strings.TrimPrefix(d.feedback, "✓"))
-		if msg == "" {
-			msg, fg = "就绪", p.tertiary
-		}
-		ui.Row(c).Grow(1).Shrink(1).Gap(7).AlignItems(ui.Center).Children(func() {
-			if d.busy {
-				ui.Spinner(c).Size(12, 12).TextColor(p.secondary)
-			} else {
-				ui.Box(c).Size(6, 6).Radius(1).Background(base)
+		case pageGuard:
+			if button(c, p, buttonPrimary, LaunchSVG, "打开 Claude", d.busy).Clicked() {
+				d.triggerOpenClaude()
 			}
-			text := ui.Text(c, msg).FontSize(11.5).TextColor(fg).SingleLine().Shrink(1)
-			if len([]rune(msg)) > 36 {
-				text.Tooltip(msg)
+		case pageDiag:
+			if button(c, p, buttonPlain, CopySVG, "复制诊断单", d.busy).Tooltip("不含真实 IP 和密钥").Clicked() {
+				d.triggerCopySupportReport()
 			}
-		})
-
-		segment := func(icon *ui.SVG, s string) {
-			ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Icon(c, icon).FontSize(12).TextColor(p.tertiary)
-				mono(c, s, 11, p.secondary)
-			})
-		}
-		port := "offline"
-		if d.snap.ProxyPortOpen && d.snap.ProxyPort > 0 {
-			port = fmt.Sprintf("127.0.0.1:%d", d.snap.ProxyPort)
-		}
-		segment(LinkSVG, port)
-		exit := "—"
-		if d.snap.ExitReachable && d.snap.ExitCountry != "" {
-			exit = d.snap.ExitCountry
-			if d.snap.ExitLatencyMs > 0 {
-				exit += fmt.Sprintf(" %dms", d.snap.ExitLatencyMs)
+			label := "运行自检"
+			if d.testing {
+				label = "自检中…"
 			}
-		}
-		segment(GlobeSVG, exit)
-		if d.snap.UpdatedAt != "" {
-			segment(ClockSVG, d.snap.UpdatedAt)
+			if button(c, p, buttonPrimary, PlaySVG, label, d.busy).Clicked() {
+				d.triggerSelfTest()
+			}
 		}
 	})
 }
 
+// statusTone returns the protection state's tone, a short label for the
+// sidebar and a sentence for the overview's hero.
 func (d *DesktopUI) statusTone() (tone, string, string) {
 	if !d.snap.Enabled {
-		return toneNeutral, "DISARMED", "防直连保护未开启"
+		return toneNeutral, "未开启保护", "防直连保护未开启"
 	}
 	if d.snap.ClaudeAppFrozen {
-		return toneBad, "FROZEN", "急停保护中"
+		return toneBad, "已急停", "已急停保护"
 	}
 	if !d.snap.ProxyPortOpen || !d.snap.ExitReachable || d.snap.ExitRestricted {
-		return toneWarn, "BLOCKING", "已阻断风险连接"
+		return toneWarn, "已阻断联网", "已阻断风险连接"
 	}
-	return toneGood, "ARMED", "防直连保护已生效"
+	return toneGood, "保护中", "防直连保护已生效"
 }
 
 // Async UI triggers
@@ -1181,7 +1206,7 @@ func (d *DesktopUI) triggerToggle(enable bool) {
 		return
 	}
 	d.busy = true
-	d.progress("正在切换保护状态…")
+	d.progress("正在切换保护…")
 	customPort, _ := strconv.Atoi(strings.TrimSpace(d.portInput))
 	auto := d.portMode == 0
 
@@ -1201,9 +1226,9 @@ func (d *DesktopUI) triggerToggle(enable bool) {
 			if err != nil {
 				d.report(toneBad, "操作失败："+err.Error())
 			} else if enable {
-				d.report(toneGood, "已开启防直连保护（终端、桌面端与编辑器插件即刻生效）")
+				d.report(toneGood, "已开启防直连保护")
 			} else {
-				d.report(toneNeutral, "已关闭防直连保护，恢复默认直通")
+				d.report(toneNeutral, "已关闭防直连保护")
 			}
 		})
 	}()
@@ -1214,7 +1239,7 @@ func (d *DesktopUI) triggerChannelChange(mode string) {
 		return
 	}
 	d.busy = true
-	d.progress("正在切换连接通道…")
+	d.progress("正在切换通道…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
@@ -1225,9 +1250,9 @@ func (d *DesktopUI) triggerChannelChange(mode string) {
 			if err != nil {
 				d.report(toneBad, "通道切换失败："+err.Error())
 			} else if mode == core.ChannelUpstream {
-				d.report(toneGood, "已切换至 Claude 专属静态 IP 通道（与本机梯子零冲突）")
+				d.report(toneGood, "已切换到专属 IP")
 			} else {
-				d.report(toneGood, fmt.Sprintf("已切换为复用本地代理端口 (127.0.0.1:%d)", snap.ProxyPort))
+				d.report(toneGood, fmt.Sprintf("已切换到本地代理 :%d", snap.ProxyPort))
 			}
 		})
 	}()
@@ -1244,7 +1269,7 @@ func (d *DesktopUI) triggerTestUpstreamModal() {
 		return
 	}
 	d.modalBusy = true
-	d.modalFeedback = "正在验证专属 IP 连通性与节点属性…"
+	d.modalFeedback = "正在测试连通性…"
 	d.modalLevel = 0
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
@@ -1275,7 +1300,7 @@ func (d *DesktopUI) triggerTestUpstreamModal() {
 			if nodeTag == "" {
 				nodeTag = "合规节点"
 			}
-			d.modalFeedback = fmt.Sprintf("✓ 连通正常：%s · %s · %s (%s)", info.CountryName, info.MaskedIP, nodeTag, via)
+			d.modalFeedback = fmt.Sprintf("连通正常：%s · %s · %s（%s）", info.CountryName, info.MaskedIP, nodeTag, via)
 			d.modalLevel = 1
 		})
 	}()
@@ -1320,7 +1345,7 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 	selectedDial := d.selectedDialMode()
 
 	d.modalBusy = true
-	d.modalFeedback = "正在保存并启动本地零冲突中转…"
+	d.modalFeedback = "正在保存并启动中转…"
 	d.modalLevel = 0
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -1391,9 +1416,9 @@ func (d *DesktopUI) triggerRefreshSubscription() {
 	}
 	d.busy = true
 	d.modalBusy = true
-	d.progress("正在拉取远程加密订阅…")
+	d.progress("正在更新订阅…")
 	if d.showUpstreamModal {
-		d.modalFeedback = "正在同步远程订阅节点与到期时间…"
+		d.modalFeedback = "正在更新订阅…"
 		d.modalLevel = 0
 	}
 	go func() {
@@ -1411,14 +1436,14 @@ func (d *DesktopUI) triggerRefreshSubscription() {
 					d.modalFeedback = "订阅同步失败：" + err.Error()
 					d.modalLevel = 2
 				}
-				d.report(toneBad, "远程订阅同步失败："+err.Error())
+				d.report(toneBad, "订阅更新失败："+err.Error())
 				return
 			}
 			if d.showUpstreamModal {
-				d.modalFeedback = "✓ 远程订阅已更新：" + snap.UpstreamSummary
+				d.modalFeedback = "订阅已更新：" + snap.UpstreamSummary
 				d.modalLevel = 1
 			}
-			d.report(toneGood, "已同步远程订阅节点："+snap.UpstreamSummary)
+			d.report(toneGood, "订阅已更新："+snap.UpstreamSummary)
 		})
 	}()
 }
@@ -1439,7 +1464,7 @@ func (d *DesktopUI) triggerCopySupportReport() {
 		report = core.FormatSupportDiagReport(d.snap, purity, evs)
 	}
 	mygo.Clipboard.WriteText(report)
-	d.report(toneGood, "已复制脱敏诊断单至剪贴板（不含真实 IP 与密钥）")
+	d.report(toneGood, "诊断单已复制（不含真实 IP 和密钥）")
 }
 
 func (d *DesktopUI) triggerSaveProfileModal() {
@@ -1478,7 +1503,7 @@ func (d *DesktopUI) triggerSaveProfileModal() {
 			}
 			prof.Upstream = u
 		} else {
-			d.profModalFeedback = "请粘贴分身专属静态 IP 或 cg1:// 激活码"
+			d.profModalFeedback = "请填写分身的专属节点"
 			d.profModalLevel = 2
 			return
 		}
@@ -1498,7 +1523,7 @@ func (d *DesktopUI) triggerSaveProfileModal() {
 	}
 	d.profiles = list
 	d.showProfileModal = false
-	d.report(toneGood, fmt.Sprintf("已保存账号分身「%s」(%s)", prof.Name, prof.ChannelSummary()))
+	d.report(toneGood, fmt.Sprintf("已保存分身「%s」", prof.Name))
 }
 
 func (d *DesktopUI) triggerDeleteProfile(id string) {
@@ -1517,7 +1542,7 @@ func (d *DesktopUI) triggerDeleteProfile(id string) {
 		return
 	}
 	d.profiles = list
-	d.report(toneNeutral, "已移除账号分身及其独立会话目录")
+	d.report(toneNeutral, "分身已删除")
 }
 
 func (d *DesktopUI) triggerLaunchProfile(id string) {
@@ -1525,7 +1550,7 @@ func (d *DesktopUI) triggerLaunchProfile(id string) {
 		return
 	}
 	d.busy = true
-	d.progress("正在校验分身通道并启动独立 Claude 实例…")
+	d.progress("正在启动分身…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
@@ -1537,7 +1562,7 @@ func (d *DesktopUI) triggerLaunchProfile(id string) {
 			if err != nil {
 				d.report(toneBad, "分身启动失败："+err.Error())
 			} else {
-				d.report(toneGood, "已安全启动独立 Claude 桌面分身实例")
+				d.report(toneGood, "分身已启动")
 			}
 		})
 	}()
@@ -1548,7 +1573,7 @@ func (d *DesktopUI) triggerPortSave(port int, auto bool) {
 		return
 	}
 	d.busy = true
-	d.progress("正在检测代理通道…")
+	d.progress("正在检测端口…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
@@ -1559,9 +1584,9 @@ func (d *DesktopUI) triggerPortSave(port int, auto bool) {
 			if err != nil {
 				d.report(toneBad, "保存失败："+err.Error())
 			} else if auto {
-				d.report(toneGood, fmt.Sprintf("已切换为自动识别端口 (127.0.0.1:%d)", snap.ProxyPort))
+				d.report(toneGood, fmt.Sprintf("已自动识别端口 :%d", snap.ProxyPort))
 			} else {
-				d.report(toneGood, fmt.Sprintf("已锁定本地端口 127.0.0.1:%d", port))
+				d.report(toneGood, fmt.Sprintf("已使用端口 :%d", port))
 			}
 		})
 	}()
@@ -1573,7 +1598,7 @@ func (d *DesktopUI) triggerTimezoneChange(mode string) {
 	}
 	d.tzMode = mode
 	d.busy = true
-	d.progress("正在更新虚拟时区设置…")
+	d.progress("正在切换时区…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
@@ -1584,11 +1609,11 @@ func (d *DesktopUI) triggerTimezoneChange(mode string) {
 			if err != nil {
 				d.report(toneBad, "时区保存失败："+err.Error())
 			} else if mode == core.TimezoneSystem {
-				d.report(toneNeutral, "已切换为保持电脑系统默认时区")
+				d.report(toneNeutral, "已改为系统时区")
 			} else if mode == core.TimezoneAuto {
-				d.report(toneGood, fmt.Sprintf("已开启自动匹配节点时区 → %s", snap.EffectiveTimezone))
+				d.report(toneGood, "时区自动跟随出口："+snap.EffectiveTimezone)
 			} else {
-				d.report(toneGood, fmt.Sprintf("已固定 Claude 运行时区 → %s", snap.EffectiveTimezone))
+				d.report(toneGood, "时区已设为 "+snap.EffectiveTimezone)
 			}
 		})
 	}()
@@ -1599,7 +1624,7 @@ func (d *DesktopUI) triggerPolicyToggle(key string, enabled bool) {
 		return
 	}
 	d.busy = true
-	d.progress("正在更新守护策略…")
+	d.progress("正在保存设置…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1608,10 +1633,10 @@ func (d *DesktopUI) triggerPolicyToggle(key string, enabled bool) {
 			d.busy = false
 			d.applySnapshot(snap)
 			if err != nil {
-				d.report(toneBad, "策略更新失败："+err.Error())
+				d.report(toneBad, "设置保存失败："+err.Error())
 				return
 			}
-			d.report(toneGood, "守护策略已更新")
+			d.report(toneGood, "设置已保存")
 		})
 	}()
 }
@@ -1621,7 +1646,7 @@ func (d *DesktopUI) triggerRefresh() {
 		return
 	}
 	d.busy = true
-	d.progress("正在刷新网络与出口状态…")
+	d.progress("正在刷新…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
@@ -1639,7 +1664,7 @@ func (d *DesktopUI) triggerSelfTest() {
 		return
 	}
 	d.busy, d.testing = true, true
-	d.progress("正在执行五合一防漏与节点纯净度自检…")
+	d.progress("正在自检…")
 	start := time.Now()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1658,7 +1683,7 @@ func (d *DesktopUI) triggerSelfTest() {
 			case !res.DirectVerified:
 				d.report(toneWarn, "裸连阻断未验证 · "+res.DirectDetail)
 			case res.ProxyPassOK:
-				d.report(toneGood, "自检通过 · 裸连已阻断 · "+res.ProxyDetail)
+				d.report(toneGood, "自检通过，直连已阻断")
 			case res.ExitRestricted:
 				d.report(toneBad, "裸连已阻断 · "+res.ProxyDetail)
 			default:
@@ -1673,7 +1698,7 @@ func (d *DesktopUI) triggerOpenClaude() {
 		return
 	}
 	d.busy = true
-	d.progress("正在核验代理出口并启动 Claude…")
+	d.progress("正在核验出口并启动 Claude…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
@@ -1683,7 +1708,7 @@ func (d *DesktopUI) triggerOpenClaude() {
 			if err != nil {
 				d.report(toneBad, "已阻止启动："+err.Error())
 			} else {
-				d.report(toneGood, "已按防直连与虚拟时区参数安全启动 Claude 桌面客户端")
+				d.report(toneGood, "已安全启动 Claude")
 			}
 		})
 	}()
@@ -1703,7 +1728,7 @@ func (d *DesktopUI) triggerUninstall() {
 			d.events = nil
 			d.profiles = nil
 			d.applySnapshot(snap)
-			d.report(toneNeutral, "已还原全部终端、编辑器与本地配置")
+			d.report(toneNeutral, "已还原全部设置")
 		})
 	}()
 }

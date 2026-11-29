@@ -20,8 +20,8 @@ var semibold = func() int {
 	return 700
 }()
 
-// palette is a dev-tool color system (graphite neutrals, an indigo accent, an
-// aqua "terminal" highlight and semantic status tints) for light and dark.
+// palette is the app's color system (graphite neutrals, an indigo accent, an
+// aqua highlight and semantic status tints) for light and dark.
 type palette struct {
 	dark bool
 
@@ -35,18 +35,10 @@ type palette struct {
 	green, orange, red, gray ui.Color
 	greenText, orangeText    ui.Color
 	redText                  ui.Color
-
-	// Terminal panels stay dark in both appearances.
-	termBg, termEdge, termText, termDim ui.Color
 }
 
 func newPalette(dark bool) palette {
-	p := palette{
-		termBg:   ui.Hex("#0c0c10"),
-		termEdge: ui.RGBA(255, 255, 255, 0.08),
-		termText: ui.Hex("#d6d6de"),
-		termDim:  ui.Hex("#6c6c78"),
-	}
+	p := palette{}
 	if dark {
 		p.dark = true
 		p.window = ui.Hex("#131317")
@@ -107,8 +99,8 @@ func newPalette(dark bool) palette {
 // (text field, alert dialog, focus ring, tooltips, scroll bars) match.
 func (p palette) theme(base ui.Theme) ui.Theme {
 	t := base
-	t.Radius = 7
-	t.FontSize = 13
+	t.Radius = 8
+	t.FontSize = 13.5
 	t.Background = p.card
 	t.Surface = p.fill
 	t.SurfaceHover = p.fill.Mix(p.label, 0.06)
@@ -153,20 +145,6 @@ func (p palette) tint(tn tone) (base, text ui.Color) {
 		return p.red, p.redText
 	default:
 		return p.gray, p.secondary
-	}
-}
-
-// terminal tints for the dark log/terminal panels, whatever the appearance.
-func termTint(tn tone) ui.Color {
-	switch tn {
-	case toneGood:
-		return ui.Hex("#4ade80")
-	case toneWarn:
-		return ui.Hex("#fbbf24")
-	case toneBad:
-		return ui.Hex("#ff6b6b")
-	default:
-		return ui.Hex("#8a8a96")
 	}
 }
 
