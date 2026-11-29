@@ -59,6 +59,7 @@ type Controller struct {
 	lastSnapshot  core.StatusSnapshot
 	lastPurity    *core.PurityResult
 	cfg           core.ConfigCache
+	savedRelay    core.RelayState // what relay.json holds, so unchanged state is not rewritten
 }
 
 func NewController(selfExe string, notify NotifyFunc) *Controller {
@@ -115,7 +116,7 @@ func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
 		c.relay.SetAllowClaudeOnly(cfg.AllowClaudeOnly)
 		port := c.relay.Port()
 		c.mu.Unlock()
-		core.SaveRelayState(core.RelayState{Port: port, PID: os.Getpid(), UpstreamKey: u.Key()})
+		c.saveRelayState(port, u)
 		return port, nil
 	}
 	r := core.NewRelayServer(
@@ -133,14 +134,47 @@ func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
 	c.relay = r
 	c.mu.Unlock()
 
-	core.SaveRelayState(core.RelayState{Port: port, PID: os.Getpid(), UpstreamKey: u.Key()})
+	c.saveRelayState(port, u)
 	return port, nil
+}
+
+// saveRelayState tells CLI shims which relay to reuse, writing relay.json only
+// when that changes: the watchdog confirms the relay every 2 seconds.
+func (c *Controller) saveRelayState(port int, u core.UpstreamConfig) {
+	st := core.RelayState{Port: port, PID: os.Getpid(), UpstreamKey: u.Key()}
+	c.mu.Lock()
+	same := c.savedRelay == st
+	c.savedRelay = st
+	c.mu.Unlock()
+	if !same {
+		core.SaveRelayState(st)
+	}
+}
+
+// forgetLocalProxies makes every relay look for the local proxy app again on
+// its next connection, as the network just changed.
+func (c *Controller) forgetLocalProxies() {
+	c.mu.RLock()
+	relays := make([]*core.RelayServer, 0, 1+len(c.profileRelays))
+	if c.relay != nil {
+		relays = append(relays, c.relay)
+	}
+	for _, r := range c.profileRelays {
+		if r != nil {
+			relays = append(relays, r)
+		}
+	}
+	c.mu.RUnlock()
+	for _, r := range relays {
+		r.ForgetLocalProxy()
+	}
 }
 
 func (c *Controller) stopRelay() {
 	c.mu.Lock()
 	r := c.relay
 	c.relay = nil
+	c.savedRelay = core.RelayState{}
 	c.mu.Unlock()
 	if r != nil {
 		r.Stop()
@@ -1298,6 +1332,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		case <-netEvents:
 			debounce.Reset(settle)
 		case <-debounce.C:
+			c.forgetLocalProxies()
 			checkNow(true)
 			c.RefreshStatus(ctx)
 		case <-ticker.C:

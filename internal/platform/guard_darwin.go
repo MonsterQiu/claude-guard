@@ -13,8 +13,10 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -37,7 +39,14 @@ const (
 	systemProxyPrefs       = "/Library/Preferences/SystemConfiguration/preferences.plist"
 )
 
-type darwinAdapter struct{}
+type darwinAdapter struct {
+	// The verdict of IsClaudeDesktopUnprotected for the main Claude
+	// processes it last saw: their command lines cannot change, so ps runs
+	// again only once Claude has restarted.
+	mu        sync.Mutex
+	unprotFor string
+	unprotIs  bool
+}
 
 func newPlatformAdapter() Adapter {
 	return &darwinAdapter{}
@@ -175,12 +184,57 @@ func (d *darwinAdapter) IsClaudeDesktopRunning() bool {
 	return false
 }
 
+// claudeMainPIDs lists the main Claude.app processes, not their helpers, from
+// the kernel's process table, without a subprocess; ok is false when the
+// table cannot be read.
+func (d *darwinAdapter) claudeMainPIDs() (pids []int, ok bool) {
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return nil, false
+	}
+	self := os.Getpid()
+	for i := range procs {
+		p := &procs[i].Proc
+		if int(p.P_pid) != self && unix.ByteSliceToString(p.P_comm[:]) == "Claude" {
+			pids = append(pids, int(p.P_pid))
+		}
+	}
+	sort.Ints(pids)
+	return pids, true
+}
+
 // IsClaudeDesktopUnprotected reports whether the main Claude.app browser process was launched
 // directly (e.g. from Dock/Spotlight) without Claude Guard's --proxy-server protection flag.
+// The watchdog asks every 2 seconds while Claude runs; the answer is reused
+// until the set of main Claude processes changes.
 func (d *darwinAdapter) IsClaudeDesktopUnprotected() bool {
+	pids, ok := d.claudeMainPIDs()
+	if ok && len(pids) == 0 {
+		return false
+	}
+	key := fmt.Sprint(pids)
+	if ok {
+		d.mu.Lock()
+		cached, hit := d.unprotIs, d.unprotFor == key
+		d.mu.Unlock()
+		if hit {
+			return cached
+		}
+	}
+	unprotected, scanned := d.scanUnprotected()
+	if ok && scanned {
+		d.mu.Lock()
+		d.unprotFor, d.unprotIs = key, unprotected
+		d.mu.Unlock()
+	}
+	return unprotected
+}
+
+// scanUnprotected reads every Claude.app command line with ps; scanned is false when ps failed.
+func (d *darwinAdapter) scanUnprotected() (unprotected, scanned bool) {
 	out, err := exec.Command("/bin/ps", "-ax", "-o", "pid=,command=").Output()
 	if err != nil {
-		return false
+		return false, false
 	}
 	selfPID := os.Getpid()
 	for _, line := range strings.Split(string(out), "\n") {
@@ -204,10 +258,10 @@ func (d *darwinAdapter) IsClaudeDesktopUnprotected() bool {
 			continue
 		}
 		if !strings.Contains(cmdStr, "--proxy-server=") {
-			return true
+			return true, true
 		}
 	}
-	return false
+	return false, true
 }
 
 func (d *darwinAdapter) TerminateClaudeDesktop() bool {

@@ -2,7 +2,7 @@
 
 按优先级排列。状态：⏳ 待修复 · ✅ 已修复并在开发环境验证（单元测试 / 实际运行） · 🧪 已修复，需在 macOS / Windows 真机验证。
 
-全部 17 项已修复，代码在 macOS（arm64 / amd64）与 Windows（amd64）上编译和 `go vet` 通过；端口探测、协议识别、配置缓存、事件日志与各页面渲染有单元测试覆盖。依赖系统行为的部分（Seatbelt 沙盒、WFP、系统通知、网络事件、打包签名）需要真机确认，测试方法见每行最后一列。
+第一轮 17 项已修复，代码在 macOS（arm64 / amd64）与 Windows（amd64）上编译和 `go vet` 通过；端口探测、协议识别、配置缓存、事件日志与各页面渲染有单元测试覆盖。依赖系统行为的部分（Seatbelt 沙盒、WFP、系统通知、网络事件、打包签名）需要真机确认，测试方法见每行最后一列。
 
 ## 一、可信度（防护软件最要紧的问题）
 
@@ -41,6 +41,20 @@
 | 16 | 🧪 | macOS 只做了临时签名，没有公证 | `scripts/package.sh` | 设置 `CODESIGN_IDENTITY` / `NOTARY_PROFILE` 时自动用 Developer ID 签名、公证并装订；否则保持临时签名 | 配置开发者证书后打包，下载到另一台 Mac 可直接双击打开 |
 | 17 | ✅ | CI 只在打 tag 时运行；平台层和界面没有测试 | `.github/workflows/` | 新增 push / PR 检查（vet、测试、三平台交叉编译）；补充端口探测、协议识别、配置缓存和界面渲染测试 | GitHub Actions 中 CI 工作流全部通过 |
 
+## 五、常驻运行开销（v1.3.x 第二轮）
+
+专属 IP 中转与急停守护常驻运行时的 CPU、磁盘与延迟开销。基准为 8 核 `go test -bench`，数值越小越好。
+
+| # | 状态 | 问题 | 位置 | 修复方式 | 如何测试 |
+|---|---|---|---|---|---|
+| 18 | 🧪 | Windows 上 Claude 桌面端运行期间，看门狗每 2 秒启动一次 PowerShell（`Get-CimInstance`）读取进程命令行，每次数百毫秒 CPU 和数十 MB 内存 | `internal/platform/guard_windows.go` `IsClaudeDesktopUnprotected` | 按 Claude.exe 进程号集合缓存判定结果，进程集合不变（即 Claude 未重启）时不再启动 PowerShell；PowerShell 失败时不缓存 | 开启保护并运行 Claude，任务管理器中不再每 2 秒出现 powershell.exe；从开始菜单直接打开 Claude 仍会被接管 |
+| 19 | 🧪 | macOS 上同一检查每 2 秒运行一次 `ps -ax` | `internal/platform/guard_darwin.go` `IsClaudeDesktopUnprotected` | 用 sysctl 读取 Claude 主进程号（无子进程），进程号不变时复用上次判定，只在 Claude 重启后才运行 `ps` | 活动监视器中 Claude Guard 不再周期性产生 ps 子进程；从 Dock 直接打开 Claude 仍会被接管 |
+| 20 | 🧪 | 专属 IP 中转每建立一条连接，都重新检测本地代理：macOS 启动一次 `scutil --proxy` 子进程并探测约 10 个端口，增加连接延迟 | `internal/core/relay.go` `dialCarrier` | 检测结果缓存 10 秒（未检测到时缓存 3 秒），借道失败或网络变化（看门狗网络事件）时立即作废重测；并发连接共享同一次检测 | 单元测试：20 个并发连接只检测 1 次。真机：专属 IP 模式下打开 Claude，活动监视器中不再持续出现 scutil |
+| 21 | ✅ | 流量统计在每次读写时争用全局锁，并在锁内每秒写一次 `traffic.json`，写盘期间所有连接停顿；每条连接关闭、每次拦截还各写一次盘 | `internal/core/traffic.go` | 计数改为无锁原子累加，最多每 10 秒落盘一次，写盘在锁外进行；连接关闭与拦截不再单独写盘，中转停止与退出时补写 | 单元测试：16 协程并发计数无丢失、10 秒内不重复写盘、Flush 后磁盘一致。基准：571 → 90 ns/次 |
+| 22 | ✅ | 看门狗每 2 秒重写一次 `relay.json`（无论 Claude 是否运行，约 4.3 万次/天） | `internal/platform/platform.go` `ensureRelayRunning` | 仅在端口或节点变化时写入 | 专属 IP 模式下观察 `~/.claude-guard/relay.json` 修改时间不再每 2 秒变化 |
+| 23 | ✅ | 每次解密预置节点都重新做 4096 轮 SHA-256 密钥派生，配置加载、看门狗、界面刷新反复触发 | `internal/core/crypto_token.go` `deriveCryptoKey` | 密钥只依赖固定域名，首次派生后缓存 | 基准：解密 777 µs → 1.6 µs/次；现有激活码与落盘密文测试全部通过 |
+| 24 | ✅ | 上游 CONNECT 握手带出多余字节时，连接包装丢失半关闭，客户端关闭后另一方向要等上游超时才释放 | `internal/core/relay.go` `bufferedConn` | 实现 `CloseWrite` 透传 | 现有中转与主备切换测试通过 |
+
 ## 测试时可留意的行为变化
 
 - **自检结果更诚实**：Windows 上第 1 项现在显示 UNVERIFIED（黄色），诊断导航会出现黄色提示点；这是预期结果，不是新故障。macOS 断网时自检也会显示 UNVERIFIED。
@@ -49,3 +63,4 @@
 - **窗口可调整大小**：最小 720×520，小屏幕上初始尺寸会自动缩小。
 - **事件日志落盘**：`~/.claude-guard/events.log`，「还原并卸载」后不会重新创建。
 - **状态数据新增字段**：`claude-guard status --json` 多了 `proxyProtocol`、`exitLatencyMs`，`test --json` 多了 `directVerified`。
+- **流量统计落盘频率降低**：`traffic.json` 最多每 10 秒更新一次（面板显示的是内存中的实时数值，不受影响）；进程被强制结束时最多丢失最后 10 秒的计数。

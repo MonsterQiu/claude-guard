@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 )
 
 const (
@@ -41,9 +42,23 @@ type sealedUpstreamPayload struct {
 	DialMode string `json:"d,omitempty"`
 }
 
+// cryptoKeys memoizes deriveCryptoKey: a key depends on its domain alone, and
+// deriving it takes 4096 SHA-256 rounds, which every config load, watchdog
+// tick and relay update would otherwise pay again for each sealed node.
+var cryptoKeys sync.Map // domain → [32]byte
+
 // deriveCryptoKey deterministically derives a 32-byte AES-256 key for a given domain
 // without embedding high-entropy secret strings in source binaries.
 func deriveCryptoKey(domain string) [32]byte {
+	if k, ok := cryptoKeys.Load(domain); ok {
+		return k.([32]byte)
+	}
+	k := computeCryptoKey(domain)
+	cryptoKeys.Store(domain, k)
+	return k
+}
+
+func computeCryptoKey(domain string) [32]byte {
 	var seed [32]byte
 	binary.LittleEndian.PutUint64(seed[0:8], 0x43475f4445534b31)
 	binary.LittleEndian.PutUint64(seed[8:16], 0x9e3779b97f4a7c15)

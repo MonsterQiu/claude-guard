@@ -25,6 +25,14 @@ func IsGuardRelayPort(port int) bool {
 const (
 	defaultPrimaryFailoverThreshold = 3
 	defaultPrimaryRetryInterval     = 5 * time.Minute
+
+	// How long the relay trusts its last look for a local proxy to tunnel
+	// through: finding one asks the OS for its proxy settings (a scutil
+	// subprocess on macOS) and dials the common ports, which every
+	// connection Claude opens would otherwise repeat. Not finding one is
+	// trusted for less, so a proxy app the user just started is soon used.
+	chainPortTTL   = 10 * time.Second
+	noChainPortTTL = 3 * time.Second
 )
 
 // RelayOption configures optional policies on RelayServer.
@@ -70,6 +78,10 @@ type RelayServer struct {
 	backupSince          time.Time
 	primaryRetryInterval time.Duration
 	lastChainPort        atomic.Int32
+
+	chainMu   sync.Mutex // held while looking, so concurrent dials share one look
+	chainPort int
+	chainAt   time.Time
 
 	ln   net.Listener
 	srv  *http.Server
@@ -555,7 +567,7 @@ func (r *RelayServer) dialCarrier(ctx context.Context, u UpstreamConfig, selfPor
 		return d.DialContext(ctx, "tcp", upstreamAddr)
 	}
 
-	chainPort := DetectLocalProxyExcluding(selfPort, r.sysPortFn)
+	chainPort := r.localChainPort(selfPort)
 
 	if dialMode == DialChain {
 		if chainPort <= 0 {
@@ -563,10 +575,12 @@ func (r *RelayServer) dialCarrier(ctx context.Context, u UpstreamConfig, selfPor
 			return nil, fmt.Errorf("未检测到运行中的本地代理软件，无法借道连接专属 IP")
 		}
 		conn, err := dialViaLocalHTTPProxy(ctx, chainPort, upstreamAddr)
-		if err == nil {
-			r.lastChainPort.Store(int32(chainPort))
+		if err != nil {
+			r.ForgetLocalProxy()
+			return nil, err
 		}
-		return conn, err
+		r.lastChainPort.Store(int32(chainPort))
+		return conn, nil
 	}
 
 	// DialAuto: if a local proxy (e.g. Shadowrocket / Clash / v2rayN) is open, try tunneling through it first
@@ -579,11 +593,37 @@ func (r *RelayServer) dialCarrier(ctx context.Context, u UpstreamConfig, selfPor
 			r.lastChainPort.Store(int32(chainPort))
 			return conn, nil
 		}
+		r.ForgetLocalProxy()
 	}
 
 	r.lastChainPort.Store(0)
 	d := net.Dialer{Timeout: 4500 * time.Millisecond}
 	return d.DialContext(ctx, "tcp", upstreamAddr)
+}
+
+// localChainPort returns the local proxy port to tunnel through, or 0 for
+// none, looking again only once the last look is older than its TTL.
+func (r *RelayServer) localChainPort(selfPort int) int {
+	r.chainMu.Lock()
+	defer r.chainMu.Unlock()
+	ttl := chainPortTTL
+	if r.chainPort <= 0 {
+		ttl = noChainPortTTL
+	}
+	if !r.chainAt.IsZero() && time.Since(r.chainAt) < ttl {
+		return r.chainPort
+	}
+	r.chainPort = DetectLocalProxyExcluding(selfPort, r.sysPortFn)
+	r.chainAt = time.Now()
+	return r.chainPort
+}
+
+// ForgetLocalProxy makes the next connection look for the local proxy
+// again, as after a network change or a failed dial through it.
+func (r *RelayServer) ForgetLocalProxy() {
+	r.chainMu.Lock()
+	r.chainAt = time.Time{}
+	r.chainMu.Unlock()
 }
 
 // DetectLocalProxyExcluding finds an open local proxy port (OS proxy or CommonProxyPorts) concurrently
@@ -795,6 +835,16 @@ type bufferedConn struct {
 
 func (b *bufferedConn) Read(p []byte) (int, error) {
 	return b.r.Read(p)
+}
+
+// CloseWrite passes a half-close on, so that spliceBidirectional can tell the
+// upstream the client is done instead of holding both sides open until the
+// upstream gives up.
+func (b *bufferedConn) CloseWrite() error {
+	if cw, ok := b.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 type closeWriter interface {
