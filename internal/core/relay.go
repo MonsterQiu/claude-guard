@@ -22,14 +22,54 @@ func IsGuardRelayPort(port int) bool {
 	return port >= RelayPortStart && port <= RelayPortEnd
 }
 
+const (
+	defaultPrimaryFailoverThreshold = 3
+	defaultPrimaryRetryInterval     = 5 * time.Minute
+)
+
+// RelayOption configures optional policies on RelayServer.
+type RelayOption func(*RelayServer)
+
+// WithAllowClaudeOnly restricts relayed traffic to Claude ecosystem and diagnostic hosts.
+func WithAllowClaudeOnly(allow bool) RelayOption {
+	return func(r *RelayServer) {
+		r.allowClaudeOnly = allow
+	}
+}
+
+// WithBackupUpstream configures a secondary static IP used after >=3 consecutive primary failures.
+func WithBackupUpstream(backup UpstreamConfig) RelayOption {
+	return func(r *RelayServer) {
+		unsealUpstreamInPlace(&backup)
+		r.backup = backup
+	}
+}
+
+// WithTrafficMeter attaches a custom TrafficMeter instance to the RelayServer.
+func WithTrafficMeter(meter *TrafficMeter) RelayOption {
+	return func(r *RelayServer) {
+		if meter != nil {
+			r.meter = meter
+		}
+	}
+}
+
 // RelayServer runs a zero-system-intrusion loopback HTTP/CONNECT proxy on 127.0.0.1
 // that forwards Claude traffic to a configured HTTP/HTTPS/SOCKS5 upstream static IP.
 type RelayServer struct {
-	mu            sync.RWMutex
-	upstream      UpstreamConfig
-	sysPortFn     func() int
-	detectedProto string
-	lastChainPort atomic.Int32
+	mu                   sync.RWMutex
+	upstream             UpstreamConfig
+	backup               UpstreamConfig
+	allowClaudeOnly      bool
+	meter                *TrafficMeter
+	sysPortFn            func() int
+	detectedProto        string
+	backupDetectedProto  string
+	primaryFailures      int
+	usingBackup          bool
+	backupSince          time.Time
+	primaryRetryInterval time.Duration
+	lastChainPort        atomic.Int32
 
 	ln   net.Listener
 	srv  *http.Server
@@ -37,11 +77,20 @@ type RelayServer struct {
 }
 
 // NewRelayServer constructs a local loopback relay for the given upstream configuration.
-func NewRelayServer(upstream UpstreamConfig, sysPortFn func() int) *RelayServer {
-	return &RelayServer{
-		upstream:  upstream,
-		sysPortFn: sysPortFn,
+func NewRelayServer(upstream UpstreamConfig, sysPortFn func() int, opts ...RelayOption) *RelayServer {
+	unsealUpstreamInPlace(&upstream)
+	r := &RelayServer{
+		upstream:             upstream,
+		meter:                DefaultTrafficMeter(),
+		sysPortFn:            sysPortFn,
+		primaryRetryInterval: defaultPrimaryRetryInterval,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r
 }
 
 // Start binds to 127.0.0.1:17890..17899 (falling back to ephemeral 127.0.0.1:0 if all 10 are busy).
@@ -84,12 +133,89 @@ func (r *RelayServer) Start() (int, error) {
 
 // UpdateUpstream hot-swaps the upstream target without dropping the listener port.
 func (r *RelayServer) UpdateUpstream(u UpstreamConfig) {
+	unsealUpstreamInPlace(&u)
 	r.mu.Lock()
 	if r.upstream.Key() != u.Key() {
 		r.detectedProto = ""
+		r.primaryFailures = 0
+		r.usingBackup = false
+		r.backupSince = time.Time{}
 	}
 	r.upstream = u
 	r.mu.Unlock()
+}
+
+// SetBackupUpstream configures or clears the failover static IP node.
+func (r *RelayServer) SetBackupUpstream(u UpstreamConfig) {
+	unsealUpstreamInPlace(&u)
+	r.mu.Lock()
+	if r.backup.Key() != u.Key() {
+		r.backupDetectedProto = ""
+	}
+	r.backup = u
+	if !u.IsValid() {
+		r.usingBackup = false
+		r.backupSince = time.Time{}
+	}
+	r.mu.Unlock()
+}
+
+// UsingBackup reports whether the relay has failed over to BackupUpstream.
+func (r *RelayServer) UsingBackup() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.usingBackup && r.backup.IsValid()
+}
+
+// BackupConfigured reports whether a valid BackupUpstream is configured on this relay.
+func (r *RelayServer) BackupConfigured() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.backup.IsValid()
+}
+
+// SetAllowClaudeOnly toggles strict Claude ecosystem domain filtering (HTTP 403 for non-Claude hosts).
+func (r *RelayServer) SetAllowClaudeOnly(allow bool) {
+	r.mu.Lock()
+	r.allowClaudeOnly = allow
+	r.mu.Unlock()
+}
+
+// AllowClaudeOnly reports whether non-Claude domains are blocked on this relay.
+func (r *RelayServer) AllowClaudeOnly() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.allowClaudeOnly
+}
+
+// SetTrafficMeter replaces the TrafficMeter used by this relay.
+func (r *RelayServer) SetTrafficMeter(m *TrafficMeter) {
+	if m == nil {
+		return
+	}
+	r.mu.Lock()
+	r.meter = m
+	r.mu.Unlock()
+}
+
+// TrafficMeter returns the relay's active TrafficMeter.
+func (r *RelayServer) TrafficMeter() *TrafficMeter {
+	return r.activeMeter()
+}
+
+// TrafficStats returns a snapshot of the relay's TrafficStats.
+func (r *RelayServer) TrafficStats() TrafficStats {
+	return r.activeMeter().Stats()
+}
+
+func (r *RelayServer) activeMeter() *TrafficMeter {
+	r.mu.RLock()
+	m := r.meter
+	r.mu.RUnlock()
+	if m == nil {
+		return DefaultTrafficMeter()
+	}
+	return m
 }
 
 func (r *RelayServer) Port() int {
@@ -112,6 +238,7 @@ func (r *RelayServer) Stop() {
 	r.mu.Lock()
 	srv := r.srv
 	ln := r.ln
+	m := r.meter
 	r.srv = nil
 	r.ln = nil
 	r.port = 0
@@ -125,6 +252,20 @@ func (r *RelayServer) Stop() {
 	if ln != nil {
 		_ = ln.Close()
 	}
+	if m != nil {
+		m.Flush()
+	}
+}
+
+func (r *RelayServer) checkHostAllowed(hostPort string) bool {
+	allowOnly := r.AllowClaudeOnly()
+	meter := r.activeMeter()
+	if allowOnly && !IsClaudeEcosystemHost(hostPort) {
+		meter.RecordBlocked()
+		return false
+	}
+	meter.RecordAllowed()
+	return true
 }
 
 func (r *RelayServer) serveHTTP(w http.ResponseWriter, req *http.Request) {
@@ -141,6 +282,11 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 		target = net.JoinHostPort(target, "443")
 	}
 
+	if !r.checkHostAllowed(target) {
+		http.Error(w, "Claude Guard: Blocked non-Claude domain by AllowClaudeOnly policy", http.StatusForbidden)
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(req.Context(), 10*time.Second)
 	upConn, err := r.dialUpstreamTarget(ctx, target)
 	cancel()
@@ -148,6 +294,7 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "Claude Guard Relay Error: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	upConn = r.activeMeter().WrapConn(upConn)
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -185,15 +332,25 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 
+	if !r.checkHostAllowed(req.URL.Host) {
+		http.Error(w, "Claude Guard: Blocked non-Claude domain by AllowClaudeOnly policy", http.StatusForbidden)
+		return
+	}
+
 	outReq := req.Clone(req.Context())
 	outReq.RequestURI = ""
 	for _, h := range []string{"Proxy-Connection", "Proxy-Authenticate", "Proxy-Authorization", "Connection"} {
 		outReq.Header.Del(h)
 	}
 
+	meter := r.activeMeter()
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-			return r.dialUpstreamTarget(ctx, addr)
+			conn, err := r.dialUpstreamTarget(ctx, addr)
+			if err != nil {
+				return nil, err
+			}
+			return meter.WrapConn(conn), nil
 		},
 		DisableKeepAlives:     true,
 		TLSHandshakeTimeout:   6 * time.Second,
@@ -218,36 +375,112 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 }
 
 func (r *RelayServer) dialUpstreamTarget(ctx context.Context, targetAddr string) (net.Conn, error) {
+	now := time.Now()
+
 	r.mu.RLock()
-	u := r.upstream
-	cachedProto := r.detectedProto
+	primary := r.upstream
+	backup := r.backup
 	selfPort := r.port
+	usingBackup := r.usingBackup
+	backupSince := r.backupSince
+	retryInterval := r.primaryRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = defaultPrimaryRetryInterval
+	}
 	r.mu.RUnlock()
 
-	if !u.IsValid() {
+	if !primary.IsValid() {
+		if backup.IsValid() {
+			return r.dialSingleNode(ctx, backup, true, selfPort, targetAddr)
+		}
 		return nil, fmt.Errorf("专属 IP 未配置")
 	}
+
+	hasBackup := backup.IsValid()
+
+	// Sticky backup mode: stay on BackupUpstream until the 5-minute primary retry window elapses
+	if usingBackup && hasBackup {
+		if now.Sub(backupSince) < retryInterval {
+			return r.dialSingleNode(ctx, backup, true, selfPort, targetAddr)
+		}
+		conn, err := r.dialSingleNode(ctx, primary, false, selfPort, targetAddr)
+		if err == nil {
+			r.mu.Lock()
+			r.primaryFailures = 0
+			r.usingBackup = false
+			r.backupSince = time.Time{}
+			r.mu.Unlock()
+			return conn, nil
+		}
+		r.mu.Lock()
+		r.usingBackup = true
+		r.backupSince = time.Now()
+		r.mu.Unlock()
+		return r.dialSingleNode(ctx, backup, true, selfPort, targetAddr)
+	}
+
+	// Normal mode: 100% sticky to primary static IP
+	conn, err := r.dialSingleNode(ctx, primary, false, selfPort, targetAddr)
+	if err == nil {
+		r.mu.Lock()
+		r.primaryFailures = 0
+		r.usingBackup = false
+		r.mu.Unlock()
+		return conn, nil
+	}
+
+	r.mu.Lock()
+	r.primaryFailures++
+	fails := r.primaryFailures
+	shouldFailover := hasBackup && fails >= defaultPrimaryFailoverThreshold
+	if shouldFailover {
+		r.usingBackup = true
+		r.backupSince = time.Now()
+	}
+	r.mu.Unlock()
+
+	if shouldFailover {
+		AppendEvent("warn", "主静态 IP 连续异常，已切换备用节点", backup.MaskedSummary())
+		bConn, bErr := r.dialSingleNode(ctx, backup, true, selfPort, targetAddr)
+		if bErr == nil {
+			return bConn, nil
+		}
+		return nil, fmt.Errorf("主节点与备用节点均连接失败 (主: %v; 备: %v)", err, bErr)
+	}
+	return nil, err
+}
+
+func (r *RelayServer) dialSingleNode(ctx context.Context, u UpstreamConfig, isBackup bool, selfPort int, targetAddr string) (net.Conn, error) {
+	r.mu.RLock()
+	cachedProto := r.detectedProto
+	if isBackup {
+		cachedProto = r.backupDetectedProto
+	}
+	r.mu.RUnlock()
 
 	proto := strings.ToLower(strings.TrimSpace(u.Protocol))
 	if proto == "" || proto == UpstreamProtoAuto {
 		if cachedProto != "" {
 			proto = cachedProto
 		} else {
-			return r.dialAutoNegotiate(ctx, u, selfPort, targetAddr)
+			return r.dialAutoNegotiate(ctx, u, isBackup, selfPort, targetAddr)
 		}
 	}
-
 	return r.dialWithProtocol(ctx, u, selfPort, proto, targetAddr)
 }
 
-func (r *RelayServer) dialAutoNegotiate(ctx context.Context, u UpstreamConfig, selfPort int, targetAddr string) (net.Conn, error) {
-	// 1. Try HTTP CONNECT first (most common for Decodo / IPRoyal / Oxylabs / Webshare)
+func (r *RelayServer) dialAutoNegotiate(ctx context.Context, u UpstreamConfig, isBackup bool, selfPort int, targetAddr string) (net.Conn, error) {
+	// 1. Try HTTP CONNECT first (most common for commercial ISP static residential proxies)
 	tryCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
 	conn, err := r.dialWithProtocol(tryCtx, u, selfPort, UpstreamProtoHTTP, targetAddr)
 	cancel()
 	if err == nil {
 		r.mu.Lock()
-		r.detectedProto = UpstreamProtoHTTP
+		if isBackup {
+			r.backupDetectedProto = UpstreamProtoHTTP
+		} else {
+			r.detectedProto = UpstreamProtoHTTP
+		}
 		r.mu.Unlock()
 		return conn, nil
 	}
@@ -260,7 +493,11 @@ func (r *RelayServer) dialAutoNegotiate(ctx context.Context, u UpstreamConfig, s
 	sConn, sErr := r.dialWithProtocol(ctx, u, selfPort, UpstreamProtoSOCKS5, targetAddr)
 	if sErr == nil {
 		r.mu.Lock()
-		r.detectedProto = UpstreamProtoSOCKS5
+		if isBackup {
+			r.backupDetectedProto = UpstreamProtoSOCKS5
+		} else {
+			r.detectedProto = UpstreamProtoSOCKS5
+		}
 		r.mu.Unlock()
 		return sConn, nil
 	}

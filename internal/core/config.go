@@ -41,12 +41,22 @@ func normalizeConfig(cfg *Config) {
 	if cfg.ChannelMode != ChannelUpstream {
 		cfg.ChannelMode = ChannelLocal
 	}
+	unsealUpstreamInPlace(&cfg.Upstream)
+	unsealUpstreamInPlace(&cfg.BackupUpstream)
 	if strings.TrimSpace(cfg.Upstream.Protocol) == "" {
 		cfg.Upstream.Protocol = UpstreamProtoAuto
 	}
 	if strings.TrimSpace(cfg.Upstream.DialMode) == "" {
 		cfg.Upstream.DialMode = DialAuto
 	}
+	if strings.TrimSpace(cfg.BackupUpstream.Protocol) == "" {
+		cfg.BackupUpstream.Protocol = UpstreamProtoAuto
+	}
+	if strings.TrimSpace(cfg.BackupUpstream.DialMode) == "" {
+		cfg.BackupUpstream.DialMode = DialAuto
+	}
+	cfg.ExpiresAt = strings.TrimSpace(cfg.ExpiresAt)
+	cfg.SubscriptionURL = strings.TrimSpace(cfg.SubscriptionURL)
 	if strings.TrimSpace(cfg.TimezoneMode) == "" {
 		cfg.TimezoneMode = TimezoneAuto
 	}
@@ -72,6 +82,12 @@ func SaveConfig(cfg Config) error {
 		return err
 	}
 	normalizeConfig(&cfg)
+	if err := sealUpstreamForDisk(&cfg.Upstream); err != nil {
+		return err
+	}
+	if err := sealUpstreamForDisk(&cfg.BackupUpstream); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err

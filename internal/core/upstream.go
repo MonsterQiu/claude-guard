@@ -27,6 +27,11 @@ func (u UpstreamConfig) IsValid() bool {
 
 // Key returns a deterministic hash of the upstream endpoint & credentials to detect config changes.
 func (u UpstreamConfig) Key() string {
+	if !u.IsValid() && strings.TrimSpace(u.SealedSecret) != "" {
+		if unsealed, err := UnsealUpstreamSecret(u.SealedSecret); err == nil {
+			u = unsealed
+		}
+	}
 	raw := fmt.Sprintf("%s|%s|%d|%s|%s|%s",
 		strings.ToLower(strings.TrimSpace(u.Protocol)),
 		strings.ToLower(strings.TrimSpace(u.Host)),
@@ -40,7 +45,20 @@ func (u UpstreamConfig) Key() string {
 }
 
 // MaskedSummary formats a screenshot-safe summary of the upstream node without exposing credentials.
+// When u.Bundled is true, it hides the raw Host:Port and returns "<Label> · 预置加密节点".
 func (u UpstreamConfig) MaskedSummary() string {
+	if u.Bundled && (u.IsValid() || strings.TrimSpace(u.SealedSecret) != "") {
+		lbl := strings.TrimSpace(u.Label)
+		if lbl == "" && strings.TrimSpace(u.SealedSecret) != "" {
+			if unsealed, err := UnsealUpstreamSecret(u.SealedSecret); err == nil {
+				lbl = strings.TrimSpace(unsealed.Label)
+			}
+		}
+		if lbl == "" {
+			lbl = "专属节点"
+		}
+		return fmt.Sprintf("%s · 预置加密节点", lbl)
+	}
 	if !u.IsValid() {
 		return "未配置专属 IP"
 	}
@@ -80,6 +98,15 @@ func ParseProxyLine(raw string) (UpstreamConfig, error) {
 	}
 	if s == "" {
 		return UpstreamConfig{}, fmt.Errorf("代理内容为空")
+	}
+	if strings.HasPrefix(strings.ToLower(s), ActivationTokenPrefix) {
+		payload, err := DecodeActivationToken(s)
+		if err != nil {
+			return UpstreamConfig{}, err
+		}
+		u := payload.Upstream
+		u.Bundled = true
+		return u, nil
 	}
 
 	proto := UpstreamProtoAuto
@@ -265,6 +292,23 @@ func ApplyPresetIfNeeded(selfExe string) (applied bool, preset PresetBundle) {
 	if cfg.Upstream.DialMode == "" {
 		cfg.Upstream.DialMode = DialAuto
 	}
+	if preset.BackupUpstream.IsValid() {
+		cfg.BackupUpstream = preset.BackupUpstream
+		cfg.BackupUpstream.Bundled = true
+		if cfg.BackupUpstream.Protocol == "" {
+			cfg.BackupUpstream.Protocol = UpstreamProtoAuto
+		}
+		if cfg.BackupUpstream.DialMode == "" {
+			cfg.BackupUpstream.DialMode = DialAuto
+		}
+	}
+	cfg.AllowClaudeOnly = preset.AllowClaudeOnly
+	if preset.ExpiresAt != "" {
+		cfg.ExpiresAt = strings.TrimSpace(preset.ExpiresAt)
+	}
+	if preset.SubscriptionURL != "" {
+		cfg.SubscriptionURL = strings.TrimSpace(preset.SubscriptionURL)
+	}
 	if preset.AutoEnable {
 		cfg.Enabled = true
 	}
@@ -308,8 +352,7 @@ func DiscoverPresetBundle(selfExe string) (PresetBundle, bool) {
 	}
 	for _, p := range candidates {
 		if data, err := os.ReadFile(p); err == nil {
-			var b PresetBundle
-			if json.Unmarshal(data, &b) == nil && b.Upstream.IsValid() {
+			if b, ok := unmarshalPresetBundle(data); ok {
 				return b, true
 			}
 		}
@@ -320,6 +363,19 @@ func DiscoverPresetBundle(selfExe string) (PresetBundle, bool) {
 		return b, true
 	}
 	return PresetBundle{}, false
+}
+
+func unmarshalPresetBundle(data []byte) (PresetBundle, bool) {
+	b := PresetBundle{AllowClaudeOnly: true}
+	if json.Unmarshal(data, &b) != nil {
+		return PresetBundle{}, false
+	}
+	unsealUpstreamInPlace(&b.Upstream)
+	unsealUpstreamInPlace(&b.BackupUpstream)
+	if !b.Upstream.IsValid() {
+		return PresetBundle{}, false
+	}
+	return b, true
 }
 
 func readTrailerPreset(exePath string) (PresetBundle, bool) {
@@ -348,9 +404,5 @@ func readTrailerPreset(exePath string) (PresetBundle, bool) {
 		return PresetBundle{}, false
 	}
 	payload := bytes.TrimSpace(buf[startIdx+len(PresetTrailerStart) : endIdx])
-	var b PresetBundle
-	if json.Unmarshal(payload, &b) != nil || !b.Upstream.IsValid() {
-		return PresetBundle{}, false
-	}
-	return b, true
+	return unmarshalPresetBundle(payload)
 }

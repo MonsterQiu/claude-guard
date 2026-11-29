@@ -3,7 +3,7 @@ package core
 // Version is the dev-build fallback; release builds inject the version via
 // -ldflags "-X claude-guard-desktop/internal/core.Version=…" (scripts/package.sh),
 // taken from the git tag or mygo.json.
-var Version = "1.2.0"
+var Version = "1.3.0"
 
 const (
 	TimezoneAuto   = "auto"
@@ -112,14 +112,15 @@ var RegionNames = map[string]string{
 
 // UpstreamConfig stores dedicated static IP / proxy credentials (never exposed in plain text on the main panel).
 type UpstreamConfig struct {
-	Protocol string `json:"protocol"` // "auto" | "http" | "https" | "socks5"
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
-	Username string `json:"username,omitempty"`
-	Password string `json:"password,omitempty"`
-	Label    string `json:"label,omitempty"`
-	DialMode string `json:"dialMode"` // "auto" | "chain" | "direct"
-	Bundled  bool   `json:"bundled,omitempty"`
+	Protocol     string `json:"protocol"` // "auto" | "http" | "https" | "socks5"
+	Host         string `json:"host,omitempty"`
+	Port         int    `json:"port,omitempty"`
+	Username     string `json:"username,omitempty"`
+	Password     string `json:"password,omitempty"`
+	Label        string `json:"label,omitempty"`
+	DialMode     string `json:"dialMode"` // "auto" | "chain" | "direct"
+	Bundled      bool   `json:"bundled,omitempty"`
+	SealedSecret string `json:"sealedSecret,omitempty"`
 }
 
 // PresetBundle represents an out-of-the-box IP bundle packaged by a distributor into preset.json or binary trailer.
@@ -128,6 +129,10 @@ type PresetBundle struct {
 	AutoEnable           bool           `json:"autoEnable"`
 	ChannelMode          string         `json:"channelMode"`
 	Upstream             UpstreamConfig `json:"upstream"`
+	BackupUpstream       UpstreamConfig `json:"backupUpstream,omitempty"`
+	AllowClaudeOnly      bool           `json:"allowClaudeOnly,omitempty"`
+	ExpiresAt            string         `json:"expiresAt,omitempty"`
+	SubscriptionURL      string         `json:"subscriptionUrl,omitempty"`
 	TimezoneMode         string         `json:"timezoneMode,omitempty"`
 	LocaleAlign          *bool          `json:"localeAlign,omitempty"`
 	AutoStart            *bool          `json:"autoStart,omitempty"`
@@ -140,6 +145,10 @@ type Config struct {
 	Enabled                bool           `json:"enabled"`
 	ChannelMode            string         `json:"channelMode"` // "local" | "upstream"
 	Upstream               UpstreamConfig `json:"upstream"`
+	BackupUpstream         UpstreamConfig `json:"backupUpstream"`
+	AllowClaudeOnly        bool           `json:"allowClaudeOnly"`
+	ExpiresAt              string         `json:"expiresAt,omitempty"`
+	SubscriptionURL        string         `json:"subscriptionUrl,omitempty"`
 	AutoPort               bool           `json:"autoPort"`
 	CustomPort             int            `json:"customPort"`
 	BlockRestrictedRegions bool           `json:"blockRestrictedRegions"`
@@ -157,6 +166,8 @@ func DefaultConfig() Config {
 		Enabled:                false,
 		ChannelMode:            ChannelLocal,
 		Upstream:               UpstreamConfig{Protocol: UpstreamProtoAuto, DialMode: DialAuto},
+		BackupUpstream:         UpstreamConfig{Protocol: UpstreamProtoAuto, DialMode: DialAuto},
+		AllowClaudeOnly:        true,
 		AutoPort:               true,
 		CustomPort:             7890,
 		BlockRestrictedRegions: true,
@@ -202,6 +213,16 @@ type StatusSnapshot struct {
 	UpstreamConfigured   bool     `json:"upstreamConfigured"`
 	UpstreamSummary      string   `json:"upstreamSummary"`
 	UpstreamDialMode     string   `json:"upstreamDialMode"`
+	UsingBackupIP        bool     `json:"usingBackupIp"`
+	BackupConfigured     bool     `json:"backupConfigured"`
+	AllowClaudeOnly      bool     `json:"allowClaudeOnly"`
+	ExpiresAt            string   `json:"expiresAt,omitempty"`
+	DaysRemaining        int      `json:"daysRemaining,omitempty"`
+	ExpiryStatus         string   `json:"expiryStatus,omitempty"`
+	SubscriptionURL      string   `json:"subscriptionUrl,omitempty"`
+	TodayTrafficBytes    int64    `json:"todayTrafficBytes"`
+	TotalTrafficBytes    int64    `json:"totalTrafficBytes"`
+	BlockedDomainCount   int64    `json:"blockedDomainCount"`
 	RelayPort            int      `json:"relayPort"`
 	RelayActive          bool     `json:"relayActive"`
 	LocalChainPort       int      `json:"localChainPort"`
