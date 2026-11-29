@@ -607,7 +607,7 @@ func renderPreviewFiles(outDir string) int {
 		{"19:16:02", "ok", "已加载加密预置节点（主备容灾就绪 · 凭证已脱敏保护）"},
 		{"19:18:00", "ok", "五合一自检通过 · 原生住宅 96/100 · 经 127.0.0.1:17890 → 美国 (198.51.*.*)"},
 	}
-	okMsg := "五合一自检通过 · 原生住宅 96/100 · 经 127.0.0.1:17890 → 美国 (198.51.*.*)"
+	okMsg := "自检通过，直连已阻断"
 
 	previews := []struct {
 		name string
@@ -620,7 +620,7 @@ func renderPreviewFiles(outDir string) int {
 		{"network_upstream", uiapp.Preview{Snap: snapOn, Page: "network", Events: events}},
 		{"network_modal", uiapp.Preview{Snap: snapOn, Page: "network", OpenUpstreamModal: true, BundledUpstream: true, Events: events}},
 		{"network_manual_dark", uiapp.Preview{Snap: snapOff, Page: "network", PortMode: 1, Dark: true}},
-		{"profiles", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, Feedback: "已创建 2 个物理隔离账号分身", Tone: 1, Events: events}},
+		{"profiles", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, Feedback: "已保存分身「工作账号」", Tone: 1, Events: events}},
 		{"profiles_modal", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, OpenProfileModal: true, Events: events}},
 		{"profiles_dark", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, Dark: true, Events: events}},
 		{"guard", uiapp.Preview{Snap: snapOn, Page: "guard", Events: events}},

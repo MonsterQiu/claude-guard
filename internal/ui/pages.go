@@ -18,98 +18,25 @@ import (
 func (d *DesktopUI) overviewPage(c *ui.Context, p palette) {
 	d.heroCard(c, p)
 
-	portTone, exitTone, tunTone, cliTone := toneNeutral, toneNeutral, toneNeutral, toneNeutral
-	portValue, portCaption := "—", "未检测到监听端口"
-	if d.snap.ChannelMode == core.ChannelUpstream {
-		if d.snap.RelayActive && d.snap.RelayPort > 0 {
-			portValue, portTone = fmt.Sprintf("127.0.0.1:%d", d.snap.RelayPort), toneGood
-			if d.snap.LocalChainPort > 0 {
-				portCaption = fmt.Sprintf("专属 IP · 借道本地 :%d", d.snap.LocalChainPort)
-			} else {
-				portCaption = "专属 IP · 零冲突隔离"
-			}
-		} else {
-			portCaption = "待配置专属静态 IP"
-			if d.snap.Enabled {
-				portTone = toneWarn
-			}
-		}
-	} else if d.snap.ProxyPortOpen && d.snap.ProxyPort > 0 {
-		portValue, portTone = fmt.Sprintf("127.0.0.1:%d", d.snap.ProxyPort), toneGood
-		portCaption = "自动识别 · 监听中"
-		if !d.snap.AutoPort {
-			portCaption = "手动指定 · 监听中"
-		}
-	} else if d.snap.Enabled {
-		portTone = toneWarn
-	}
-
-	exitValue, exitCaption := "—", "代理未开启"
-	switch {
-	case d.snap.ExitReachable:
-		exitValue = d.snap.ExitCountry + " · " + d.snap.ExitIPMasked
-		exitCaption, exitTone = d.snap.ExitCountryName, toneGood
-		if d.snap.ExitNodeLabel != "" {
-			exitCaption += " · " + d.snap.ExitNodeLabel
-		} else {
-			exitCaption += " · 受支持地区"
-		}
-		if d.snap.ExitRestricted {
-			exitCaption, exitTone = d.snap.ExitCountryName+" · 受限高危地区", toneBad
-		}
-		if d.snap.ExitLatencyMs > 0 {
-			exitCaption += fmt.Sprintf(" · %dms", d.snap.ExitLatencyMs)
-		}
-	case d.snap.ProxyPortOpen:
-		exitCaption, exitTone = "出口不可达", toneWarn
-	}
-
-	tunValue, tunCaption := "—", "未激活"
-	if d.snap.TunActive && d.snap.TunInterface != "" {
-		tunValue, tunCaption, tunTone = d.snap.TunInterface, "已接管默认路由", toneGood
-	} else if d.snap.ProxyPortOpen {
-		tunCaption = "仅本地代理端口"
-	}
-	if d.snap.EffectiveTimezone != "" {
-		tunCaption += " · " + d.snap.EffectiveTimezone
-	}
-
-	cliValue, cliCaption := "MISSING", "未检测到 claude 命令"
-	if d.snap.ClaudeCLIPath != "" {
-		cliValue, cliCaption = "PASSTHRU", "已安装 · 当前直通"
-		if d.snap.Enabled {
-			cliValue, cliCaption, cliTone = "SANDBOXED", "已挂载防直连沙盒", toneGood
-			if len(d.snap.ProtectedIDEs) > 0 && d.snap.ProtectIDEExtensions {
-				cliCaption += " + IDE"
-			}
-		}
-	} else if d.snap.Enabled {
-		cliTone = toneWarn
-	}
-
 	ui.Row(c).Gap(12).Children(func() {
-		statTile(c, p, LinkSVG, "连接通道", "CHANNEL", portValue, portCaption, portTone)
-		statTile(c, p, GlobeSVG, "出口节点", "EXIT", exitValue, exitCaption, exitTone)
+		v, cap, tn := d.channelTile()
+		statTile(c, p, LinkSVG, "连接通道", v, cap, tn)
+		v, cap, tn = d.exitTile()
+		statTile(c, p, GlobeSVG, "出口节点", v, cap, tn)
 	})
 	ui.Row(c).Gap(12).Children(func() {
-		statTile(c, p, ChipSVG, "网卡与时区", "TUN & TZ", tunValue, tunCaption, tunTone)
-		statTile(c, p, PromptSVG, "终端与插件", "SHIM", cliValue, cliCaption, cliTone)
+		v, cap := d.timezoneTile()
+		statTile(c, p, ClockSVG, "运行时区", v, cap, toneNeutral)
+		v, cap, tn := d.cliTile()
+		statTile(c, p, PromptSVG, "终端与插件", v, cap, tn)
 	})
 
-	d.trafficAndExpiryBar(c, p)
+	if d.snap.ChannelMode == core.ChannelUpstream || d.snap.TotalTrafficBytes > 0 || d.snap.ExpiresAt != "" {
+		d.usageStrip(c, p)
+	}
 
-	cardX(c, p, LogSVG, "最近活动", func() {
-		link := ui.ButtonBase(c).Label("查看全部日志").Padding(2, 6).Gap(5).Radius(5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-		col := p.secondary
-		if link.Hovered() {
-			col = p.accent
-			link.Background(p.hover)
-		}
-		link.Children(func() {
-			ui.Text(c, "全部日志").FontSize(12).TextColor(col).SingleLine()
-			ui.Icon(c, ArrowSVG).FontSize(12).TextColor(col)
-		})
-		if link.Clicked() {
+	section(c, p, "最近活动", func() {
+		if len(d.events) > 0 && linkButton(c, p, "全部") {
 			d.page = pageDiag
 		}
 	}, func() {
@@ -118,7 +45,7 @@ func (d *DesktopUI) overviewPage(c *ui.Context, p palette) {
 			recent = recent[len(recent)-3:]
 		}
 		if len(recent) == 0 {
-			emptyState(c, p, "暂无活动 · 开关保护、自检或启动 Claude 后会记录在这里")
+			emptyState(c, p, "还没有活动记录")
 		}
 		for i := len(recent) - 1; i >= 0; i-- {
 			if i < len(recent)-1 {
@@ -129,9 +56,108 @@ func (d *DesktopUI) overviewPage(c *ui.Context, p palette) {
 	})
 }
 
+func (d *DesktopUI) channelTile() (value, caption string, tn tone) {
+	s := d.snap
+	if s.ChannelMode == core.ChannelUpstream {
+		value = "专属 IP"
+		switch {
+		case !s.UpstreamConfigured:
+			caption = "尚未配置节点"
+			if s.Enabled {
+				tn = toneWarn
+			}
+		case s.UsingBackupIP:
+			caption, tn = "已切换到备用节点", toneWarn
+		case s.RelayActive && s.LocalChainPort > 0:
+			caption, tn = fmt.Sprintf("借道本地 :%d", s.LocalChainPort), toneGood
+		case s.RelayActive:
+			caption, tn = "独立直连", toneGood
+		default:
+			caption = "中转未启动"
+			if s.Enabled {
+				tn = toneWarn
+			}
+		}
+		return value, caption, tn
+	}
+	value = "本地代理"
+	switch {
+	case s.ProxyPortOpen && s.ProxyPort > 0:
+		mode := "自动识别"
+		if !s.AutoPort {
+			mode = "手动指定"
+		}
+		caption, tn = fmt.Sprintf("端口 %d · %s", s.ProxyPort, mode), toneGood
+	default:
+		caption = "未检测到代理"
+		if s.Enabled {
+			tn = toneWarn
+		}
+	}
+	return value, caption, tn
+}
+
+func (d *DesktopUI) exitTile() (value, caption string, tn tone) {
+	s := d.snap
+	switch {
+	case s.ExitReachable && s.ExitRestricted:
+		return s.ExitCountryName, "受限地区 · 已阻止", toneBad
+	case s.ExitReachable:
+		parts := []string{s.ExitIPMasked}
+		if s.ExitNodeLabel != "" {
+			parts = append(parts, s.ExitNodeLabel)
+		}
+		if s.ExitLatencyMs > 0 {
+			parts = append(parts, fmt.Sprintf("%d ms", s.ExitLatencyMs))
+		}
+		return s.ExitCountryName, strings.Join(parts, " · "), toneGood
+	case s.ProxyPortOpen:
+		return "不可达", "出口探测失败", toneWarn
+	}
+	return "—", "代理未就绪", toneNeutral
+}
+
+func (d *DesktopUI) timezoneTile() (value, caption string) {
+	value = d.snap.EffectiveTimezone
+	if value == "" {
+		value = "系统默认"
+	}
+	switch d.tzMode {
+	case "", core.TimezoneAuto:
+		caption = "自动跟随出口"
+	case core.TimezoneSystem:
+		caption = "保持系统时区"
+	default:
+		caption = "手动指定"
+	}
+	if d.snap.LocaleAlign {
+		caption += " · 英文环境"
+	}
+	return value, caption
+}
+
+func (d *DesktopUI) cliTile() (value, caption string, tn tone) {
+	s := d.snap
+	switch {
+	case s.ClaudeCLIPath == "":
+		value, caption = "未安装", "未检测到 claude 命令"
+		if s.Enabled {
+			tn = toneWarn
+		}
+	case s.Enabled:
+		value, caption, tn = "已保护", "终端", toneGood
+		if len(s.ProtectedIDEs) > 0 && s.ProtectIDEExtensions {
+			caption += " + " + strings.Join(s.ProtectedIDEs, "、")
+		}
+	default:
+		value, caption = "未保护", "当前直连"
+	}
+	return value, caption, tn
+}
+
 func (d *DesktopUI) heroCard(c *ui.Context, p palette) {
-	tn, word, title := d.statusTone()
-	base, fg := p.tint(tn)
+	tn, _, title := d.statusTone()
+	base, _ := p.tint(tn)
 	icon := GuardOffSVG
 	switch tn {
 	case toneGood:
@@ -139,13 +165,13 @@ func (d *DesktopUI) heroCard(c *ui.Context, p palette) {
 	case toneWarn, toneBad:
 		icon = GuardAlertSVG
 	}
-	ui.Row(c).Padding(16, 18).Gap(16).AlignItems(ui.Center).Radius(12).Background(p.card).Border(1, p.cardEdge).
-		Draw(dotGrid(p.label.Alpha(0.07), 14)).Children(func() {
-		glyphTile(c, p, "hero-tile", icon, &base, 56, 14, 30)
+	hero := ui.Row(c).Key("hero").Padding(18, 20).Gap(16).AlignItems(ui.Center).Radius(14).Border(1, p.cardEdge)
+	hero.Background(hero.AnimateColor("bg", p.card.MixOklab(base, 0.06), colorEase))
+	hero.Children(func() {
+		glyphTile(c, p, "hero-tile", icon, &base, 52, 14, 28)
 		ui.Column(c).Grow(1).Shrink(1).Gap(4).Children(func() {
-			eyebrow(c, "STATUS · "+word, fg).FontWeight(600)
-			ui.Text(c, title).FontSize(17).FontWeight(semibold).TextColor(p.label).SingleLine()
-			ui.Text(c, d.primarySubtitle()).FontSize(12.5).LineHeight(1.35).TextColor(d.subtitleColor(p)).MaxLines(2)
+			ui.Text(c, title).FontSize(18).FontWeight(bold).TextColor(p.label).SingleLine()
+			ui.Text(c, d.primarySubtitle()).FontSize(13).LineHeight(1.4).TextColor(d.subtitleColor(p)).MaxLines(2)
 		})
 		if toggleSwitch(c, p, &d.switchOn, "防直连保护", d.busy).Changed() {
 			d.triggerToggle(d.switchOn)
@@ -153,62 +179,54 @@ func (d *DesktopUI) heroCard(c *ui.Context, p palette) {
 	})
 }
 
-func statTile(c *ui.Context, p palette, icon *ui.SVG, label, tag, value, caption string, tn tone) {
-	base, _ := p.tint(tn)
+func statTile(c *ui.Context, p palette, icon *ui.SVG, label, value, caption string, tn tone) {
 	valCol := p.label
-	if tn == toneBad {
+	switch tn {
+	case toneWarn:
+		valCol = p.orangeText
+	case toneBad:
 		valCol = p.redText
 	}
-	ui.Column(c).Grow(1).Basis(0).Shrink(1).Padding(12, 14).Gap(7).Radius(10).Background(p.card).Border(1, p.cardEdge).Children(func() {
+	panel(c, p).Grow(1).Basis(0).Shrink(1).Padding(14, 16).Gap(6).Children(func() {
 		ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, icon).FontSize(14).TextColor(p.secondary)
-			ui.Text(c, label).FontSize(12).TextColor(p.secondary).SingleLine()
-			ui.Spacer(c)
-			eyebrow(c, tag, p.tertiary)
+			ui.Icon(c, icon).FontSize(15).TextColor(p.tertiary)
+			ui.Text(c, label).FontSize(textSmall).TextColor(p.secondary).SingleLine()
 		})
-		mono(c, value, 15, valCol).FontWeight(600).TruncateMiddle()
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(6, 6).Radius(1).Background(base)
-			ui.Text(c, caption).FontSize(11.5).TextColor(p.secondary).SingleLine().Shrink(1)
-		})
+		ui.Text(c, value).FontSize(textValue).FontWeight(bold).TextColor(valCol).SingleLine().TruncateMiddle()
+		ui.Text(c, caption).FontSize(textSmall).TextColor(p.secondary).SingleLine().Shrink(1).Tooltip(caption)
 	})
 }
 
 func emptyState(c *ui.Context, p palette, text string) {
-	ui.Row(c).Padding(14).Children(func() {
-		ui.Text(c, text).FontSize(12).TextColor(p.tertiary)
+	ui.Row(c).Padding(16, rowPadX).Children(func() {
+		ui.Text(c, text).FontSize(13).TextColor(p.tertiary)
 	})
 }
 
 func eventRow(c *ui.Context, p palette, e logEvent) {
-	_, fg := p.tint(e.tone)
-	tag := map[tone]string{toneGood: "OK", toneWarn: "WARN", toneBad: "ERR", toneNeutral: "INFO"}[e.tone]
-	ui.Row(c).Padding(8, 14).Gap(12).AlignItems(ui.Center).Children(func() {
-		mono(c, e.at, 11.5, p.tertiary).Shrink(0)
-		ui.Row(c).Width(40).Padding(1, 0).Radius(4).Background(fg.Alpha(0.12)).Shrink(0).Justify(ui.Center).Children(func() {
-			mono(c, tag, 10, fg).FontWeight(600).Shrink(0)
-		})
-		ui.Text(c, e.text).FontSize(12.5).TextColor(p.label).SingleLine().Grow(1).Shrink(1).Tooltip(e.text)
+	base, _ := p.tint(e.tone)
+	ui.Row(c).MinHeight(42).Padding(8, rowPadX).Gap(10).AlignItems(ui.Center).Children(func() {
+		ui.Box(c).Size(7, 7).Radius(4).Background(base).Shrink(0)
+		ui.Text(c, e.text).FontSize(13).TextColor(p.label).SingleLine().Grow(1).Shrink(1).Tooltip(e.text)
+		tabular(c, e.at, textSmall, p.tertiary).Shrink(0)
 	})
 }
 
-func (d *DesktopUI) trafficAndExpiryBar(c *ui.Context, p palette) {
-	ui.Row(c).Padding(9, 14).Gap(8).AlignItems(ui.Center).Radius(10).Background(p.card).Border(1, p.cardEdge).Children(func() {
-		ui.Icon(c, UpDownSVG).FontSize(14).TextColor(p.secondary).Shrink(0)
-		ui.Text(c, "守护流量").FontSize(12.5).TextColor(p.secondary).SingleLine().Shrink(0)
-		mono(c, fmt.Sprintf("今日 %s / 累计 %s", core.FormatBytes(d.snap.TodayTrafficBytes), core.FormatBytes(d.snap.TotalTrafficBytes)), 12.5, p.label).FontWeight(500).Shrink(0)
+func (d *DesktopUI) usageStrip(c *ui.Context, p palette) {
+	metric := func(label, value string) {
+		ui.Column(c).Gap(3).Shrink(0).Children(func() {
+			ui.Text(c, label).FontSize(textSmall).TextColor(p.secondary).SingleLine()
+			ui.Text(c, value).FontSize(15).FontWeight(bold).TextColor(p.label).SingleLine()
+		})
+	}
+	panel(c, p).Row().Padding(12, 16).Gap(24).AlignItems(ui.Center).Children(func() {
+		metric("今日流量", core.FormatBytes(d.snap.TodayTrafficBytes))
+		metric("累计流量", core.FormatBytes(d.snap.TotalTrafficBytes))
 		if d.snap.BlockedDomainCount > 0 {
-			mono(c, fmt.Sprintf("· 拦截旁路 %d", d.snap.BlockedDomainCount), 11.5, p.tertiary).Shrink(0)
+			metric("已拦截", fmt.Sprintf("%d 次", d.snap.BlockedDomainCount))
 		}
 		ui.Spacer(c)
-		if d.snap.UsingBackupIP {
-			badge(c, p, toneWarn, "备用节点容灾")
-		}
-		if d.snap.ExpiresAt != "" {
-			d.expiryBadge(c, p)
-		} else if d.snap.ChannelMode == core.ChannelUpstream && d.snap.AllowClaudeOnly {
-			badge(c, p, toneGood, "仅 Claude 域名放行")
-		}
+		d.expiryBadge(c, p)
 	})
 }
 
@@ -218,23 +236,23 @@ func (d *DesktopUI) expiryBadge(c *ui.Context, p palette) {
 	}
 	switch d.snap.ExpiryStatus {
 	case core.ExpiryStatusExpired:
-		badge(c, p, toneBad, "已到期: "+d.snap.ExpiresAt)
+		badge(c, p, toneBad, "已到期").Tooltip("到期日 " + d.snap.ExpiresAt)
 	case core.ExpiryStatusSoon:
+		text := fmt.Sprintf("%d 天后到期", d.snap.DaysRemaining)
 		if d.snap.DaysRemaining <= 0 {
-			badge(c, p, toneWarn, "今日到期: "+d.snap.ExpiresAt)
-		} else {
-			badge(c, p, toneWarn, fmt.Sprintf("到期: %s (%d天)", d.snap.ExpiresAt, d.snap.DaysRemaining))
+			text = "今天到期"
 		}
+		badge(c, p, toneWarn, text).Tooltip("到期日 " + d.snap.ExpiresAt)
 	default:
-		badge(c, p, toneNeutral, "到期: "+d.snap.ExpiresAt)
+		badge(c, p, toneNeutral, "有效期至 "+d.snap.ExpiresAt)
 	}
 }
 
 // ── 网络 Network ─────────────────────────────────────────────────────────────
 
 func (d *DesktopUI) networkPage(c *ui.Context, p palette) {
-	card(c, p, PortSVG, "Claude 连接通道", "CHANNEL", func() {
-		row(c, p, "通道来源", func() {
+	section(c, p, "连接通道", nil, func() {
+		row(c, p, "通道", func() {
 			if segmented(c, p, &d.channelSeg, "连接通道来源", "本地代理", "专属 IP") {
 				if d.channelSeg == 1 {
 					if !d.snap.UpstreamConfigured {
@@ -248,187 +266,158 @@ func (d *DesktopUI) networkPage(c *ui.Context, p palette) {
 			}
 		})
 		rowSeparator(c, p)
-
 		if d.channelSeg == 1 {
-			row(c, p, "专属静态节点", func() {
-				summary := d.snap.UpstreamSummary
-				if !d.snap.UpstreamConfigured || summary == "" {
-					summary = "尚未配置专属静态 IP"
-				}
-				ui.Text(c, summary).FontSize(12.5).TextColor(p.label).SingleLine().Shrink(1)
-				if button(c, p, buttonPrimary, ServerSVG, "配置专属 IP", d.busy).Clicked() {
-					d.openUpstreamEditor()
-				}
-			})
-			rowSeparator(c, p)
-			relayVal := "—"
-			if d.snap.RelayActive && d.snap.RelayPort > 0 {
-				relayVal = fmt.Sprintf("127.0.0.1:%d", d.snap.RelayPort)
-			}
-			kvRow(c, p, "本地隔离中转", relayVal, true, p.label)
-			rowSeparator(c, p)
-			row(c, p, "防冲突拨号状态", func() {
-				if d.snap.UsingBackupIP {
-					badge(c, p, toneWarn, "已自动切换备用 IP")
-				} else if d.snap.BackupConfigured {
-					badge(c, p, toneNeutral, "主备双节点就绪")
-				}
-				switch {
-				case !d.snap.UpstreamConfigured:
-					badge(c, p, toneWarn, "待配置专属 IP")
-				case d.snap.RelayActive && d.snap.LocalChainPort > 0:
-					badge(c, p, toneGood, fmt.Sprintf("已借道本地 :%d 穿墙 · 零冲突", d.snap.LocalChainPort))
-				case d.snap.RelayActive && d.snap.UpstreamDialMode == core.DialDirect:
-					badge(c, p, toneGood, "独立直连 · 不改系统代理")
-				case d.snap.RelayActive:
-					badge(c, p, toneGood, "零冲突隔离运行中")
-				default:
-					badge(c, p, toneNeutral, "未启动")
-				}
-			})
-			rowSeparator(c, p)
-			row(c, p, "仅允许 Claude 相关域名通过 (防跑流量)", func() {
-				if toggleSwitch(c, p, &d.allowClaudeOnlyOn, "仅允许 Claude 相关域名通过", d.busy).Changed() {
-					d.triggerPolicyToggle("allowClaudeOnly", d.allowClaudeOnlyOn)
-				}
-			})
-			rowSeparator(c, p)
-			trafficDesc := fmt.Sprintf("今日 %s / 累计 %s", core.FormatBytes(d.snap.TodayTrafficBytes), core.FormatBytes(d.snap.TotalTrafficBytes))
-			if d.snap.BlockedDomainCount > 0 {
-				trafficDesc += fmt.Sprintf(" · 阻断非白名单 %d 次", d.snap.BlockedDomainCount)
-			}
-			kvRow(c, p, "专属通道流量", trafficDesc, true, p.label)
-			if d.snap.ExpiresAt != "" || d.snap.SubscriptionURL != "" {
-				rowSeparator(c, p)
-				row(c, p, "套餐周期与远程订阅", func() {
-					d.expiryBadge(c, p)
-					if d.snap.SubscriptionURL != "" {
-						if button(c, p, buttonPlain, RefreshSVG, "刷新远程订阅", d.busy).Clicked() {
-							d.triggerRefreshSubscription()
-						}
-					}
-				})
-			}
-			return
-		}
-
-		// Local Proxy mode
-		row(c, p, "识别方式", func() {
-			if segmented(c, p, &d.portMode, "端口识别方式", "自动识别", "手动指定") && d.portMode == 0 {
-				d.triggerPortSave(0, true)
-			}
-		})
-		rowSeparator(c, p)
-		if d.portMode == 1 {
-			row(c, p, "手动端口", func() {
-				mono(c, "127.0.0.1:", 12.5, p.secondary)
-				field := ui.TextInput(c, &d.portInput).Width(80).Font(monoFont).FontSize(12.5).Padding(4, 9).Radius(6).
-					Background(p.fill).Border(1, p.cardEdge).Placeholder("7890").Label("本地代理端口")
-				if button(c, p, buttonPrimary, nil, "应用", d.busy).Clicked() || field.Submitted() {
-					if port, err := strconv.Atoi(strings.TrimSpace(d.portInput)); err == nil && port > 0 && port <= 65535 && !core.IsGuardRelayPort(port) {
-						d.triggerPortSave(port, false)
-					} else {
-						d.report(toneBad, "请填写有效端口号（1~65535，避开 17890~17899 内部中转段）")
-					}
-				}
-			})
+			d.upstreamRows(c, p)
 		} else {
-			value := "—"
-			if d.snap.ProxyPort > 0 {
-				value = fmt.Sprintf("127.0.0.1:%d", d.snap.ProxyPort)
-			}
-			kvRow(c, p, "当前通道", value, true, p.label)
+			d.localProxyRows(c, p)
 		}
-		rowSeparator(c, p)
-		row(c, p, "监听状态", func() {
-			switch {
-			case d.snap.ProxyPortOpen:
-				badge(c, p, toneGood, "监听中")
-			case d.snap.Enabled:
-				badge(c, p, toneWarn, "未监听 · 已阻断联网")
-			default:
-				badge(c, p, toneNeutral, "未监听")
-			}
-		})
-		rowSeparator(c, p)
-		row(c, p, "端口协议", func() {
-			switch core.ProxyProtocol(d.snap.ProxyProtocol) {
-			case core.ProtoMixed:
-				badge(c, p, toneGood, "HTTP + SOCKS5")
-			case core.ProtoHTTP:
-				badge(c, p, toneGood, "HTTP")
-			case core.ProtoSOCKS5:
-				badge(c, p, toneWarn, "仅 SOCKS5 · 终端 claude 需 HTTP 端口")
-			default:
-				badge(c, p, toneNeutral, "未识别")
-			}
-		})
 	})
 
-	card(c, p, GlobeSVG, "出口节点与进程环境", "EXIT & TIMEZONE", func() {
-		ip, region, latency := "—", "—", "—"
-		if d.snap.ExitReachable {
-			ip = d.snap.ExitIPMasked
-			region = fmt.Sprintf("%s (%s)", d.snap.ExitCountryName, d.snap.ExitCountry)
-			if d.snap.ExitLatencyMs > 0 {
-				latency = fmt.Sprintf("%d ms", d.snap.ExitLatencyMs)
-			}
-		}
-		kvRow(c, p, "出口 IP", ip, true, p.label)
-		rowSeparator(c, p)
-		kvRow(c, p, "国家 / 地区", region, false, p.label)
-		rowSeparator(c, p)
-		row(c, p, "节点属性与地区策略", func() {
-			if d.snap.ExitReachable && d.snap.ExitNodeLabel != "" {
-				nt := toneGood
-				if d.snap.ExitNodeType == "hosting" {
-					nt = toneNeutral
-				}
-				badge(c, p, nt, d.snap.ExitNodeLabel)
-			}
+	section(c, p, "出口", nil, func() {
+		row(c, p, "出口 IP", func() {
 			switch {
 			case !d.snap.ExitReachable:
-				badge(c, p, toneNeutral, "未探测")
-			case d.snap.ExitRestricted:
-				badge(c, p, toneBad, "受限高危地区")
+				valueText(c, p, "未探测", false, p.tertiary)
 			default:
-				badge(c, p, toneGood, "受支持地区")
+				valueText(c, p, fmt.Sprintf("%s · %s", d.snap.ExitCountryName, d.snap.ExitIPMasked), false, p.secondary)
+				if d.snap.ExitRestricted {
+					badge(c, p, toneBad, "受限地区")
+				} else if d.snap.ExitNodeLabel != "" {
+					nt := toneGood
+					if d.snap.ExitNodeType == "hosting" {
+						nt = toneNeutral
+					}
+					badge(c, p, nt, d.snap.ExitNodeLabel)
+				}
 			}
 		})
 		rowSeparator(c, p)
-		kvRow(c, p, "探测延迟", latency, true, p.label)
+		latency := "—"
+		if d.snap.ExitReachable && d.snap.ExitLatencyMs > 0 {
+			latency = fmt.Sprintf("%d ms", d.snap.ExitLatencyMs)
+		}
+		kvRow(c, p, "延迟", latency, false)
 		rowSeparator(c, p)
-		row(c, p, "进程虚拟时区 (仅 Claude)", func() {
-			btn := button(c, p, buttonPlain, ClockSVG, d.timezoneSummaryText(), d.busy)
-			if btn.Clicked() {
+		tun := "未启用"
+		if d.snap.TunActive && d.snap.TunInterface != "" {
+			tun = d.snap.TunInterface + " · 已接管默认路由"
+		}
+		kvRow(c, p, "虚拟网卡", tun, false)
+	})
+
+	section(c, p, "Claude 运行环境", nil, func() {
+		row(c, p, "虚拟时区", func() {
+			if button(c, p, buttonPlain, ClockSVG, d.timezoneSummaryText(), d.busy).Clicked() {
 				d.popTimezoneMenu()
 			}
 		})
 		rowSeparator(c, p)
-		row(c, p, "英文环境指纹对齐 (en_US)", func() {
-			if toggleSwitch(c, p, &d.localeOn, "英文环境指纹对齐", d.busy).Changed() {
+		row(c, p, "英文语言环境 (en_US)", func() {
+			if toggleSwitch(c, p, &d.localeOn, "英文语言环境", d.busy).Changed() {
 				d.triggerPolicyToggle("localeAlign", d.localeOn)
 			}
 		})
 	})
+}
 
-	card(c, p, ChipSVG, "虚拟网卡", "TUN", func() {
-		iface := "—"
-		if d.snap.TunInterface != "" {
-			iface = d.snap.TunInterface
+func (d *DesktopUI) upstreamRows(c *ui.Context, p palette) {
+	row(c, p, "专属节点", func() {
+		summary := d.snap.UpstreamSummary
+		if !d.snap.UpstreamConfigured || summary == "" {
+			summary = "尚未配置"
 		}
-		kvRow(c, p, "接口", iface, true, p.label)
+		valueText(c, p, summary, false, p.secondary)
+		if button(c, p, buttonPlain, nil, "配置", d.busy).Clicked() {
+			d.openUpstreamEditor()
+		}
+	})
+	rowSeparator(c, p)
+	row(c, p, "状态", func() {
+		tn, text := toneNeutral, "未启动"
+		switch {
+		case !d.snap.UpstreamConfigured:
+			tn, text = toneWarn, "待配置"
+		case d.snap.UsingBackupIP:
+			tn, text = toneWarn, "已切换备用节点"
+		case d.snap.RelayActive && d.snap.LocalChainPort > 0:
+			tn, text = toneGood, fmt.Sprintf("运行中 · 借道 :%d", d.snap.LocalChainPort)
+		case d.snap.RelayActive && d.snap.UpstreamDialMode == core.DialDirect:
+			tn, text = toneGood, "运行中 · 直连"
+		case d.snap.RelayActive:
+			tn, text = toneGood, "运行中"
+		}
+		if d.snap.BackupConfigured && !d.snap.UsingBackupIP {
+			text += " · 有备用"
+		}
+		b := badge(c, p, tn, text)
+		if d.snap.RelayActive && d.snap.RelayPort > 0 {
+			b.Tooltip(fmt.Sprintf("本地中转 127.0.0.1:%d", d.snap.RelayPort))
+		}
+	})
+	rowSeparator(c, p)
+	row(c, p, "只放行 Claude 域名", func() {
+		if toggleSwitch(c, p, &d.allowClaudeOnlyOn, "只放行 Claude 域名", d.busy).Changed() {
+			d.triggerPolicyToggle("allowClaudeOnly", d.allowClaudeOnlyOn)
+		}
+	})
+	if d.snap.ExpiresAt != "" || d.snap.SubscriptionURL != "" {
 		rowSeparator(c, p)
-		row(c, p, "默认路由", func() {
-			switch {
-			case d.snap.TunActive:
-				badge(c, p, toneGood, "已接管")
-			case d.snap.ProxyPortOpen:
-				badge(c, p, toneNeutral, "仅本地代理端口")
-			default:
-				badge(c, p, toneNeutral, "未激活")
+		row(c, p, "套餐", func() {
+			d.expiryBadge(c, p)
+			if d.snap.SubscriptionURL != "" {
+				if button(c, p, buttonPlain, RefreshSVG, "更新订阅", d.busy).Clicked() {
+					d.triggerRefreshSubscription()
+				}
 			}
 		})
+	}
+}
+
+func (d *DesktopUI) localProxyRows(c *ui.Context, p palette) {
+	row(c, p, "端口识别", func() {
+		if segmented(c, p, &d.portMode, "端口识别方式", "自动", "手动") && d.portMode == 0 {
+			d.triggerPortSave(0, true)
+		}
+	})
+	rowSeparator(c, p)
+	if d.portMode == 1 {
+		row(c, p, "端口", func() {
+			tabular(c, "127.0.0.1 :", textBody, p.secondary)
+			in := field(c, p, &d.portInput, "7890", "本地代理端口", true).Width(84)
+			if button(c, p, buttonPrimary, nil, "应用", d.busy).Clicked() || in.Submitted() {
+				if port, err := strconv.Atoi(strings.TrimSpace(d.portInput)); err == nil && port > 0 && port <= 65535 && !core.IsGuardRelayPort(port) {
+					d.triggerPortSave(port, false)
+				} else {
+					d.report(toneBad, "端口无效：请填写 1–65535，并避开 17890–17899")
+				}
+			}
+		})
+	} else {
+		value := "—"
+		if d.snap.ProxyPort > 0 {
+			value = fmt.Sprintf("127.0.0.1:%d", d.snap.ProxyPort)
+		}
+		kvRow(c, p, "端口", value, true)
+	}
+	rowSeparator(c, p)
+	row(c, p, "状态", func() {
+		proto := ""
+		switch core.ProxyProtocol(d.snap.ProxyProtocol) {
+		case core.ProtoMixed:
+			proto = " · HTTP + SOCKS5"
+		case core.ProtoHTTP:
+			proto = " · HTTP"
+		}
+		switch {
+		case d.snap.ProxyPortOpen && core.ProxyProtocol(d.snap.ProxyProtocol) == core.ProtoSOCKS5:
+			badge(c, p, toneWarn, "仅 SOCKS5").Tooltip("终端 claude 需要 HTTP 或混合端口")
+		case d.snap.ProxyPortOpen:
+			badge(c, p, toneGood, "监听中"+proto)
+		case d.snap.Enabled:
+			badge(c, p, toneWarn, "未监听 · 已阻断联网")
+		default:
+			badge(c, p, toneNeutral, "未监听")
+		}
 	})
 }
 
@@ -437,188 +426,243 @@ func (d *DesktopUI) networkPage(c *ui.Context, p palette) {
 func profileTimezoneText(mode string) string {
 	m := strings.TrimSpace(mode)
 	if m == "" || m == core.TimezoneAuto {
-		return "自动跟随节点"
+		return "时区跟随节点"
 	}
 	if m == core.TimezoneSystem {
-		return "系统默认"
+		return "系统时区"
 	}
 	return m
 }
 
 func (d *DesktopUI) profilesPage(c *ui.Context, p palette) {
-	card(c, p, NavProfilesSVG, "独立账号分身", fmt.Sprintf("%d PROFILES", len(d.profiles)), func() {
-		if len(d.profiles) == 0 {
-			action(c, p, "尚未创建独立账号分身", "每个分身使用独立数据目录与专属出口，支持主力号与工作号并行在线", func() {
-				if button(c, p, buttonPrimary, PlusSVG, "新建分身", d.busy).Clicked() {
-					d.openProfileCreator()
-				}
-			})
-			return
-		}
+	if len(d.profiles) == 0 {
+		panel(c, p).Padding(36, 24).Gap(10).AlignItems(ui.Center).Children(func() {
+			glyphTile(c, p, "prof-empty", NavProfilesSVG, nil, 48, 12, 24)
+			ui.Text(c, "还没有分身").FontSize(15).FontWeight(bold).TextColor(p.label).Margin(6, 0, 0, 0)
+			ui.Text(c, "每个分身有独立的登录状态、出口 IP 和时区").FontSize(13).TextColor(p.secondary)
+			if button(c, p, buttonPrimary, PlusSVG, "新建分身", d.busy).Margin(8, 0, 0, 0).Clicked() {
+				d.openProfileCreator()
+			}
+		})
+		return
+	}
+	panel(c, p).Children(func() {
 		for i, prof := range d.profiles {
 			if i > 0 {
 				rowSeparator(c, p)
 			}
 			item := prof
-			ui.Column(c).Key("prof-row-"+item.ID).Padding(12, 14).Gap(8).Children(func() {
-				ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-					glyphTile(c, p, "prof-tile-"+item.ID, AppSVG, nil, 32, 8, 16)
-					ui.Column(c).Grow(1).Shrink(1).Gap(2).Children(func() {
-						ui.Text(c, item.Name).FontSize(13.5).FontWeight(semibold).TextColor(p.label).SingleLine()
-						dirMeta := "隔离目录: profiles/" + item.ID
-						if item.LastUsedAt != "" {
-							dirMeta += " · 最近启动 " + item.LastUsedAt
-						}
-						mono(c, dirMeta, 11, p.tertiary).Shrink(1)
-					})
-					ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-						if button(c, p, buttonGhost, nil, "编辑", d.busy).Clicked() {
-							d.openProfileEditor(item)
-						}
-						if button(c, p, buttonDanger, TrashSVG, "删除", d.busy).Clicked() {
-							d.triggerDeleteProfile(item.ID)
-						}
-						if button(c, p, buttonPrimary, LaunchSVG, "启动独立 Claude", d.busy).Clicked() {
-							d.triggerLaunchProfile(item.ID)
-						}
-					})
+			ui.Row(c).Key("prof-row-"+item.ID).Padding(12, rowPadX).Gap(12).AlignItems(ui.Center).Children(func() {
+				avatar(c, p, item.Name)
+				ui.Column(c).Grow(1).Shrink(1).Gap(3).Children(func() {
+					ui.Text(c, item.Name).FontSize(14).FontWeight(bold).TextColor(p.label).SingleLine()
+					meta := item.ChannelSummary() + " · " + profileTimezoneText(item.TimezoneMode)
+					ui.Text(c, meta).FontSize(textSmall).TextColor(p.secondary).SingleLine().Shrink(1).Tooltip(meta)
 				})
-				ui.Row(c).Padding(0, 0, 0, 42).Gap(8).AlignItems(ui.Center).Children(func() {
-					chanTone := toneNeutral
-					if item.ChannelMode == core.ProfileChannelUpstream && item.Upstream.IsValid() {
-						chanTone = toneGood
-					}
-					badge(c, p, chanTone, item.ChannelSummary())
-					badge(c, p, toneNeutral, "时区 · "+profileTimezoneText(item.TimezoneMode))
-				})
+				if iconButton(c, p, EditSVG, "编辑", false, d.busy).Clicked() {
+					d.openProfileEditor(item)
+				}
+				if iconButton(c, p, TrashSVG, "删除", true, d.busy).Clicked() {
+					d.deleteTarget = item
+					d.confirmDelete = true
+				}
+				if button(c, p, buttonPrimary, LaunchSVG, "启动", d.busy).Clicked() {
+					d.triggerLaunchProfile(item.ID)
+				}
 			})
 		}
 	})
+}
 
-	card(c, p, LockSVG, "环境隔离规格", "ISOLATION", func() {
-		mechanism(c, p, "iso-storage", FolderSVG, "独立会话与本地存储目录", "每个分身挂载独立 user-data 目录，Cookie、登录态与缓存物理隔离，避免多账号本地指纹交叉")
-		rowSeparator(c, p)
-		mechanism(c, p, "iso-net", GlobeSVG, "独立出口 IP 与时区对齐", "支持跟随主防护通道，或为单个分身单独绑定静态住宅 IP / cg1:// 激活码及虚拟时区")
+// avatar is a round initial for a profile.
+func avatar(c *ui.Context, p palette, name string) {
+	initial := "?"
+	if r := []rune(strings.TrimSpace(name)); len(r) > 0 {
+		initial = strings.ToUpper(string(r[0]))
+	}
+	ui.Box(c).Size(36, 36).Radius(18).Shrink(0).Center().Background(p.accent.Alpha(0.14)).Children(func() {
+		ui.Text(c, initial).FontSize(15).FontWeight(bold).TextColor(p.accent).SingleLine()
 	})
 }
 
 // ── 防护 Guard ───────────────────────────────────────────────────────────────
 
 func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
-	card(c, p, NavGuardSVG, "防护引擎", "ENGINE", func() {
+	section(c, p, "防护引擎", nil, func() {
 		row(c, p, "防直连保护", func() {
 			if toggleSwitch(c, p, &d.switchOn, "防直连保护", d.busy).Changed() {
 				d.triggerToggle(d.switchOn)
 			}
 		})
 		rowSeparator(c, p)
-		row(c, p, "急停守护进程", func() {
+		row(c, p, "急停守护", func() {
+			tn, text := toneNeutral, "未运行"
 			if d.snap.WatchdogActive {
-				badge(c, p, toneGood, "运行中")
-			} else {
-				badge(c, p, toneNeutral, "未运行")
+				tn, text = toneGood, "运行中"
+			}
+			b := badge(c, p, tn, text)
+			if d.snap.KernelLockMode != "" {
+				b.Tooltip(d.snap.KernelLockMode)
 			}
 		})
 		rowSeparator(c, p)
-		row(c, p, "开机静默启动并驻留托盘", func() {
+		row(c, p, "开机自动启动", func() {
 			if toggleSwitch(c, p, &d.autoStartOn, "开机自动启动", d.busy).Changed() {
 				d.triggerPolicyToggle("autoStart", d.autoStartOn)
 			}
 		})
-		rowSeparator(c, p)
-		lock := d.snap.KernelLockMode
-		if lock == "" {
-			lock = "—"
-		}
-		stackRow(c, p, "内核锁模式", lock)
 	})
 
-	card(c, p, PromptSVG, "终端与编辑器 · Claude Code", "CLI & IDE", func() {
-		path := d.snap.ClaudeCLIPath
-		if path == "" {
-			path = "未检测到 claude 命令"
-		}
-		kvRow(c, p, "可执行文件", path, d.snap.ClaudeCLIPath != "", p.label)
-		rowSeparator(c, p)
-		row(c, p, "终端接管状态", func() {
+	section(c, p, "终端与编辑器", nil, func() {
+		row(c, p, "终端 claude", func() {
+			if d.snap.ClaudeCLIPath != "" {
+				valueText(c, p, d.snap.ClaudeCLIPath, true, p.tertiary).Tooltip(d.snap.ClaudeCLIPath)
+			}
 			switch {
 			case d.snap.ClaudeCLIPath == "":
 				badge(c, p, toneNeutral, "未安装")
 			case d.snap.Enabled:
-				badge(c, p, toneGood, "已挂载防直连沙盒")
+				badge(c, p, toneGood, "已保护")
 			default:
-				badge(c, p, toneNeutral, "当前直通")
+				badge(c, p, toneNeutral, "直连")
 			}
 		})
 		rowSeparator(c, p)
-		row(c, p, "保护 VS Code / Cursor / Windsurf 插件", func() {
-			if toggleSwitch(c, p, &d.ideProtectOn, "保护编辑器 Claude Code 插件", d.busy).Changed() {
+		row(c, p, "编辑器插件", func() {
+			if len(d.snap.ProtectedIDEs) > 0 && d.ideProtectOn {
+				valueText(c, p, strings.Join(d.snap.ProtectedIDEs, "、"), false, p.secondary)
+			}
+			if toggleSwitch(c, p, &d.ideProtectOn, "保护编辑器中的 Claude Code 插件", d.busy).
+				Tooltip("VS Code / Cursor / Windsurf").Changed() {
 				d.triggerPolicyToggle("protectIDE", d.ideProtectOn)
 			}
 		})
-		if len(d.snap.ProtectedIDEs) > 0 {
-			rowSeparator(c, p)
-			kvRow(c, p, "已绑定编辑器", strings.Join(d.snap.ProtectedIDEs, ", "), false, p.secondary)
-		}
 	})
 
-	card(c, p, AppSVG, "桌面端 · Claude", "DESKTOP", func() {
-		path := d.snap.ClaudeAppPath
-		if path == "" {
-			path = "未安装"
-		}
-		kvRow(c, p, "安装位置", path, d.snap.ClaudeAppPath != "", p.label)
-		rowSeparator(c, p)
-		row(c, p, "运行状态", func() {
+	section(c, p, "Claude 桌面端", nil, func() {
+		row(c, p, "状态", func() {
+			var b ui.Element
 			switch {
 			case d.snap.ClaudeAppFrozen:
-				badge(c, p, toneBad, "已急停冻结")
+				b = badge(c, p, toneBad, "已急停冻结")
 			case d.snap.ClaudeAppRunning:
-				badge(c, p, toneGood, "运行中")
+				b = badge(c, p, toneGood, "运行中")
 			case d.snap.ClaudeAppInstalled:
-				badge(c, p, toneNeutral, "未运行")
+				b = badge(c, p, toneNeutral, "未运行")
 			default:
-				badge(c, p, toneNeutral, "未安装")
+				b = badge(c, p, toneNeutral, "未安装")
+			}
+			if d.snap.ClaudeAppPath != "" {
+				b.Tooltip(d.snap.ClaudeAppPath)
 			}
 		})
 		rowSeparator(c, p)
-		row(c, p, "Dock / 桌面裸开自动安全接管", func() {
-			if toggleSwitch(c, p, &d.guardDeskOn, "桌面端裸开自动接管", d.busy).Changed() {
+		row(c, p, "接管直接打开", func() {
+			if toggleSwitch(c, p, &d.guardDeskOn, "接管从 Dock 或桌面直接打开的 Claude", d.busy).
+				Tooltip("从 Dock 或桌面直接打开 Claude 时自动加上保护").Changed() {
 				d.triggerPolicyToggle("guardDesktop", d.guardDeskOn)
 			}
-		})
-	})
-
-	leakDesc := "终端与编辑器插件由 Seatbelt 沙盒锁死本地通道；断梯或误切香港等受限节点瞬间 SIGSTOP 冻结桌面端，恢复后自动唤醒"
-	if runtime.GOOS == "windows" {
-		leakDesc = "claude.cmd 与编辑器包装器锁定代理；断网或切受限节点瞬间挂起桌面端，管理员模式追加 WFP 动态内核规则"
-	}
-	card(c, p, ScanSVG, "防护机制", "HOW IT WORKS", func() {
-		mechanism(c, p, "m1", ServerSVG, "仅接管 Claude · 零冲突专属中转", "内置本地回环中转可单独为 Claude 接入静态住宅 IP，不改动系统代理，与本地梯子并存无冲突")
-		rowSeparator(c, p)
-		mechanism(c, p, "m2", KillSVG, "启动拦截与中途急停", leakDesc)
-		rowSeparator(c, p)
-		mechanism(c, p, "m3", RestoreSVG, "随时开关 · 无痕还原", "关闭保护即恢复直通；「系统」页可一键清除垫片、编辑器包装器与本地配置")
-	})
-}
-
-func mechanism(c *ui.Context, p palette, key string, icon *ui.SVG, title, desc string) {
-	ui.Row(c).Padding(12, 14).Gap(12).AlignItems(ui.Start).Children(func() {
-		glyphTile(c, p, key, icon, nil, 30, 7, 16)
-		ui.Column(c).Grow(1).Shrink(1).Gap(3).Children(func() {
-			ui.Text(c, title).FontSize(13).FontWeight(500).TextColor(p.label).SingleLine()
-			ui.Text(c, desc).FontSize(12).LineHeight(1.45).TextColor(p.secondary)
 		})
 	})
 }
 
 // ── 诊断 Diagnostics ─────────────────────────────────────────────────────────
 
-func (d *DesktopUI) diagnosticsPage(c *ui.Context, p palette) {
-	d.terminal(c, p)
+// checkItem is one line of the self-test checklist.
+type checkItem struct {
+	name, result, detail string
+	tone                 tone
+}
 
-	cardX(c, p, LogSVG, "事件日志", func() {
-		eyebrow(c, fmt.Sprintf("%d EVENTS", len(d.events)), p.tertiary)
+func (d *DesktopUI) checkItems() []checkItem {
+	res := d.lastTest
+	if res == nil {
+		return nil
+	}
+	var items []checkItem
+
+	v4 := checkItem{name: "IPv4 直连阻断", detail: res.DirectDetail}
+	switch {
+	case !res.DirectVerified:
+		v4.result, v4.tone = "未验证", toneWarn
+	case res.DirectLeakBlocked:
+		v4.result, v4.tone = "通过", toneGood
+	default:
+		v4.result, v4.tone = "失败", toneBad
+	}
+	items = append(items, v4)
+
+	if res.IPv6Detail != "" {
+		v6 := checkItem{name: "IPv6 直连阻断", detail: res.IPv6Detail}
+		switch {
+		case !res.IPv6Verified:
+			v6.result, v6.tone = "未验证", toneWarn
+		case res.IPv6LeakBlocked:
+			v6.result, v6.tone = "通过", toneGood
+		default:
+			v6.result, v6.tone = "失败", toneBad
+		}
+		items = append(items, v6)
+	}
+
+	exit := checkItem{name: "代理出口", detail: res.ProxyDetail, result: "异常", tone: toneWarn}
+	switch {
+	case res.ProxyPassOK:
+		exit.result, exit.tone = "通过", toneGood
+	case res.ExitRestricted:
+		exit.result, exit.tone = "受限地区", toneBad
+	}
+	items = append(items, exit)
+
+	if res.RouteDetail != "" {
+		route := checkItem{name: "分流一致性", detail: res.RouteDetail, result: "通过", tone: toneGood}
+		switch {
+		case !res.RouteConsistent:
+			route.result, route.tone = "不一致", toneBad
+		case !res.ProxyPassOK:
+			route.result, route.tone = "待确认", toneWarn
+		}
+		items = append(items, route)
+	}
+
+	switch {
+	case res.Purity != nil && res.Purity.Checked:
+		pur := checkItem{name: "IP 纯净度", result: fmt.Sprintf("%s · %d 分", res.Purity.Grade, res.Purity.Score), detail: res.Purity.Summary}
+		if res.Purity.NativeDetail != "" {
+			pur.detail = fmt.Sprintf("%s · 延迟 %d ms / 抖动 %d ms", res.Purity.NativeDetail, res.Purity.LatencyMs, res.Purity.JitterMs)
+		}
+		switch {
+		case res.Purity.Score >= 75:
+			pur.tone = toneGood
+		case res.Purity.Score >= 50:
+			pur.tone = toneWarn
+		default:
+			pur.tone = toneBad
+		}
+		items = append(items, pur)
+	case res.Purity != nil:
+		detail := res.Purity.Summary
+		if detail == "" {
+			detail = "未完成纯净度探测"
+		}
+		items = append(items, checkItem{name: "IP 纯净度", result: "已跳过", detail: detail, tone: toneWarn})
+	case !res.ProxyPassOK:
+		items = append(items, checkItem{name: "IP 纯净度", result: "已跳过", detail: "代理出口未就绪，跳过纯净度评估", tone: toneWarn})
+	}
+	return items
+}
+
+func (d *DesktopUI) diagnosticsPage(c *ui.Context, p palette) {
+	items := d.checkItems()
+	panel(c, p).Children(func() {
+		d.checkSummary(c, p, items)
+		for _, it := range items {
+			rowSeparator(c, p)
+			checkRow(c, p, it)
+		}
+	})
+
+	section(c, p, "事件日志", func() {
 		if len(d.events) > 0 {
 			if button(c, p, buttonGhost, nil, "清空", d.busy).Clicked() {
 				d.clearAllLogs()
@@ -638,174 +682,84 @@ func (d *DesktopUI) diagnosticsPage(c *ui.Context, p palette) {
 	})
 }
 
-func (d *DesktopUI) terminal(c *ui.Context, p palette) {
-	prompt := ui.Hex("#3ee6c4")
-	ui.Column(c).Radius(10).Background(p.termBg).Border(1, p.termEdge).Clip().Children(func() {
-		ui.Row(c).Padding(9, 12).Gap(10).AlignItems(ui.Center).Background(ui.RGBA(255, 255, 255, 0.03)).Children(func() {
-			ui.Row(c).Gap(6).Children(func() {
-				for _, col := range []string{"#ff5f57", "#febc2e", "#28c840"} {
-					ui.Box(c).Size(9, 9).Radius(5).Background(ui.Hex(col).Alpha(0.85))
-				}
+// checkSummary heads the checklist with the overall verdict.
+func (d *DesktopUI) checkSummary(c *ui.Context, p palette, items []checkItem) {
+	ui.Row(c).Padding(16, rowPadX).Gap(14).AlignItems(ui.Center).Children(func() {
+		switch {
+		case d.testing:
+			ui.Box(c).Size(44, 44).Radius(12).Background(p.fill).Center().Shrink(0).Children(func() {
+				ui.Spinner(c).Size(20, 20).TextColor(p.accent)
 			})
-			mono(c, "zsh — claude-guard test", 11, p.termDim).Grow(1).TextAlign(ui.Center)
-			stamp := "never run"
-			if d.lastTestAt != "" {
-				stamp = "last run " + d.lastTestAt
+			ui.Column(c).Grow(1).Gap(3).Children(func() {
+				ui.Text(c, "正在自检…").FontSize(15).FontWeight(bold).TextColor(p.label)
+				ui.Text(c, "约需 2–10 秒").FontSize(13).TextColor(p.secondary)
+			})
+		case len(items) == 0:
+			glyphTile(c, p, "diag-tile", ScanSVG, nil, 44, 12, 22)
+			ui.Column(c).Grow(1).Gap(3).Children(func() {
+				ui.Text(c, "尚未自检").FontSize(15).FontWeight(bold).TextColor(p.label)
+				ui.Text(c, "检查直连是否被阻断、出口是否合规、IP 是否纯净").FontSize(13).TextColor(p.secondary).MaxLines(2)
+			})
+		default:
+			passed, worst := 0, toneGood
+			for _, it := range items {
+				if it.tone == toneGood {
+					passed++
+				}
+				worst = max(worst, it.tone)
 			}
-			mono(c, stamp, 10.5, p.termDim)
-		})
-		ui.Box(c).Height(1).Background(p.termEdge)
-
-		ui.Column(c).Padding(12, 14, 14, 14).Gap(5).Children(func() {
-			line := func(parts ...termSpan) {
-				spans := make([]ui.Span, len(parts))
-				for i, s := range parts {
-					spans[i] = ui.Span{Text: s.text, Color: s.color}
-				}
-				ui.RichText(c, spans...).Font(monoFont).FontSize(12).LineHeight(1.5).PreserveSpaces()
+			base, _ := p.tint(worst)
+			icon := map[tone]*ui.SVG{toneGood: PassSVG, toneWarn: WarnSVG, toneBad: FailSVG}[worst]
+			title := "全部通过"
+			if worst != toneGood {
+				title = fmt.Sprintf("%d 项需要注意", len(items)-passed)
 			}
-			line(termSpan{"$ ", prompt}, termSpan{"claude-guard test --leak-drill", p.termText})
-
-			switch {
-			case d.testing:
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Spinner(c).Size(12, 12).TextColor(prompt)
-					mono(c, "running 5-point anti-leak & purity check…", 12, p.termDim)
-				})
-			case d.lastTest == nil:
-				line(termSpan{"# 实测 IPv4/IPv6 裸连内核阻断、出口节点属性、分流路由与 IP 纯净度评级", p.termDim})
-				line(termSpan{"# 点击右上角「运行自检」开始，或点击「复制脱敏诊断单」导出客服摘要", p.termDim})
-			default:
-				res := d.lastTest
-				v4Tone, v6Tone, proxyTone, routeTone := toneBad, toneBad, toneWarn, toneGood
-				switch {
-				case !res.DirectVerified:
-					v4Tone = toneWarn
-				case res.DirectLeakBlocked:
-					v4Tone = toneGood
+			glyphTile(c, p, "diag-tile", icon, &base, 44, 12, 22)
+			ui.Column(c).Grow(1).Gap(3).Children(func() {
+				ui.Text(c, title).FontSize(15).FontWeight(bold).TextColor(p.label)
+				sub := fmt.Sprintf("%d / %d 项通过", passed, len(items))
+				if d.lastTestAt != "" {
+					sub += fmt.Sprintf(" · %s · 用时 %.1f 秒", d.lastTestAt, d.lastTestDuration.Seconds())
 				}
-				switch {
-				case !res.IPv6Verified:
-					v6Tone = toneWarn
-				case res.IPv6LeakBlocked:
-					v6Tone = toneGood
-				}
-				switch {
-				case res.ProxyPassOK:
-					proxyTone = toneGood
-				case res.ExitRestricted:
-					proxyTone = toneBad
-				}
-				if !res.RouteConsistent {
-					routeTone = toneBad
-				} else if !res.ProxyPassOK {
-					routeTone = toneWarn
-				}
-
-				status := func(tn tone, verified bool) string {
-					if !verified {
-						return "UNVERIFIED"
-					}
-					return map[tone]string{toneGood: "PASS", toneWarn: "WARN", toneBad: "FAIL"}[tn]
-				}
-				check := func(n int, name, label string, tn tone, detail string) {
-					if detail == "" {
-						return
-					}
-					line(termSpan{fmt.Sprintf("[%d/5] ", n), p.termDim}, termSpan{name, p.termText},
-						termSpan{" ········ ", p.termDim}, termSpan{label, termTint(tn)})
-					line(termSpan{"      ↳ ", p.termDim}, termSpan{detail, p.termDim})
-				}
-				check(1, "direct-ipv4", status(v4Tone, res.DirectVerified), v4Tone, res.DirectDetail)
-				if res.IPv6Detail != "" {
-					check(2, "direct-ipv6", status(v6Tone, res.IPv6Verified), v6Tone, res.IPv6Detail)
-				}
-				check(3, "proxy-exit ", status(proxyTone, true), proxyTone, res.ProxyDetail)
-				if res.RouteDetail != "" {
-					check(4, "split-route", status(routeTone, true), routeTone, res.RouteDetail)
-				}
-
-				checks := []tone{v4Tone, proxyTone}
-				if res.IPv6Detail != "" {
-					checks = append(checks, v6Tone)
-				}
-				if res.RouteDetail != "" {
-					checks = append(checks, routeTone)
-				}
-				if res.Purity != nil {
-					purityTone := toneWarn
-					purityLabel := "SKIP"
-					purityDetail := res.Purity.Summary
-					if res.Purity.Checked {
-						switch {
-						case res.Purity.Score >= 75:
-							purityTone = toneGood
-						case res.Purity.Score >= 50:
-							purityTone = toneWarn
-						default:
-							purityTone = toneBad
-						}
-						purityLabel = fmt.Sprintf("%s (%d/100)", res.Purity.Grade, res.Purity.Score)
-						if res.Purity.NativeDetail != "" {
-							purityDetail = fmt.Sprintf("%s · 延迟 %dms / 抖动 %dms", res.Purity.NativeDetail, res.Purity.LatencyMs, res.Purity.JitterMs)
-						}
-					}
-					if purityDetail == "" {
-						purityDetail = "未完成节点纯净度探测"
-					}
-					check(5, "ip-purity  ", purityLabel, purityTone, purityDetail)
-					checks = append(checks, purityTone)
-				} else if !res.ProxyPassOK {
-					check(5, "ip-purity  ", "SKIP", toneWarn, "代理出口未就绪或位于受限区，跳过纯净度评估")
-				}
-
-				passed, worst := 0, toneGood
-				for _, tn := range checks {
-					if tn == toneGood {
-						passed++
-					}
-					if tn > worst {
-						worst = tn
-					}
-				}
-				sum := map[tone]string{toneGood: "✓", toneWarn: "!", toneBad: "✗"}[worst]
-				line(termSpan{fmt.Sprintf("%s %d/%d checks passed · %.2fs", sum, passed, len(checks), d.lastTestDuration.Seconds()), termTint(worst)})
-			}
-			if !d.testing {
-				ui.Box(c).Size(7, 14).Background(prompt.Alpha(0.85)).Margin(2, 0, 0, 0)
-			}
-		})
+				ui.Text(c, sub).FontSize(13).TextColor(p.secondary).SingleLine()
+			})
+		}
 	})
 }
 
-type termSpan struct {
-	text  string
-	color ui.Color
+// checkRow shows a check's verdict; the detail line appears only where it
+// needs attention, and shows on hover otherwise.
+func checkRow(c *ui.Context, p palette, it checkItem) {
+	base, fg := p.tint(it.tone)
+	icon := map[tone]*ui.SVG{toneGood: PassSVG, toneWarn: WarnSVG, toneBad: FailSVG}[it.tone]
+	showDetail := it.tone != toneGood && it.detail != ""
+	r := ui.Row(c).MinHeight(46).Padding(12, rowPadX).Gap(12).AlignItems(ui.Center)
+	if showDetail {
+		r.AlignItems(ui.Start)
+	} else if it.detail != "" {
+		r.Tooltip(it.detail)
+	}
+	r.Children(func() {
+		ui.Icon(c, icon).FontSize(17).TextColor(base).Shrink(0).Margin(1, 0, 0, 0)
+		ui.Column(c).Grow(1).Shrink(1).Gap(3).Children(func() {
+			ui.Text(c, it.name).FontSize(textBody).TextColor(p.label).SingleLine()
+			if showDetail {
+				ui.Text(c, it.detail).FontSize(textSmall).LineHeight(1.4).TextColor(p.secondary).MaxLines(2)
+			}
+		})
+		ui.Text(c, it.result).FontSize(13).FontWeight(medium).TextColor(fg).SingleLine().Shrink(0)
+	})
 }
 
 // ── 系统 System ──────────────────────────────────────────────────────────────
 
 func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
-	card(c, p, AboutSVG, "关于", "ABOUT", func() {
-		kvRow(c, p, "版本", "v"+core.Version, true, p.label)
+	section(c, p, "关于", nil, func() {
+		kvRow(c, p, "版本", "v"+core.Version, false)
 		rowSeparator(c, p)
-		kvRow(c, p, "平台", runtime.GOOS+"/"+runtime.GOARCH, true, p.label)
+		kvRow(c, p, "平台", runtime.GOOS+" / "+runtime.GOARCH, false)
 		rowSeparator(c, p)
-		kvRow(c, p, "配置目录", core.HomeDir(), true, p.label)
-		rowSeparator(c, p)
-		tzLabel := d.snap.EffectiveTimezone
-		if tzLabel == "" {
-			tzLabel = "系统默认"
-		}
-		kvRow(c, p, "生效虚拟时区", tzLabel, true, p.label)
-		rowSeparator(c, p)
-		row(c, p, "受限地区拦截", func() {
-			if d.cfg.BlockRestrictedRegions {
-				badge(c, p, toneGood, "已开启")
-			} else {
-				badge(c, p, toneNeutral, "已关闭")
-			}
-		})
+		kvRow(c, p, "配置目录", core.HomeDir(), true)
 	})
 
 	codes := make([]string, 0, len(core.RestrictedRegions))
@@ -813,40 +767,37 @@ func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 		codes = append(codes, cc)
 	}
 	sort.Strings(codes)
-	card(c, p, FlagSVG, "受限地区清单", fmt.Sprintf("%d REGIONS", len(codes)), func() {
-		ui.Row(c).Wrap().Gap(6).Padding(12, 14).Children(func() {
+	section(c, p, "受限地区", nil, func() {
+		row(c, p, "出口落在以下地区时阻止联网", func() {
+			if d.cfg.BlockRestrictedRegions {
+				badge(c, p, toneGood, "已开启")
+			} else {
+				badge(c, p, toneNeutral, "已关闭")
+			}
+		})
+		rowSeparator(c, p)
+		ui.Row(c).Wrap().Gap(8).Padding(12, rowPadX, 14, rowPadX).Children(func() {
 			for _, cc := range codes {
-				ui.Row(c).Gap(6).Padding(3, 8).Radius(6).Background(p.fill).Border(1, p.cardEdge).AlignItems(ui.Center).Children(func() {
-					mono(c, cc, 11, p.redText).FontWeight(600)
-					ui.Text(c, core.RestrictedRegions[cc]).FontSize(12).TextColor(p.label).SingleLine()
+				ui.Row(c).Padding(4, 10).Radius(999).Background(p.fill).Tooltip(cc).Children(func() {
+					ui.Text(c, core.RestrictedRegions[cc]).FontSize(13).TextColor(p.label).SingleLine()
 				})
 			}
 		})
 	})
 
-	card(c, p, TrashSVG, "维护", "DANGER ZONE", func() {
-		action(c, p, "还原并卸载", "关闭保护、移除终端与编辑器包装器、取消开机自启并清空本地配置", func() {
-			if button(c, p, buttonDanger, TrashSVG, "还原并卸载", d.busy).Clicked() {
+	section(c, p, "维护", nil, func() {
+		row(c, p, "还原所有设置并卸载组件", func() {
+			if button(c, p, buttonDanger, TrashSVG, "还原", d.busy).Clicked() {
 				d.confirmUninstall = true
 			}
 		})
 		rowSeparator(c, p)
-		action(c, p, "退出 Claude Guard", "关闭托盘常驻进程，内核规则与急停守护随之释放", func() {
+		row(c, p, "退出 Claude Guard", func() {
 			if button(c, p, buttonPlain, PowerSVG, "退出", false).Clicked() {
 				d.quitting = true
 				mygo.App.Quit()
 			}
 		})
-	})
-}
-
-func action(c *ui.Context, p palette, title, desc string, trailing func()) {
-	ui.Row(c).Padding(12, 14).Gap(12).AlignItems(ui.Center).Children(func() {
-		ui.Column(c).Grow(1).Shrink(1).Gap(3).Children(func() {
-			ui.Text(c, title).FontSize(13).FontWeight(500).TextColor(p.label).SingleLine()
-			ui.Text(c, desc).FontSize(12).TextColor(p.secondary)
-		})
-		trailing()
 	})
 }
 
@@ -878,7 +829,7 @@ func (d *DesktopUI) handleQuickPasteInput() {
 		if payload.ExpiresAt != "" {
 			expNote = " · 到期 " + payload.ExpiresAt
 		}
-		d.modalFeedback = "✓ 已识别加密激活码：" + payload.Upstream.MaskedSummary() + expNote
+		d.modalFeedback = "已识别激活码：" + payload.Upstream.MaskedSummary() + expNote
 		d.modalLevel = 1
 		return
 	}
@@ -889,136 +840,136 @@ func (d *DesktopUI) handleQuickPasteInput() {
 		return
 	}
 	d.applyParsedUpstream(u)
-	d.modalFeedback = fmt.Sprintf("✓ 已识别节点 %s:%d", u.Host, u.Port)
+	d.modalFeedback = fmt.Sprintf("已识别节点 %s:%d", u.Host, u.Port)
 	d.modalLevel = 1
 }
 
-func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
-	ui.DialogBase(c, &d.showUpstreamModal, func(backdrop, panel ui.Element) {
-		backdrop.Background(ui.RGBA(0, 0, 0, 0.48))
-		panel.Width(496).Padding(16, 18).Gap(9).Radius(12).Background(p.card).Border(1, p.cardEdge)
-		if !p.dark {
-			panel.Shadow(0, 14, 34, 0, ui.RGBA(0, 0, 0, 0.18))
+// dialogPanel styles a modal panel and builds its title row with a close button.
+func dialogPanel(c *ui.Context, p palette, backdrop, pnl ui.Element, width float32, title string, open *bool) {
+	backdrop.Background(ui.RGBA(0, 0, 0, 0.42))
+	pnl.Width(width).Padding(18, 20, 20, 20).Gap(14).Radius(14).Background(p.card).Border(1, p.cardEdge)
+	if !p.dark {
+		pnl.Shadow(0, 18, 44, 0, ui.RGBA(0, 0, 0, 0.2))
+	}
+	pnl.Transition(ui.ElementTransition{Animation: &ui.Snappy, Enter: &ui.Motion{Scale: 0.96, Y: 8}, Exit: &ui.Motion{Scale: 0.98}})
+	ui.Row(c).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, title).FontSize(16).FontWeight(bold).TextColor(p.label).SingleLine().Grow(1)
+		if iconButton(c, p, CloseSVG, "关闭", false, false).Clicked() {
+			*open = false
 		}
+	})
+}
 
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "配置 Claude 专属静态 IP").FontSize(15).FontWeight(semibold).TextColor(p.label).SingleLine()
-			ui.Spacer(c)
-			if button(c, p, buttonGhost, nil, "关闭", false).Clicked() {
-				d.showUpstreamModal = false
-			}
-		})
+// dialogFeedback is the result line of a dialog: green, red or neutral.
+func dialogFeedback(c *ui.Context, p palette, text string, level int) {
+	if text == "" {
+		return
+	}
+	col, icon := p.secondary, InfoSVG
+	switch level {
+	case 1:
+		col, icon = p.greenText, PassSVG
+	case 2:
+		col, icon = p.redText, WarnSVG
+	}
+	ui.Row(c).Gap(7).AlignItems(ui.Start).Children(func() {
+		ui.Icon(c, icon).FontSize(15).TextColor(col).Shrink(0).Margin(1, 0, 0, 0)
+		ui.Text(c, strings.TrimPrefix(text, "✓ ")).FontSize(13).LineHeight(1.4).TextColor(col).MaxLines(2).Grow(1).Shrink(1)
+	})
+}
+
+func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
+	ui.DialogBase(c, &d.showUpstreamModal, func(backdrop, pnl ui.Element) {
+		dialogPanel(c, p, backdrop, pnl, 500, "专属静态 IP", &d.showUpstreamModal)
 
 		if d.upBundled {
-			ui.Row(c).Padding(8, 11).Gap(8).Radius(8).Background(p.accent.Alpha(0.09)).Border(1, p.accent.Alpha(0.22)).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, LockSVG).FontSize(14).TextColor(p.accent).Shrink(0)
-				ui.Text(c, "当前为加密预置节点，凭证已受保护；可粘贴新 cg1:// 激活码或填入自定义节点覆盖").
-					FontSize(11.5).LineHeight(1.35).TextColor(p.label).Grow(1).Shrink(1)
+			ui.Row(c).Padding(9, 12).Gap(8).Radius(9).Background(p.accent.Alpha(0.09)).AlignItems(ui.Center).Children(func() {
+				ui.Icon(c, LockSVG).FontSize(15).TextColor(p.accent).Shrink(0)
+				ui.Text(c, "正在使用加密预置节点，凭证不会显示").FontSize(13).TextColor(p.label).SingleLine().Shrink(1)
 			})
-		} else {
-			ui.Text(c, "仅转发 Claude 流量，不改动系统全局代理，支持 cg1:// 激活码与标准代理串。").FontSize(12).TextColor(p.secondary)
 		}
 
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			inp := ui.TextInput(c, &d.upQuickLine).Grow(1).Font(monoFont).FontSize(12).Padding(5, 10).Radius(7).
-				Background(p.fill).Border(1, p.cardEdge).Placeholder("粘贴 cg1:// 激活码 或 host:port:账号:密码").Label("一键粘贴激活码或代理串")
-			pasteClicked := button(c, p, buttonPlain, nil, "粘贴识别", d.modalBusy).Clicked()
-			if pasteClicked {
-				clip := strings.TrimSpace(mygo.Clipboard.ReadText())
-				if clip != "" {
+			in := field(c, p, &d.upQuickLine, "粘贴 cg1:// 激活码或 host:port:账号:密码", "激活码或代理串", true).Grow(1)
+			if button(c, p, buttonPlain, CopySVG, "粘贴", d.modalBusy).Clicked() {
+				if clip := strings.TrimSpace(mygo.Clipboard.ReadText()); clip != "" {
 					d.upQuickLine = clip
 				}
 				d.handleQuickPasteInput()
-			} else if inp.Submitted() && strings.TrimSpace(d.upQuickLine) != "" {
+			} else if in.Submitted() && strings.TrimSpace(d.upQuickLine) != "" {
 				d.handleQuickPasteInput()
 			}
 		})
 
-		ui.Column(c).Gap(7).Padding(2, 0, 1, 0).Children(func() {
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "节点备注").Width(68).FontSize(12.5).TextColor(p.secondary).SingleLine()
-				ui.TextInput(c, &d.upLabel).Grow(1).FontSize(12.5).Padding(4, 10).Radius(7).
-					Background(p.fill).Border(1, p.cardEdge).Placeholder("选填，如 美西原生独享").Label("节点备注")
+		hostPH, portPH, passPH := "gate.isp.example", "端口", "密码"
+		if d.upBundled {
+			hostPH, passPH = "已加密（填写可覆盖）", "已加密"
+		}
+		ui.Column(c).Gap(10).Children(func() {
+			fieldRow(c, p, "备注", func() {
+				field(c, p, &d.upLabel, "选填，如 美西原生", "节点备注", false).Grow(1)
 			})
-
-			hostPlaceholder := "如 gate.isp.example"
-			portPlaceholder := "10002"
-			passPlaceholder := "密码 (已掩码)"
-			if d.upBundled {
-				hostPlaceholder = "加密保护中 (填入新地址覆盖)"
-				portPlaceholder = "端口"
-				passPlaceholder = "凭证已加密保护"
-			}
-
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "主机端口").Width(68).FontSize(12.5).TextColor(p.secondary).SingleLine()
-				ui.TextInput(c, &d.upHost).Grow(1).Font(monoFont).FontSize(12.5).Padding(4, 10).Radius(7).
-					Background(p.fill).Border(1, p.cardEdge).Placeholder(hostPlaceholder).Label("代理主机")
-				mono(c, ":", 12.5, p.tertiary)
-				ui.TextInput(c, &d.upPort).Width(76).Font(monoFont).FontSize(12.5).Padding(4, 8).Radius(7).
-					Background(p.fill).Border(1, p.cardEdge).Placeholder(portPlaceholder).Label("代理端口")
+			fieldRow(c, p, "地址", func() {
+				field(c, p, &d.upHost, hostPH, "代理主机", true).Grow(1)
+				field(c, p, &d.upPort, portPH, "代理端口", true).Width(84)
 			})
-
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "账号密码").Width(68).FontSize(12.5).TextColor(p.secondary).SingleLine()
-				ui.TextInput(c, &d.upUser).Grow(1).Font(monoFont).FontSize(12.5).Padding(4, 10).Radius(7).
-					Background(p.fill).Border(1, p.cardEdge).Placeholder("账号 (无密可空)").Label("代理账号")
-				ui.TextInput(c, &d.upPass).Grow(1).FontSize(12.5).Padding(4, 10).Radius(7).
-					Background(p.fill).Border(1, p.cardEdge).Placeholder(passPlaceholder).Password().Label("代理密码")
-			})
-
-			backupPlaceholder := "选填 host:port:账号:密码（主节点异常自动切换）"
-			if d.upBackupConfigured && !d.upClearBackup {
-				backupPlaceholder = "已配置备用节点（留空保持不变，填入新串覆盖）"
-			}
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "备用静态 IP").Width(68).FontSize(12.5).TextColor(p.secondary).SingleLine()
-				ui.TextInput(c, &d.upBackupLine).Grow(1).Font(monoFont).FontSize(12).Padding(4, 10).Radius(7).
-					Background(p.fill).Border(1, p.cardEdge).Placeholder(backupPlaceholder).Label("备用静态 IP")
-				if d.upBackupConfigured && !d.upClearBackup && strings.TrimSpace(d.upBackupLine) == "" {
-					if button(c, p, buttonGhost, nil, "清除", d.modalBusy).Clicked() {
-						d.upClearBackup = true
-						d.upBackupConfigured = false
-					}
-				}
-			})
-
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "代理协议").Width(68).FontSize(12.5).TextColor(p.secondary).SingleLine()
-				segmented(c, p, &d.upProtoSeg, "代理协议", "自动", "HTTP", "SOCKS5", "HTTPS")
-			})
-
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "拨号兼容").Width(68).FontSize(12.5).TextColor(p.secondary).SingleLine()
-				segmented(c, p, &d.upDialSeg, "本地梯子兼容方式", "智能兼容", "借道梯子", "强制直连")
-			})
-
-			ui.Row(c).Gap(10).Padding(2, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "仅允许 Claude 相关域名通过 (防跑流量)").FontSize(12.5).TextColor(p.label).SingleLine().Grow(1)
-				toggleSwitch(c, p, &d.upAllowClaudeOnly, "仅允许 Claude 相关域名通过", d.modalBusy)
+			fieldRow(c, p, "账号", func() {
+				field(c, p, &d.upUser, "选填", "代理账号", true).Grow(1)
+				field(c, p, &d.upPass, passPH, "代理密码", false).Password().Grow(1)
 			})
 		})
 
-		if d.modalFeedback != "" {
-			col := p.secondary
-			if d.modalLevel == 1 {
-				col = p.greenText
-			} else if d.modalLevel == 2 {
-				col = p.redText
-			}
-			ui.Text(c, d.modalFeedback).FontSize(12).FontWeight(500).TextColor(col).MaxLines(2)
-		}
+		adv := ui.CollapsibleBase(c, &d.upAdvanced)
+		adv.Trigger.Gap(6).Padding(2, 0).AlignItems(ui.Center).Cursor(ui.CursorPointer).Children(func() {
+			ui.Icon(c, ChevronSVG).FontSize(13).TextColor(p.secondary).Rotate(90 * adv.Progress())
+			ui.Text(c, "高级设置").FontSize(13).TextColor(p.secondary).SingleLine()
+		})
+		adv.Panel(func() {
+			ui.Column(c).Gap(10).Padding(4, 0, 2, 0).Children(func() {
+				backupPH := "选填，主节点异常时自动切换"
+				if d.upBackupConfigured && !d.upClearBackup {
+					backupPH = "已配置（留空保持不变）"
+				}
+				fieldRow(c, p, "备用节点", func() {
+					field(c, p, &d.upBackupLine, backupPH, "备用静态 IP", true).Grow(1)
+					if d.upBackupConfigured && !d.upClearBackup && strings.TrimSpace(d.upBackupLine) == "" {
+						if button(c, p, buttonGhost, nil, "清除", d.modalBusy).Clicked() {
+							d.upClearBackup = true
+							d.upBackupConfigured = false
+						}
+					}
+				})
+				fieldRow(c, p, "协议", func() {
+					segmented(c, p, &d.upProtoSeg, "代理协议", "自动", "HTTP", "SOCKS5", "HTTPS")
+				})
+				fieldRow(c, p, "拨号方式", func() {
+					segmented(c, p, &d.upDialSeg, "本地梯子兼容方式", "智能", "借道梯子", "直连")
+				})
+			})
+		})
 
-		ui.Row(c).Gap(8).Padding(2, 0, 0, 0).Children(func() {
-			if button(c, p, buttonPlain, PlaySVG, "测试连通", d.modalBusy).Clicked() {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "只放行 Claude 域名").FontSize(textBody).TextColor(p.label).SingleLine().Grow(1)
+			toggleSwitch(c, p, &d.upAllowClaudeOnly, "只放行 Claude 域名", d.modalBusy)
+		})
+
+		dialogFeedback(c, p, d.modalFeedback, d.modalLevel)
+
+		ui.Row(c).Gap(8).Padding(4, 0, 0, 0).Children(func() {
+			if button(c, p, buttonPlain, PlaySVG, "测试", d.modalBusy).Clicked() {
 				d.triggerTestUpstreamModal()
 			}
 			if d.snap.SubscriptionURL != "" {
-				if button(c, p, buttonPlain, RefreshSVG, "刷新远程订阅", d.modalBusy).Clicked() {
+				if button(c, p, buttonPlain, RefreshSVG, "更新订阅", d.modalBusy).Clicked() {
 					d.triggerRefreshSubscription()
 				}
 			}
-			if button(c, p, buttonPrimary, CheckSVG, "保存并启用专属 IP", d.modalBusy).Grow(1).Clicked() {
+			ui.Spacer(c)
+			label := "保存并启用"
+			if d.modalBusy {
+				label = "请稍候…"
+			}
+			if button(c, p, buttonPrimary, CheckSVG, label, d.modalBusy).MinWidth(132).Clicked() {
 				d.triggerSaveUpstreamModal()
 			}
 		})
@@ -1028,95 +979,57 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 // ── 多账号分身弹窗 Isolated Account Profile Modal ──────────────────────────────
 
 func (d *DesktopUI) profileModal(c *ui.Context, p palette) {
-	ui.DialogBase(c, &d.showProfileModal, func(backdrop, panel ui.Element) {
-		backdrop.Background(ui.RGBA(0, 0, 0, 0.48))
-		panel.Width(468).Padding(16, 18).Gap(10).Radius(12).Background(p.card).Border(1, p.cardEdge)
-		if !p.dark {
-			panel.Shadow(0, 14, 34, 0, ui.RGBA(0, 0, 0, 0.18))
-		}
-
-		title := "新建独立账号分身"
+	ui.DialogBase(c, &d.showProfileModal, func(backdrop, pnl ui.Element) {
+		title := "新建分身"
 		if d.profEditID != "" {
-			title = "编辑账号分身"
+			title = "编辑分身"
 		}
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, title).FontSize(15).FontWeight(semibold).TextColor(p.label).SingleLine()
-			ui.Spacer(c)
-			if button(c, p, buttonGhost, nil, "关闭", false).Clicked() {
-				d.showProfileModal = false
-			}
-		})
+		dialogPanel(c, p, backdrop, pnl, 468, title, &d.showProfileModal)
 
-		ui.Text(c, "为不同 Claude 账号分配独立本地存储目录与专属出口时区，互不干扰。").FontSize(12).TextColor(p.secondary)
-
-		ui.Column(c).Gap(9).Padding(2, 0).Children(func() {
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "分身名称").Width(68).FontSize(12.5).TextColor(p.secondary).SingleLine()
-				ui.TextInput(c, &d.profName).Grow(1).FontSize(12.5).Padding(5, 10).Radius(7).
-					Background(p.fill).Border(1, p.cardEdge).Placeholder("如 主力账号 / 工作账号").Label("分身名称")
+		ui.Column(c).Gap(10).Children(func() {
+			fieldRow(c, p, "名称", func() {
+				field(c, p, &d.profName, "如 主力账号", "分身名称", false).Grow(1)
 			})
-
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "虚拟时区").Width(68).FontSize(12.5).TextColor(p.secondary).SingleLine()
+			fieldRow(c, p, "时区", func() {
 				tzLabel := core.TimezoneOptionLabel(d.profTZMode)
 				if d.profTZMode == "" || d.profTZMode == core.TimezoneAuto {
 					tzLabel = "自动跟随节点"
 				}
 				if button(c, p, buttonPlain, ClockSVG, tzLabel, false).Clicked() {
-					if d.win != nil && !d.win.IsDestroyed() {
-						d.popProfileTimezoneMenu()
-					}
+					d.popProfileTimezoneMenu()
 				}
 			})
-
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "网络通道").Width(68).FontSize(12.5).TextColor(p.secondary).SingleLine()
-				segmented(c, p, &d.profChanSeg, "分身网络通道", "跟随主通道", "独立静态 IP")
+			fieldRow(c, p, "网络", func() {
+				segmented(c, p, &d.profChanSeg, "分身网络通道", "跟随主通道", "独立 IP")
 			})
 
 			if d.profChanSeg == 1 {
+				ph := "cg1:// 激活码或代理串"
 				if d.profExistingUpstream.IsValid() && strings.TrimSpace(d.profProxyLine) == "" {
-					ui.Row(c).Padding(7, 10).Gap(8).Radius(7).Background(p.fill).Border(1, p.cardEdge).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, LockSVG).FontSize(13).TextColor(p.secondary).Shrink(0)
-						ui.Text(c, "当前已绑定节点："+d.profExistingUpstream.MaskedSummary()+"（留空保持不变）").
-							FontSize(11.5).TextColor(p.secondary).SingleLine().Shrink(1)
-					})
+					ph = "已绑定 " + d.profExistingUpstream.MaskedSummary() + "（留空不变）"
 				}
-
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "专属节点").Width(68).FontSize(12.5).TextColor(p.secondary).SingleLine()
-					ui.TextInput(c, &d.profProxyLine).Grow(1).Font(monoFont).FontSize(12).Padding(5, 10).Radius(7).
-						Background(p.fill).Border(1, p.cardEdge).Placeholder("粘贴 cg1:// 激活码 或 host:port:账号:密码").Label("分身专属节点")
+				fieldRow(c, p, "专属节点", func() {
+					field(c, p, &d.profProxyLine, ph, "分身专属节点", true).Grow(1)
 					if button(c, p, buttonPlain, nil, "粘贴", false).Clicked() {
 						if clip := strings.TrimSpace(mygo.Clipboard.ReadText()); clip != "" {
 							d.profProxyLine = clip
 						}
 					}
 				})
-
-				ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "节点备注").Width(68).FontSize(12.5).TextColor(p.secondary).SingleLine()
-					ui.TextInput(c, &d.profUpstreamLabel).Grow(1).FontSize(12.5).Padding(5, 10).Radius(7).
-						Background(p.fill).Border(1, p.cardEdge).Placeholder("选填，如 工作号美东原生").Label("分身节点备注")
+				fieldRow(c, p, "备注", func() {
+					field(c, p, &d.profUpstreamLabel, "选填", "分身节点备注", false).Grow(1)
 				})
 			}
 		})
 
-		if d.profModalFeedback != "" {
-			col := p.secondary
-			if d.profModalLevel == 1 {
-				col = p.greenText
-			} else if d.profModalLevel == 2 {
-				col = p.redText
-			}
-			ui.Text(c, d.profModalFeedback).FontSize(12).FontWeight(500).TextColor(col).MaxLines(2)
-		}
+		dialogFeedback(c, p, d.profModalFeedback, d.profModalLevel)
 
 		ui.Row(c).Gap(8).Padding(4, 0, 0, 0).Children(func() {
+			ui.Spacer(c)
 			if button(c, p, buttonPlain, nil, "取消", false).Clicked() {
 				d.showProfileModal = false
 			}
-			if button(c, p, buttonPrimary, CheckSVG, "保存分身", false).Grow(1).Clicked() {
+			if button(c, p, buttonPrimary, CheckSVG, "保存", false).MinWidth(96).Clicked() {
 				d.triggerSaveProfileModal()
 			}
 		})
@@ -1127,25 +1040,28 @@ func (d *DesktopUI) profileModal(c *ui.Context, p palette) {
 
 func (d *DesktopUI) primarySubtitle() string {
 	if !d.snap.Enabled {
-		return "已关闭 · 仅对 Claude 生效，当前按默认直通"
+		return "开启后，Claude 只能通过安全通道联网"
 	}
 	if d.snap.ClaudeAppFrozen {
-		return "检测到节点受限或断连，已冻结桌面端防发包"
+		return "节点断开或进入受限地区，已暂停 Claude 桌面端"
 	}
 	if !d.snap.ProxyPortOpen {
 		if d.snap.ChannelMode == core.ChannelUpstream && !d.snap.UpstreamConfigured {
-			return "请在「网络」页添加 Claude 专属静态 IP"
+			return "请在「网络」页配置专属静态 IP"
 		}
-		return "代理通道未就绪 · 已自动阻断 Claude 联网防泄漏"
+		return "通道未就绪，已阻断 Claude 联网"
 	}
 	if d.snap.ExitRestricted {
-		return fmt.Sprintf("受限出口（%s）· 已阻止启动 Claude", d.snap.ExitCountryName)
+		return fmt.Sprintf("出口位于受限地区（%s），已阻止启动", d.snap.ExitCountryName)
+	}
+	if d.snap.UsingBackupIP {
+		return "主节点异常，已自动切换到备用节点"
 	}
 	if d.snap.ExitReachable {
 		if d.snap.ChannelMode == core.ChannelUpstream {
-			return "仅接管 Claude 走专属静态 IP，不影响本机其他软件"
+			return "Claude 经专属 IP 联网，不影响其他软件"
 		}
-		return "断梯或误切香港节点即阻断，杜绝回退宽带直连"
+		return "代理断开或切到受限节点时会自动阻断"
 	}
 	return d.snap.StatusNote
 }

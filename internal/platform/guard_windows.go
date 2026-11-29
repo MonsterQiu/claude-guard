@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,13 @@ type windowsAdapter struct {
 	mu          sync.Mutex
 	wfpEngine   uintptr
 	protectedAt time.Time
+
+	// The verdict of IsClaudeDesktopUnprotected for the Claude.exe
+	// processes it last saw: reading their command lines starts PowerShell,
+	// hundreds of milliseconds of CPU, which the watchdog would otherwise
+	// pay every 2 seconds while Claude runs.
+	unprotFor string
+	unprotIs  bool
 }
 
 func newPlatformAdapter() Adapter {
@@ -192,24 +200,39 @@ func (w *windowsAdapter) IsClaudeDesktopUnprotected() bool {
 	if hasWfp {
 		return false
 	}
-	if !w.IsClaudeDesktopRunning() {
+	pids := w.findClaudeDesktopPIDs()
+	if len(pids) == 0 {
 		return false
 	}
+	slices.Sort(pids)
+	key := fmt.Sprint(pids)
+	w.mu.Lock()
+	cached, hit := w.unprotIs, w.unprotFor == key
+	w.mu.Unlock()
+	if hit {
+		return cached
+	}
+
 	out, err := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
 		`Get-CimInstance Win32_Process -Filter "Name='Claude.exe'" | Select-Object -ExpandProperty CommandLine`).Output()
 	if err != nil {
-		return protAt.IsZero()
+		return protAt.IsZero() // not cached: it follows protectedAt
 	}
+	unprotected := false
 	for _, line := range strings.Split(string(out), "\n") {
 		cmdLine := strings.TrimSpace(line)
 		if cmdLine == "" || strings.Contains(cmdLine, "--type=") || strings.Contains(cmdLine, "crashpad") {
 			continue
 		}
 		if !strings.Contains(cmdLine, "--proxy-server=") {
-			return true
+			unprotected = true
+			break
 		}
 	}
-	return false
+	w.mu.Lock()
+	w.unprotFor, w.unprotIs = key, unprotected
+	w.mu.Unlock()
+	return unprotected
 }
 
 func (w *windowsAdapter) TerminateClaudeDesktop() bool {

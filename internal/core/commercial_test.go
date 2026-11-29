@@ -362,7 +362,8 @@ func TestRelayAllowClaudeOnly403AndTrafficMeter(t *testing.T) {
 		t.Fatalf("unexpected response from allowed host: err=%v len=%d", err, len(gotBody))
 	}
 
-	// Wait for bidirectional splice goroutines to finish closing upConn and flushing final TLS teardown bytes
+	// Wait for the splice to finish: TLS close_notify bytes still in flight
+	// would otherwise be counted after Flush and make disk and memory differ.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if relay.activeTunnels.Load() == 0 && meter.Stats().TotalBytes >= int64(len(responsePayload)) {
