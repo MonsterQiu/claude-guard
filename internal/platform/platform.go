@@ -43,20 +43,22 @@ type NotifyFunc func(title, body string)
 
 // Controller coordinates config persistence, built-in upstream relay, low-cost watchdog protection, and UI snapshots.
 type Controller struct {
-	mu           sync.RWMutex
-	adapter      Adapter
-	selfExe      string
-	notify       NotifyFunc
-	onUpdate     func(core.StatusSnapshot)
-	relay        *core.RelayServer
-	frozen       bool
-	freezeReason string
-	wfpLocked    bool
-	watchdogRun  bool
-	cancelWatch  context.CancelFunc
-	lastTakeover time.Time
-	lastSnapshot core.StatusSnapshot
-	cfg          core.ConfigCache
+	mu            sync.RWMutex
+	adapter       Adapter
+	selfExe       string
+	notify        NotifyFunc
+	onUpdate      func(core.StatusSnapshot)
+	relay         *core.RelayServer
+	profileRelays map[string]*core.RelayServer
+	frozen        bool
+	freezeReason  string
+	wfpLocked     bool
+	watchdogRun   bool
+	cancelWatch   context.CancelFunc
+	lastTakeover  time.Time
+	lastSnapshot  core.StatusSnapshot
+	lastPurity    *core.PurityResult
+	cfg           core.ConfigCache
 }
 
 func NewController(selfExe string, notify NotifyFunc) *Controller {
@@ -64,9 +66,10 @@ func NewController(selfExe string, notify NotifyFunc) *Controller {
 		selfExe, _ = os.Executable()
 	}
 	return &Controller{
-		adapter: newPlatformAdapter(),
-		selfExe: selfExe,
-		notify:  notify,
+		adapter:       newPlatformAdapter(),
+		selfExe:       selfExe,
+		notify:        notify,
+		profileRelays: make(map[string]*core.RelayServer),
 	}
 }
 
@@ -87,7 +90,7 @@ func (c *Controller) Init(ctx context.Context) core.StatusSnapshot {
 		_ = c.adapter.SetAutoStart(true, c.selfExe)
 	}
 	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
-		_, _ = c.ensureRelayRunning(cfg.Upstream)
+		_, _ = c.ensureRelayRunning(cfg)
 	}
 	if cfg.Enabled {
 		_ = c.adapter.InstallCLIShim(c.selfExe)
@@ -99,7 +102,8 @@ func (c *Controller) Init(ctx context.Context) core.StatusSnapshot {
 	return c.RefreshStatus(ctx)
 }
 
-func (c *Controller) ensureRelayRunning(u core.UpstreamConfig) (int, error) {
+func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
+	u := cfg.Upstream
 	if !u.IsValid() {
 		return 0, fmt.Errorf("未配置有效的专属静态 IP")
 	}
@@ -107,12 +111,20 @@ func (c *Controller) ensureRelayRunning(u core.UpstreamConfig) (int, error) {
 	c.mu.Lock()
 	if c.relay != nil && c.relay.Port() > 0 {
 		c.relay.UpdateUpstream(u)
+		c.relay.SetBackupUpstream(cfg.BackupUpstream)
+		c.relay.SetAllowClaudeOnly(cfg.AllowClaudeOnly)
 		port := c.relay.Port()
 		c.mu.Unlock()
 		core.SaveRelayState(core.RelayState{Port: port, PID: os.Getpid(), UpstreamKey: u.Key()})
 		return port, nil
 	}
-	r := core.NewRelayServer(u, c.adapter.DetectSystemProxyPort)
+	r := core.NewRelayServer(
+		u,
+		c.adapter.DetectSystemProxyPort,
+		core.WithAllowClaudeOnly(cfg.AllowClaudeOnly),
+		core.WithBackupUpstream(cfg.BackupUpstream),
+		core.WithTrafficMeter(core.DefaultTrafficMeter()),
+	)
 	port, err := r.Start()
 	if err != nil {
 		c.mu.Unlock()
@@ -133,7 +145,68 @@ func (c *Controller) stopRelay() {
 	if r != nil {
 		r.Stop()
 	}
+	core.DefaultTrafficMeter().Flush()
 	core.ClearRelayState()
+}
+
+func (c *Controller) stopProfileRelay(id string) {
+	c.mu.Lock()
+	var r *core.RelayServer
+	if c.profileRelays != nil {
+		r = c.profileRelays[id]
+		delete(c.profileRelays, id)
+	}
+	c.mu.Unlock()
+	if r != nil {
+		r.Stop()
+	}
+}
+
+func (c *Controller) stopAllProfileRelays() {
+	c.mu.Lock()
+	relays := make([]*core.RelayServer, 0, len(c.profileRelays))
+	for id, r := range c.profileRelays {
+		if r != nil {
+			relays = append(relays, r)
+		}
+		delete(c.profileRelays, id)
+	}
+	c.mu.Unlock()
+	for _, r := range relays {
+		r.Stop()
+	}
+	core.DefaultTrafficMeter().Flush()
+}
+
+func (c *Controller) ensureProfileRelay(id string, u core.UpstreamConfig, allowClaudeOnly bool) (int, error) {
+	if !u.IsValid() {
+		return 0, fmt.Errorf("分身专属静态 IP 无效")
+	}
+	c.mu.Lock()
+	if c.profileRelays == nil {
+		c.profileRelays = make(map[string]*core.RelayServer)
+	}
+	if r := c.profileRelays[id]; r != nil && r.Port() > 0 {
+		r.UpdateUpstream(u)
+		r.SetAllowClaudeOnly(allowClaudeOnly)
+		port := r.Port()
+		c.mu.Unlock()
+		return port, nil
+	}
+	r := core.NewRelayServer(
+		u,
+		c.adapter.DetectSystemProxyPort,
+		core.WithAllowClaudeOnly(allowClaudeOnly),
+		core.WithTrafficMeter(core.DefaultTrafficMeter()),
+	)
+	port, err := r.Start()
+	if err != nil {
+		c.mu.Unlock()
+		return 0, err
+	}
+	c.profileRelays[id] = r
+	c.mu.Unlock()
+	return port, nil
 }
 
 func (c *Controller) resolveActiveChannelPort(cfg core.Config) (port int, open bool) {
@@ -170,7 +243,7 @@ func (c *Controller) Enable(ctx context.Context, customPort int, autoPort bool) 
 		}
 	}
 	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
-		if _, err := c.ensureRelayRunning(cfg.Upstream); err != nil {
+		if _, err := c.ensureRelayRunning(cfg); err != nil {
 			return c.RefreshStatus(ctx), err
 		}
 	}
@@ -215,7 +288,7 @@ func (c *Controller) SetChannelMode(ctx context.Context, mode string) (core.Stat
 	if mode == core.ChannelUpstream {
 		cfg.ChannelMode = core.ChannelUpstream
 		if cfg.Upstream.IsValid() {
-			if _, err := c.ensureRelayRunning(cfg.Upstream); err != nil {
+			if _, err := c.ensureRelayRunning(cfg); err != nil {
 				return c.RefreshStatus(ctx), err
 			}
 		}
@@ -234,19 +307,36 @@ func (c *Controller) SetChannelMode(ctx context.Context, mode string) (core.Stat
 }
 
 func (c *Controller) SaveUpstream(ctx context.Context, u core.UpstreamConfig, activateChannel bool) (core.StatusSnapshot, error) {
-	if !u.IsValid() {
+	cfg := core.LoadConfig()
+	return c.SaveUpstreamWithBackup(ctx, u, cfg.BackupUpstream, cfg.AllowClaudeOnly, activateChannel)
+}
+
+func (c *Controller) SaveUpstreamWithBackup(ctx context.Context, primary, backup core.UpstreamConfig, allowClaudeOnly bool, activate bool) (core.StatusSnapshot, error) {
+	if !primary.IsValid() {
 		return c.RefreshStatus(ctx), fmt.Errorf("专属 IP 地址或端口无效")
 	}
 	cfg := core.LoadConfig()
-	cfg.Upstream = u
-	if activateChannel {
+	wasBundled := cfg.Upstream.Bundled
+	cfg.Upstream = primary
+	if backup.IsValid() {
+		cfg.BackupUpstream = backup
+	} else {
+		cfg.BackupUpstream = core.UpstreamConfig{Protocol: core.UpstreamProtoAuto, DialMode: core.DialAuto}
+	}
+	cfg.AllowClaudeOnly = allowClaudeOnly
+	if wasBundled && !primary.Bundled {
+		cfg.ExpiresAt = ""
+		cfg.SubscriptionURL = ""
+	}
+	if activate {
 		cfg.ChannelMode = core.ChannelUpstream
 	}
 	if err := core.SaveConfig(cfg); err != nil {
 		return c.RefreshStatus(ctx), err
 	}
+	cfg = core.LoadConfig()
 	if cfg.ChannelMode == core.ChannelUpstream {
-		port, err := c.ensureRelayRunning(u)
+		port, err := c.ensureRelayRunning(cfg)
 		if err != nil {
 			return c.RefreshStatus(ctx), err
 		}
@@ -254,15 +344,82 @@ func (c *Controller) SaveUpstream(ctx context.Context, u core.UpstreamConfig, ac
 			c.applyKernelFirewall(port)
 		}
 	}
-	core.AppendEvent("info", "更新专属静态 IP", u.MaskedSummary())
+	core.AppendEvent("info", "更新专属静态 IP", cfg.Upstream.MaskedSummary())
 	return c.RefreshStatus(ctx), nil
+}
+
+func (c *Controller) applyActivationPayload(ctx context.Context, cfg core.Config, payload core.TokenPayload, preserveSubURL bool, eventTitle string) (core.StatusSnapshot, error) {
+	u := payload.Upstream
+	u.Bundled = true
+	if lbl := strings.TrimSpace(payload.Label); lbl != "" && strings.TrimSpace(u.Label) == "" {
+		u.Label = lbl
+	}
+	cfg.Upstream = u
+
+	if payload.BackupUpstream != nil && payload.BackupUpstream.IsValid() {
+		b := *payload.BackupUpstream
+		b.Bundled = true
+		cfg.BackupUpstream = b
+	} else {
+		cfg.BackupUpstream = core.UpstreamConfig{Protocol: core.UpstreamProtoAuto, DialMode: core.DialAuto}
+	}
+
+	cfg.ExpiresAt = strings.TrimSpace(payload.ExpiresAt)
+	if sub := strings.TrimSpace(payload.SubscriptionURL); sub != "" || !preserveSubURL {
+		cfg.SubscriptionURL = sub
+	}
+	cfg.AllowClaudeOnly = payload.AllowClaudeOnly
+	cfg.ChannelMode = core.ChannelUpstream
+
+	if err := core.SaveConfig(cfg); err != nil {
+		return c.RefreshStatus(ctx), err
+	}
+	cfg = core.LoadConfig()
+
+	c.stopRelay()
+	port, err := c.ensureRelayRunning(cfg)
+	if err != nil {
+		return c.RefreshStatus(ctx), err
+	}
+	if cfg.Enabled {
+		c.applyKernelFirewall(port)
+	}
+	core.AppendEvent("info", eventTitle, cfg.Upstream.MaskedSummary())
+	return c.RefreshStatus(ctx), nil
+}
+
+func (c *Controller) ImportActivationToken(ctx context.Context, token string) (core.StatusSnapshot, error) {
+	payload, err := core.DecodeActivationToken(token)
+	if err != nil {
+		return c.RefreshStatus(ctx), err
+	}
+	cfg := core.LoadConfig()
+	return c.applyActivationPayload(ctx, cfg, payload, false, "导入加密激活码")
+}
+
+func (c *Controller) RefreshRemoteSubscription(ctx context.Context) (core.StatusSnapshot, error) {
+	cfg := core.LoadConfig()
+	subURL := strings.TrimSpace(cfg.SubscriptionURL)
+	if subURL == "" {
+		return c.RefreshStatus(ctx), fmt.Errorf("当前未配置远程订阅链接")
+	}
+
+	sysPort := c.adapter.DetectSystemProxyPort()
+	payload, err := core.FetchRemoteSubscription(ctx, subURL, sysPort)
+	if err != nil && sysPort > 0 {
+		payload, err = core.FetchRemoteSubscription(ctx, subURL, 0)
+	}
+	if err != nil {
+		return c.RefreshStatus(ctx), err
+	}
+	return c.applyActivationPayload(ctx, cfg, payload, true, "刷新远程订阅")
 }
 
 func (c *Controller) TestUpstreamCandidate(ctx context.Context, u core.UpstreamConfig) (core.ExitInfo, int, error) {
 	if !u.IsValid() {
 		return core.ExitInfo{}, 0, fmt.Errorf("请先填写有效的代理主机和端口")
 	}
-	tmpRelay := core.NewRelayServer(u, c.adapter.DetectSystemProxyPort)
+	tmpRelay := core.NewRelayServer(u, c.adapter.DetectSystemProxyPort, core.WithAllowClaudeOnly(true))
 	port, err := tmpRelay.Start()
 	if err != nil {
 		return core.ExitInfo{}, 0, err
@@ -320,6 +477,14 @@ func (c *Controller) UpdateGuardPolicy(ctx context.Context, policyKey string, en
 		}
 	case "localeAlign":
 		cfg.LocaleAlign = enabled
+	case "allowClaudeOnly":
+		cfg.AllowClaudeOnly = enabled
+		c.mu.RLock()
+		r := c.relay
+		c.mu.RUnlock()
+		if r != nil {
+			r.SetAllowClaudeOnly(enabled)
+		}
 	}
 	err := core.SaveConfig(cfg)
 	c.syncIDEProtection(cfg)
@@ -329,6 +494,7 @@ func (c *Controller) UpdateGuardPolicy(ctx context.Context, policyKey string, en
 func (c *Controller) UninstallAll() error {
 	_, _ = c.Disable(context.Background())
 	c.stopRelay()
+	c.stopAllProfileRelays()
 	_ = c.adapter.SetAutoStart(false, c.selfExe)
 	SyncIDEWrapperSettings(false, c.adapter.IDEWrapperPath())
 	_ = c.adapter.UninstallCLIShim()
@@ -338,6 +504,7 @@ func (c *Controller) UninstallAll() error {
 func (c *Controller) Shutdown() {
 	c.stopWatchdog()
 	c.stopRelay()
+	c.stopAllProfileRelays()
 	c.adapter.DisableKernelFirewall()
 	c.adapter.ThawClaudeDesktop()
 }
@@ -345,7 +512,7 @@ func (c *Controller) Shutdown() {
 func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 	cfg := core.LoadConfig()
 	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
-		_, _ = c.ensureRelayRunning(cfg.Upstream)
+		_, _ = c.ensureRelayRunning(cfg)
 	}
 
 	port, portOpen := c.resolveActiveChannelPort(cfg)
@@ -381,11 +548,20 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 
 	var relayPort, chainPort int
 	relayActive := false
+	usingBackup := false
+	backupConfigured := cfg.BackupUpstream.IsValid()
 	if r != nil && r.Port() > 0 {
 		relayPort = r.Port()
 		relayActive = true
 		chainPort = r.LastChainPort()
+		usingBackup = r.UsingBackup()
+		if r.BackupConfigured() {
+			backupConfigured = true
+		}
 	}
+
+	tStats := core.LoadTrafficStats()
+	daysLeft, expStatus, _ := core.EvaluateExpiry(cfg.ExpiresAt, time.Now())
 
 	lockMode := c.adapter.KernelLockMode()
 	if runtime.GOOS == "windows" && wfpLocked {
@@ -411,6 +587,16 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		UpstreamConfigured:   cfg.Upstream.IsValid(),
 		UpstreamSummary:      cfg.Upstream.MaskedSummary(),
 		UpstreamDialMode:     cfg.Upstream.DialMode,
+		UsingBackupIP:        usingBackup,
+		BackupConfigured:     backupConfigured,
+		AllowClaudeOnly:      cfg.AllowClaudeOnly,
+		ExpiresAt:            cfg.ExpiresAt,
+		DaysRemaining:        daysLeft,
+		ExpiryStatus:         expStatus,
+		SubscriptionURL:      cfg.SubscriptionURL,
+		TodayTrafficBytes:    tStats.TodayBytes,
+		TotalTrafficBytes:    tStats.TotalBytes,
+		BlockedDomainCount:   tStats.BlockedReqs,
 		RelayPort:            relayPort,
 		RelayActive:          relayActive,
 		LocalChainPort:       chainPort,
@@ -467,15 +653,16 @@ func (c *Controller) LastSnapshot() core.StatusSnapshot {
 	return c.lastSnapshot
 }
 
-// RunSelfTest executes the honest 4-point anti-leak drill:
+// RunSelfTest executes the honest 5-point anti-leak and IP purity drill:
 //  1. IPv4 direct bypass kernel check (3-state: Blocked / Unverified / Open)
 //  2. IPv6 direct bypass kernel check (3-state: Blocked / Unverified / Open)
 //  3. Proxy/Relay exit country, ASN (ISP vs Hosting), and timezone check
 //  4. Split-routing consistency check against claude.ai Cloudflare edge trace
+//  5. Deep IP purity, native-vs-broadcast consistency, and RTT jitter score
 func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 	cfg := core.LoadConfig()
 	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
-		_, _ = c.ensureRelayRunning(cfg.Upstream)
+		_, _ = c.ensureRelayRunning(cfg)
 	}
 	port, portOpen := c.resolveActiveChannelPort(cfg)
 
@@ -559,6 +746,15 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 		res.RouteDetail = "未能读取边缘路由回执（出口国家校验已通过）"
 	}
 
+	purityCtx, cancelPurity := context.WithTimeout(ctx, 4*time.Second)
+	purity := core.ProbeIPPurity(purityCtx, port, exitInfo.Protocol, exitInfo)
+	cancelPurity()
+	res.Purity = &purity
+	c.mu.Lock()
+	purityCopy := purity
+	c.lastPurity = &purityCopy
+	c.mu.Unlock()
+
 	res.ProxyPassOK = true
 	nodeTag := ""
 	if exitInfo.NodeLabel != "" {
@@ -573,6 +769,149 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 	return res
 }
 
+func (c *Controller) BuildSupportReport() string {
+	c.mu.RLock()
+	snap := c.lastSnapshot
+	var purity *core.PurityResult
+	if c.lastPurity != nil {
+		cp := *c.lastPurity
+		purity = &cp
+	}
+	c.mu.RUnlock()
+
+	if snap.Version == "" {
+		cfg := core.LoadConfig()
+		snap = core.StatusSnapshot{
+			Version:            core.Version,
+			Platform:           runtime.GOOS,
+			Enabled:            cfg.Enabled,
+			ChannelMode:        cfg.ChannelMode,
+			UpstreamConfigured: cfg.Upstream.IsValid(),
+			UpstreamSummary:    cfg.Upstream.MaskedSummary(),
+			UpstreamDialMode:   cfg.Upstream.DialMode,
+			TimezoneMode:       cfg.TimezoneMode,
+			LocaleAlign:        cfg.LocaleAlign,
+			UpdatedAt:          time.Now().Format("15:04:05"),
+		}
+	}
+
+	rawEvents := core.LoadEvents()
+	recentLines := make([]string, 0, 3)
+	for _, ev := range rawEvents {
+		line := strings.TrimSpace(fmt.Sprintf("%s [%s] %s · %s", ev.Time, strings.ToUpper(ev.Level), ev.Title, ev.Detail))
+		recentLines = append(recentLines, line)
+		if len(recentLines) >= 3 {
+			break
+		}
+	}
+	return core.FormatSupportDiagReport(snap, purity, recentLines)
+}
+
+func (c *Controller) ListProfiles() []core.AccountProfile {
+	return core.LoadProfiles()
+}
+
+func (c *Controller) SaveProfile(p core.AccountProfile) ([]core.AccountProfile, error) {
+	list, err := core.UpsertProfile(p)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.ID) != "" {
+		if p.ChannelMode != core.ProfileChannelUpstream || !p.Upstream.IsValid() {
+			c.stopProfileRelay(p.ID)
+		} else {
+			c.mu.RLock()
+			r := c.profileRelays[p.ID]
+			c.mu.RUnlock()
+			if r != nil && r.Port() > 0 {
+				r.UpdateUpstream(p.Upstream)
+			}
+		}
+	}
+	return list, nil
+}
+
+func (c *Controller) RemoveProfile(id string) ([]core.AccountProfile, error) {
+	c.stopProfileRelay(strings.TrimSpace(id))
+	return core.DeleteProfile(id)
+}
+
+func (c *Controller) LaunchProfile(ctx context.Context, id string) error {
+	id = strings.TrimSpace(id)
+	profiles := core.LoadProfiles()
+	var prof *core.AccountProfile
+	for i := range profiles {
+		if profiles[i].ID == id {
+			prof = &profiles[i]
+			break
+		}
+	}
+	if prof == nil {
+		return fmt.Errorf("未找到对应的账号分身 (%s)", id)
+	}
+
+	appPath := c.adapter.FindClaudeDesktopApp()
+	if appPath == "" {
+		return fmt.Errorf("未在电脑上找到已安装的 Claude 桌面客户端")
+	}
+
+	dataDir := core.ProfileDataDir(prof.ID)
+	if dataDir == "" {
+		return fmt.Errorf("分身数据目录路径校验未通过")
+	}
+
+	cfg := core.LoadConfig()
+	var port int
+	var portOpen bool
+
+	if prof.ChannelMode == core.ProfileChannelUpstream && prof.Upstream.IsValid() {
+		rPort, err := c.ensureProfileRelay(prof.ID, prof.Upstream, cfg.AllowClaudeOnly)
+		if err != nil {
+			return fmt.Errorf("无法启动分身专属通道: %w", err)
+		}
+		port = rPort
+		portOpen = true
+	} else {
+		if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
+			if _, err := c.ensureRelayRunning(cfg); err != nil {
+				return err
+			}
+		}
+		port, portOpen = c.resolveActiveChannelPort(cfg)
+		if !portOpen {
+			core.AppendEvent("block", "阻止分身裸连启动", fmt.Sprintf("分身=%s 未检测到可用通道", prof.Name))
+			return fmt.Errorf("未检测到可用代理或专属 IP 通道，已阻止启动分身「%s」防止真实 IP 暴露", prof.Name)
+		}
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 4800*time.Millisecond)
+	exitInfo := core.ProbeExitViaProxy(probeCtx, port)
+	cancel()
+
+	if !exitInfo.Reachable {
+		core.AppendEvent("block", "阻止分身启动", fmt.Sprintf("%s: %s", prof.Name, exitInfo.Message))
+		return fmt.Errorf("%s，已阻止启动分身「%s」", exitInfo.Message, prof.Name)
+	}
+	if cfg.BlockRestrictedRegions && exitInfo.Restricted {
+		core.AppendEvent("block", "地域红线拦截分身", fmt.Sprintf("%s · %s (%s)", prof.Name, exitInfo.CountryName, exitInfo.MaskedIP))
+		return fmt.Errorf("分身「%s」当前出口位于受限高危地区 [%s · %s]，请更换节点后再启动", prof.Name, exitInfo.CountryName, exitInfo.MaskedIP)
+	}
+
+	profCfg := cfg
+	if strings.TrimSpace(prof.TimezoneMode) != "" {
+		profCfg.TimezoneMode = prof.TimezoneMode
+	}
+	effectiveTZ := core.ResolveEffectiveTimezone(profCfg, exitInfo)
+	if err := LaunchIsolatedClaudeDesktop(appPath, dataDir, core.ProxyURL(port, exitInfo.Protocol), effectiveTZ, cfg.LocaleAlign); err != nil {
+		return err
+	}
+
+	prof.LastUsedAt = time.Now().Format("2006-01-02 15:04")
+	_, _ = core.UpsertProfile(*prof)
+	core.AppendEvent("info", "启动独立账号分身", fmt.Sprintf("%s · %s (%s)", prof.Name, exitInfo.CountryName, exitInfo.MaskedIP))
+	return nil
+}
+
 func (c *Controller) OpenClaudeDesktop(ctx context.Context) error {
 	appPath := c.adapter.FindClaudeDesktopApp()
 	if appPath == "" {
@@ -581,7 +920,7 @@ func (c *Controller) OpenClaudeDesktop(ctx context.Context) error {
 
 	cfg := core.LoadConfig()
 	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
-		if _, err := c.ensureRelayRunning(cfg.Upstream); err != nil {
+		if _, err := c.ensureRelayRunning(cfg); err != nil {
 			return err
 		}
 	}
@@ -645,9 +984,18 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 	port, portOpen := c.resolveActiveChannelPort(cfg)
 
 	if cfg.ChannelMode == core.ChannelUpstream && !portOpen && cfg.Upstream.IsValid() {
-		inProcRelay := core.NewRelayServer(cfg.Upstream, c.adapter.DetectSystemProxyPort)
+		inProcRelay := core.NewRelayServer(
+			cfg.Upstream,
+			c.adapter.DetectSystemProxyPort,
+			core.WithAllowClaudeOnly(cfg.AllowClaudeOnly),
+			core.WithBackupUpstream(cfg.BackupUpstream),
+			core.WithTrafficMeter(core.DefaultTrafficMeter()),
+		)
 		if rPort, err := inProcRelay.Start(); err == nil {
-			defer inProcRelay.Stop()
+			defer func() {
+				inProcRelay.Stop()
+				core.DefaultTrafficMeter().Flush()
+			}()
 			port = rPort
 			portOpen = true
 			keepAliveRelay = true
@@ -779,7 +1127,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 			return
 		}
 		if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
-			_, _ = c.ensureRelayRunning(cfg.Upstream)
+			_, _ = c.ensureRelayRunning(cfg)
 		}
 
 		c.mu.RLock()
@@ -793,7 +1141,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 			return
 		}
 
-		cfgSig := fmt.Sprint(cfg.ChannelMode, cfg.AutoPort, cfg.CustomPort, cfg.Upstream.Key())
+		cfgSig := fmt.Sprint(cfg.ChannelMode, cfg.AutoPort, cfg.CustomPort, cfg.Upstream.Key(), cfg.BackupUpstream.Key(), cfg.AllowClaudeOnly)
 		channelHealthy := st.open
 		if cfg.ChannelMode == core.ChannelLocal {
 			channelHealthy = st.open && (st.tun || st.sysPort > 0)

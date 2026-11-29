@@ -262,27 +262,28 @@ type StatusSnapshot struct {
 	UpdatedAt            string   `json:"updatedAt"`
 }
 
-// SelfTestResult holds the result of a comprehensive 4-point anti-leak drill.
+// SelfTestResult holds the result of a comprehensive 5-point anti-leak and IP purity drill.
 type SelfTestResult struct {
 	// DirectLeakBlocked is true only when the kernel was seen refusing a
 	// direct connection; DirectVerified is false when the drill could not
 	// tell either way (e.g. Windows without kernel sandbox or offline), which is never a pass.
-	DirectLeakBlocked bool   `json:"directLeakBlocked"`
-	DirectVerified    bool   `json:"directVerified"`
-	IPv6LeakBlocked   bool   `json:"ipv6LeakBlocked"`
-	IPv6Verified      bool   `json:"ipv6Verified"`
-	ProxyPassOK       bool   `json:"proxyPassOk"`
-	RouteConsistent   bool   `json:"routeConsistent"`
-	ChannelMode       string `json:"channelMode"`
-	ProxyPort         int    `json:"proxyPort"`
-	ExitCountry       string `json:"exitCountry"`
-	ExitCountryName   string `json:"exitCountryName"`
-	ExitIPMasked      string `json:"exitIpMasked"`
-	ExitNodeLabel     string `json:"exitNodeLabel,omitempty"`
-	EffectiveTimezone string `json:"effectiveTimezone"`
-	ExitRestricted    bool   `json:"exitRestricted"`
-	DirectDetail      string `json:"directDetail"`
-	IPv6Detail        string `json:"ipv6Detail"`
-	ProxyDetail       string `json:"proxyDetail"`
-	RouteDetail       string `json:"routeDetail"`
+	DirectLeakBlocked bool          `json:"directLeakBlocked"`
+	DirectVerified    bool          `json:"directVerified"`
+	IPv6LeakBlocked   bool          `json:"ipv6LeakBlocked"`
+	IPv6Verified      bool          `json:"ipv6Verified"`
+	ProxyPassOK       bool          `json:"proxyPassOk"`
+	RouteConsistent   bool          `json:"routeConsistent"`
+	ChannelMode       string        `json:"channelMode"`
+	ProxyPort         int           `json:"proxyPort"`
+	ExitCountry       string        `json:"exitCountry"`
+	ExitCountryName   string        `json:"exitCountryName"`
+	ExitIPMasked      string        `json:"exitIpMasked"`
+	ExitNodeLabel     string        `json:"exitNodeLabel,omitempty"`
+	EffectiveTimezone string        `json:"effectiveTimezone"`
+	ExitRestricted    bool          `json:"exitRestricted"`
+	DirectDetail      string        `json:"directDetail"`
+	IPv6Detail        string        `json:"ipv6Detail"`
+	ProxyDetail       string        `json:"proxyDetail"`
+	RouteDetail       string        `json:"routeDetail"`
+	Purity            *PurityResult `json:"purity,omitempty"`
 }

@@ -90,6 +90,7 @@ func normalizeProfile(p *AccountProfile) {
 	if p.ChannelMode != ProfileChannelUpstream {
 		p.ChannelMode = ProfileChannelDefault
 	}
+	unsealUpstreamInPlace(&p.Upstream)
 	if strings.TrimSpace(p.Upstream.Protocol) == "" {
 		p.Upstream.Protocol = UpstreamProtoAuto
 	}
@@ -148,6 +149,9 @@ func saveProfilesLocked(list []AccountProfile) error {
 		p := list[i]
 		normalizeProfile(&p)
 		if err := ValidateProfileID(p.ID); err != nil {
+			return err
+		}
+		if err := sealUpstreamForDisk(&p.Upstream); err != nil {
 			return err
 		}
 		cleaned = append(cleaned, p)

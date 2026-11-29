@@ -28,6 +28,7 @@ var (
 	// Navigation
 	NavOverviewSVG = glyph(`<rect x="3.5" y="3.5" width="7" height="7"/><rect x="13.5" y="3.5" width="7" height="7"/><rect x="3.5" y="13.5" width="7" height="7"/><path d="M17 13.5v7M13.5 17h7"/>`)
 	NavNetworkSVG  = glyph(`<rect x="9.5" y="2.5" width="5" height="5"/><rect x="2.5" y="16.5" width="5" height="5"/><rect x="16.5" y="16.5" width="5" height="5"/><path d="M12 7.5V12M5 16.5V12h14v4.5"/>`)
+	NavProfilesSVG = glyph(`<rect x="3" y="6" width="13.5" height="14"/><path d="M8.5 6V3.5H21v13h-4.5"/><path d="M6.5 10.5h6.5M6.5 14.5h4.5"/>`)
 	NavGuardSVG    = glyph(shieldPath + `<rect x="10" y="9.5" width="4" height="4"/>`)
 	NavDiagSVG     = glyph(`<rect x="2.5" y="4" width="19" height="16"/><path d="m6.5 9 3 3-3 3"/><path d="M12.5 15h5"/>`)
 	NavSystemSVG   = glyph(`<path d="M3.5 6H13M17 6h3.5M3.5 12H7M11 12h9.5M3.5 18H15M19 18h1.5"/><rect x="13" y="4" width="4" height="4"/><rect x="7" y="10" width="4" height="4"/><rect x="15" y="16" width="4" height="4"/>`)
@@ -57,6 +58,8 @@ var (
 
 	// Actions & feedback
 	RefreshSVG = glyph(`<path d="M19.5 10A8 8 0 0 0 5.2 7.5"/><path d="M4.5 3.5v4.5H9"/><path d="M4.5 14a8 8 0 0 0 14.3 2.5"/><path d="M19.5 20.5V16H15"/>`)
+	PlusSVG    = glyph(`<path d="M12 5v14M5 12h14"/>`)
+	CopySVG    = glyph(`<rect x="8.5" y="8.5" width="11.5" height="11.5"/><path d="M15.5 8.5V4H4v11.5h4.5"/>`)
 	PlaySVG    = glyph(`<path d="M7 4.5v15L19 12z"/>`)
 	LaunchSVG  = glyph(`<path d="M13.5 3.5h7v7"/><path d="M20.5 3.5 11 13"/><path d="M18 14v6.5H3.5V6H10"/>`)
 	ArrowSVG   = glyph(`<path d="M4 12h15"/><path d="M13.5 6.5 19 12l-5.5 5.5"/>`)

@@ -34,6 +34,7 @@ const (
 const (
 	pageOverview = "overview"
 	pageNetwork  = "network"
+	pageProfiles = "profiles"
 	pageGuard    = "guard"
 	pageDiag     = "diagnostics"
 	pageSystem   = "system"
@@ -51,12 +52,13 @@ type navGroup struct {
 
 var navGroups = []navGroup{
 	{"MONITOR", []navEntry{
-		{pageOverview, "概览", "实时防护状态与网络环境总览", NavOverviewSVG},
+		{pageOverview, "概览", "实时防护状态、守护流量与网络环境总览", NavOverviewSVG},
 		{pageNetwork, "网络", "专属 IP / 本地代理通道、出口与虚拟时区", NavNetworkSVG},
 	}},
 	{"DEFENSE", []navEntry{
+		{pageProfiles, "分身", "多账号独立会话目录、专属节点与时区隔离", NavProfilesSVG},
 		{pageGuard, "防护", "终端 CLI、编辑器插件与桌面端的防直连接管", NavGuardSVG},
-		{pageDiag, "诊断", "四合一防漏自检与运行事件日志", NavDiagSVG},
+		{pageDiag, "诊断", "五合一防漏纯净度自检与运行事件日志", NavDiagSVG},
 	}},
 	{"SYSTEM", []navEntry{
 		{pageSystem, "系统", "版本信息、受限地区与维护操作", NavSystemSVG},
@@ -86,43 +88,62 @@ type DesktopUI struct {
 	startShown bool
 
 	// UI-thread state
-	page             string
-	snap             core.StatusSnapshot
-	hasSnap          bool
-	snapAt           time.Time
-	cfg              core.Config
-	switchOn         bool
-	channelSeg       int // 0 = 本地代理, 1 = 专属 IP
-	portMode         int // 0 = 自动识别, 1 = 手动指定
-	portInput        string
-	tzMode           string
-	localeOn         bool
-	autoStartOn      bool
-	guardDeskOn      bool
-	ideProtectOn     bool
-	busy             bool
-	testing          bool
-	feedback         string
-	feedbackTone     tone
-	events           []logEvent
-	lastTest         *core.SelfTestResult
-	lastTestAt       string
-	lastTestDuration time.Duration
-	confirmUninstall bool
+	page              string
+	snap              core.StatusSnapshot
+	hasSnap           bool
+	snapAt            time.Time
+	cfg               core.Config
+	switchOn          bool
+	channelSeg        int // 0 = 本地代理, 1 = 专属 IP
+	portMode          int // 0 = 自动识别, 1 = 手动指定
+	portInput         string
+	tzMode            string
+	localeOn          bool
+	autoStartOn       bool
+	guardDeskOn       bool
+	ideProtectOn      bool
+	allowClaudeOnlyOn bool
+	profiles          []core.AccountProfile
+	busy              bool
+	testing           bool
+	feedback          string
+	feedbackTone      tone
+	events            []logEvent
+	lastTest          *core.SelfTestResult
+	lastTestAt        string
+	lastTestDuration  time.Duration
+	confirmUninstall  bool
 
 	// Dedicated IP modal state
-	showUpstreamModal bool
-	upQuickLine       string
-	upLabel           string
-	upHost            string
-	upPort            string
-	upUser            string
-	upPass            string
-	upProtoSeg        int // 0=自动, 1=HTTP, 2=SOCKS5, 3=HTTPS
-	upDialSeg         int // 0=智能兼容, 1=借道梯子, 2=强制直连
-	modalBusy         bool
-	modalFeedback     string
-	modalLevel        int
+	showUpstreamModal  bool
+	upBundled          bool
+	upQuickLine        string
+	upLabel            string
+	upHost             string
+	upPort             string
+	upUser             string
+	upPass             string
+	upBackupLine       string
+	upBackupConfigured bool
+	upClearBackup      bool
+	upAllowClaudeOnly  bool
+	upProtoSeg         int // 0=自动, 1=HTTP, 2=SOCKS5, 3=HTTPS
+	upDialSeg          int // 0=智能兼容, 1=借道梯子, 2=强制直连
+	modalBusy          bool
+	modalFeedback      string
+	modalLevel         int
+
+	// Multi-Account Profile modal state
+	showProfileModal     bool
+	profEditID           string
+	profName             string
+	profChanSeg          int // 0=跟随主通道, 1=独立静态 IP
+	profProxyLine        string
+	profUpstreamLabel    string
+	profTZMode           string
+	profExistingUpstream core.UpstreamConfig
+	profModalFeedback    string
+	profModalLevel       int
 }
 
 func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
@@ -135,23 +156,31 @@ func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
 	if cfg.ChannelMode == core.ChannelUpstream {
 		cseg = 1
 	}
-	d := &DesktopUI{
-		ctrl:         ctrl,
-		startShown:   showOnLaunch,
-		page:         pageOverview,
-		cfg:          cfg,
-		switchOn:     cfg.Enabled,
-		channelSeg:   cseg,
-		portMode:     mode,
-		portInput:    strconv.Itoa(cfg.CustomPort),
-		tzMode:       cfg.TimezoneMode,
-		localeOn:     cfg.LocaleAlign,
-		autoStartOn:  cfg.AutoStart,
-		guardDeskOn:  cfg.GuardDesktopLaunch,
-		ideProtectOn: cfg.ProtectIDEExtensions,
-		events:       loadEventLog(),
+	var profs []core.AccountProfile
+	if ctrl != nil {
+		profs = ctrl.ListProfiles()
+	} else {
+		profs = core.LoadProfiles()
 	}
-	d.loadUpstreamDraft(cfg.Upstream)
+	d := &DesktopUI{
+		ctrl:              ctrl,
+		startShown:        showOnLaunch,
+		page:              pageOverview,
+		cfg:               cfg,
+		switchOn:          cfg.Enabled,
+		channelSeg:        cseg,
+		portMode:          mode,
+		portInput:         strconv.Itoa(cfg.CustomPort),
+		tzMode:            cfg.TimezoneMode,
+		localeOn:          cfg.LocaleAlign,
+		autoStartOn:       cfg.AutoStart,
+		guardDeskOn:       cfg.GuardDesktopLaunch,
+		ideProtectOn:      cfg.ProtectIDEExtensions,
+		allowClaudeOnlyOn: cfg.AllowClaudeOnly,
+		profiles:          profs,
+		events:            loadEventLog(),
+	}
+	d.loadUpstreamDraft(cfg)
 	return d
 }
 
@@ -164,6 +193,9 @@ type Preview struct {
 	Tone              int // 0 = neutral, 1 = success, 2 = warning, 3 = danger
 	Dark              bool
 	OpenUpstreamModal bool
+	BundledUpstream   bool
+	OpenProfileModal  bool
+	Profiles          []core.AccountProfile
 	Test              *core.SelfTestResult
 	Events            [][3]string // time, tone ("ok"/"warn"/"err"/""), text
 }
@@ -183,30 +215,46 @@ func RenderPreview(pv Preview) *image.RGBA {
 		pport = 7890
 	}
 	d := &DesktopUI{
-		page:              pv.Page,
-		snap:              pv.Snap,
-		hasSnap:           true,
-		cfg:               core.DefaultConfig(),
-		switchOn:          pv.Snap.Enabled,
-		channelSeg:        cseg,
-		portMode:          pv.PortMode,
-		portInput:         strconv.Itoa(pport),
-		tzMode:            tzm,
-		localeOn:          pv.Snap.LocaleAlign,
-		autoStartOn:       pv.Snap.AutoStart,
-		guardDeskOn:       pv.Snap.GuardDesktopLaunch,
-		ideProtectOn:      pv.Snap.ProtectIDEExtensions,
-		feedback:          pv.Feedback,
-		feedbackTone:      tone(pv.Tone),
-		lastTest:          pv.Test,
-		showUpstreamModal: pv.OpenUpstreamModal,
-		upLabel:           "美西原生 ISP",
-		upHost:            "us-west.isp.example",
-		upPort:            "10002",
-		upUser:            "example",
+		page:               pv.Page,
+		snap:               pv.Snap,
+		hasSnap:            true,
+		cfg:                core.DefaultConfig(),
+		switchOn:           pv.Snap.Enabled,
+		channelSeg:         cseg,
+		portMode:           pv.PortMode,
+		portInput:          strconv.Itoa(pport),
+		tzMode:             tzm,
+		localeOn:           pv.Snap.LocaleAlign,
+		autoStartOn:        pv.Snap.AutoStart,
+		guardDeskOn:        pv.Snap.GuardDesktopLaunch,
+		ideProtectOn:       pv.Snap.ProtectIDEExtensions,
+		allowClaudeOnlyOn:  pv.Snap.AllowClaudeOnly,
+		profiles:           pv.Profiles,
+		feedback:           pv.Feedback,
+		feedbackTone:       tone(pv.Tone),
+		lastTest:           pv.Test,
+		showUpstreamModal:  pv.OpenUpstreamModal,
+		upBundled:          pv.BundledUpstream,
+		upBackupConfigured: pv.Snap.BackupConfigured,
+		upAllowClaudeOnly:  pv.Snap.AllowClaudeOnly,
+		upLabel:            "美西原生独享",
+		upHost:             "us-west.isp.example",
+		upPort:             "10002",
+		upUser:             "example",
+		showProfileModal:   pv.OpenProfileModal,
+		profName:           "工作账号",
+		profChanSeg:        1,
+		profTZMode:         core.TimezoneAuto,
+		profUpstreamLabel:  "美东原生独享",
+	}
+	if pv.BundledUpstream {
+		d.upHost = ""
+		d.upPort = ""
+		d.upUser = ""
+		d.upPass = ""
 	}
 	if pv.OpenUpstreamModal {
-		d.modalFeedback = "✓ 连通正常：美国 · 179.253.*.* · ISP 住宅 (借道 :7890)"
+		d.modalFeedback = "✓ 连通正常：美国 · 198.51.*.* · ISP 住宅 (借道 :7890)"
 		d.modalLevel = 1
 	}
 	if d.page == "" {
@@ -229,16 +277,30 @@ func RenderPreview(pv Preview) *image.RGBA {
 	return ui.Render(view, PanelWidth, PanelHeight, 2.0)
 }
 
-func (d *DesktopUI) loadUpstreamDraft(u core.UpstreamConfig) {
+func (d *DesktopUI) loadUpstreamDraft(cfg core.Config) {
+	u := cfg.Upstream
+	d.upAllowClaudeOnly = cfg.AllowClaudeOnly
+	d.upBackupLine = ""
+	d.upBackupConfigured = cfg.BackupUpstream.IsValid()
+	d.upClearBackup = false
 	d.upLabel = u.Label
-	d.upHost = u.Host
-	if u.Port > 0 {
-		d.upPort = strconv.Itoa(u.Port)
-	} else {
+	if u.Bundled && (u.IsValid() || strings.TrimSpace(u.SealedSecret) != "") {
+		d.upBundled = true
+		d.upHost = ""
 		d.upPort = ""
+		d.upUser = ""
+		d.upPass = ""
+	} else {
+		d.upBundled = false
+		d.upHost = u.Host
+		if u.Port > 0 {
+			d.upPort = strconv.Itoa(u.Port)
+		} else {
+			d.upPort = ""
+		}
+		d.upUser = u.Username
+		d.upPass = u.Password
 	}
-	d.upUser = u.Username
-	d.upPass = u.Password
 	switch strings.ToLower(u.Protocol) {
 	case core.UpstreamProtoHTTP:
 		d.upProtoSeg = 1
@@ -260,6 +322,18 @@ func (d *DesktopUI) loadUpstreamDraft(u core.UpstreamConfig) {
 }
 
 func (d *DesktopUI) applyParsedUpstream(u core.UpstreamConfig) {
+	if u.Bundled {
+		d.upBundled = true
+		d.upHost = ""
+		d.upPort = ""
+		d.upUser = ""
+		d.upPass = ""
+		if u.Label != "" {
+			d.upLabel = u.Label
+		}
+		return
+	}
+	d.upBundled = false
 	d.upHost = u.Host
 	d.upPort = strconv.Itoa(u.Port)
 	d.upUser = u.Username
@@ -276,53 +350,142 @@ func (d *DesktopUI) applyParsedUpstream(u core.UpstreamConfig) {
 	}
 }
 
+func (d *DesktopUI) selectedProtoMode() string {
+	switch d.upProtoSeg {
+	case 1:
+		return core.UpstreamProtoHTTP
+	case 2:
+		return core.UpstreamProtoSOCKS5
+	case 3:
+		return core.UpstreamProtoHTTPS
+	default:
+		return core.UpstreamProtoAuto
+	}
+}
+
+func (d *DesktopUI) selectedDialMode() string {
+	switch d.upDialSeg {
+	case 1:
+		return core.DialChain
+	case 2:
+		return core.DialDirect
+	default:
+		return core.DialAuto
+	}
+}
+
 func (d *DesktopUI) buildUpstreamFromDraft() (core.UpstreamConfig, error) {
-	if strings.TrimSpace(d.upHost) == "" && strings.TrimSpace(d.upQuickLine) != "" {
-		if parsed, err := core.ParseProxyLine(d.upQuickLine); err == nil {
-			d.applyParsedUpstream(parsed)
-		} else {
+	qline := strings.TrimSpace(d.upQuickLine)
+	if strings.TrimSpace(d.upHost) == "" && qline != "" {
+		if strings.HasPrefix(strings.ToLower(qline), core.ActivationTokenPrefix) {
+			payload, err := core.DecodeActivationToken(qline)
+			if err != nil {
+				return core.UpstreamConfig{}, err
+			}
+			u := payload.Upstream
+			u.Bundled = true
+			if lbl := strings.TrimSpace(d.upLabel); lbl != "" {
+				u.Label = lbl
+			}
+			u.DialMode = d.selectedDialMode()
+			return u, nil
+		}
+		parsed, err := core.ParseProxyLine(qline)
+		if err != nil {
 			return core.UpstreamConfig{}, err
+		}
+		d.applyParsedUpstream(parsed)
+	}
+	if strings.TrimSpace(d.upHost) == "" && d.upBundled {
+		cfg := core.LoadConfig()
+		if cfg.Upstream.IsValid() {
+			u := cfg.Upstream
+			u.Bundled = true
+			if lbl := strings.TrimSpace(d.upLabel); lbl != "" {
+				u.Label = lbl
+			}
+			u.DialMode = d.selectedDialMode()
+			return u, nil
 		}
 	}
 	host := strings.TrimSpace(d.upHost)
 	port, err := strconv.Atoi(strings.TrimSpace(d.upPort))
 	if host == "" || err != nil || port <= 0 || port > 65535 {
-		return core.UpstreamConfig{}, fmt.Errorf("请填写有效的主机地址与端口号 (1~65535)")
-	}
-	proto := core.UpstreamProtoAuto
-	switch d.upProtoSeg {
-	case 1:
-		proto = core.UpstreamProtoHTTP
-	case 2:
-		proto = core.UpstreamProtoSOCKS5
-	case 3:
-		proto = core.UpstreamProtoHTTPS
-	}
-	dial := core.DialAuto
-	switch d.upDialSeg {
-	case 1:
-		dial = core.DialChain
-	case 2:
-		dial = core.DialDirect
+		return core.UpstreamConfig{}, fmt.Errorf("请粘贴 cg1:// 激活码或填写有效的主机地址与端口号")
 	}
 	return core.UpstreamConfig{
-		Protocol: proto,
+		Protocol: d.selectedProtoMode(),
 		Host:     host,
 		Port:     port,
 		Username: strings.TrimSpace(d.upUser),
 		Password: d.upPass,
 		Label:    strings.TrimSpace(d.upLabel),
-		DialMode: dial,
+		DialMode: d.selectedDialMode(),
+		Bundled:  false,
 	}, nil
 }
 
 func (d *DesktopUI) openUpstreamEditor() {
 	cfg := core.LoadConfig()
-	d.loadUpstreamDraft(cfg.Upstream)
+	d.loadUpstreamDraft(cfg)
 	d.upQuickLine = ""
 	d.modalFeedback = ""
 	d.modalLevel = 0
 	d.showUpstreamModal = true
+}
+
+func (d *DesktopUI) openProfileCreator() {
+	d.profEditID = ""
+	d.profName = fmt.Sprintf("账号 %d", len(d.profiles)+1)
+	d.profChanSeg = 0
+	d.profProxyLine = ""
+	d.profUpstreamLabel = ""
+	d.profTZMode = core.TimezoneAuto
+	d.profExistingUpstream = core.UpstreamConfig{}
+	d.profModalFeedback = ""
+	d.profModalLevel = 0
+	d.showProfileModal = true
+}
+
+func (d *DesktopUI) openProfileEditor(prof core.AccountProfile) {
+	d.profEditID = prof.ID
+	d.profName = prof.Name
+	if prof.ChannelMode == core.ProfileChannelUpstream {
+		d.profChanSeg = 1
+	} else {
+		d.profChanSeg = 0
+	}
+	d.profProxyLine = ""
+	d.profUpstreamLabel = prof.Upstream.Label
+	d.profTZMode = prof.TimezoneMode
+	if d.profTZMode == "" {
+		d.profTZMode = core.TimezoneAuto
+	}
+	d.profExistingUpstream = prof.Upstream
+	d.profModalFeedback = ""
+	d.profModalLevel = 0
+	d.showProfileModal = true
+}
+
+func (d *DesktopUI) popProfileTimezoneMenu() {
+	if d.win == nil || d.win.IsDestroyed() {
+		return
+	}
+	var items []*mygo.MenuItem
+	for _, opt := range core.TimezoneOptions {
+		val := opt.Value
+		items = append(items, &mygo.MenuItem{
+			Label:   opt.Label,
+			Type:    mygo.MenuItemRadio,
+			Checked: d.profTZMode == val || (d.profTZMode == "" && val == core.TimezoneAuto),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				d.dispatchUI(func() {
+					d.profTZMode = val
+				})
+			},
+		})
+	}
+	mygo.NewMenu(items).Popup(d.win)
 }
 
 func (d *DesktopUI) timezoneSummaryText() string {
@@ -413,8 +576,10 @@ func (d *DesktopUI) Ready() {
 	go func() {
 		snap := d.ctrl.Init(context.Background())
 		cfg := core.LoadConfig()
+		profs := d.ctrl.ListProfiles()
 		d.dispatchUI(func() {
-			d.loadUpstreamDraft(cfg.Upstream)
+			d.loadUpstreamDraft(cfg)
+			d.profiles = profs
 			d.applySnapshot(snap)
 		})
 	}()
@@ -509,6 +674,7 @@ func (d *DesktopUI) applySnapshot(snap core.StatusSnapshot) {
 	d.autoStartOn = snap.AutoStart
 	d.guardDeskOn = snap.GuardDesktopLaunch
 	d.ideProtectOn = snap.ProtectIDEExtensions
+	d.allowClaudeOnlyOn = snap.AllowClaudeOnly
 
 	if had {
 		switch {
@@ -699,7 +865,7 @@ func (d *DesktopUI) View(c *ui.Context) {
 	c.SetTheme(&t)
 	c.Root().Background(p.window)
 
-	if !d.showUpstreamModal {
+	if !d.showUpstreamModal && !d.showProfileModal {
 		if c.Shortcut(ui.Cmd, ui.KeyW) || c.Shortcut(0, ui.KeyEscape) {
 			d.closeWindowToTray()
 		}
@@ -726,6 +892,7 @@ func (d *DesktopUI) View(c *ui.Context) {
 	}
 
 	d.upstreamModal(c, p)
+	d.profileModal(c, p)
 
 	ui.Column(c).Fill().Children(func() {
 		ui.Row(c).Grow(1).AlignItems(ui.Stretch).Children(func() {
@@ -736,6 +903,8 @@ func (d *DesktopUI) View(c *ui.Context) {
 					switch d.page {
 					case pageNetwork:
 						d.networkPage(c, p)
+					case pageProfiles:
+						d.profilesPage(c, p)
 					case pageGuard:
 						d.guardPage(c, p)
 					case pageDiag:
@@ -784,7 +953,7 @@ func (d *DesktopUI) sidebar(c *ui.Context, p palette) {
 		sb.DragWindow()
 	}
 	sb.Children(func() {
-		ui.Row(c).Gap(10).Padding(0, 6, 6, 6).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(10).Padding(0, 6, 4, 6).AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Size(30, 30).Radius(8).Shrink(0).Center().
 				Gradient(p.accent, p.neon, 135).Shadow(0, 3, 10, 0, p.accent.Alpha(0.35)).Children(func() {
 				ui.Icon(c, PromptSVG).FontSize(16).TextColor(ui.RGB(255, 255, 255))
@@ -797,7 +966,7 @@ func (d *DesktopUI) sidebar(c *ui.Context, p palette) {
 
 		n := 0
 		for _, g := range navGroups {
-			eyebrow(c, g.title, p.tertiary).Padding(16, 8, 6, 8)
+			eyebrow(c, g.title, p.tertiary).Padding(12, 8, 5, 8)
 			for _, e := range g.items {
 				n++
 				d.navItem(c, p, e, n)
@@ -843,7 +1012,10 @@ func (d *DesktopUI) navItem(c *ui.Context, p palette, e navEntry, n int) {
 func (d *DesktopUI) navAlert(id string) tone {
 	switch id {
 	case pageNetwork:
-		if d.snap.Enabled && (!d.snap.ProxyPortOpen || d.snap.ExitRestricted) {
+		if d.snap.ExpiryStatus == core.ExpiryStatusExpired {
+			return toneBad
+		}
+		if (d.snap.Enabled && (!d.snap.ProxyPortOpen || d.snap.ExitRestricted)) || d.snap.ExpiryStatus == core.ExpiryStatusSoon {
 			return toneWarn
 		}
 	case pageGuard:
@@ -854,6 +1026,8 @@ func (d *DesktopUI) navAlert(id string) tone {
 		switch {
 		case d.lastTest == nil:
 		case (d.lastTest.DirectVerified && !d.lastTest.DirectLeakBlocked) || !d.lastTest.RouteConsistent:
+			return toneBad
+		case d.lastTest.Purity != nil && d.lastTest.Purity.Checked && d.lastTest.Purity.Score == 0:
 			return toneBad
 		case !d.lastTest.DirectVerified:
 			return toneWarn
@@ -921,11 +1095,18 @@ func (d *DesktopUI) pageHeader(c *ui.Context, p palette) {
 						d.triggerOpenClaude()
 					}
 				}
+			case pageProfiles:
+				if button(c, p, buttonPrimary, PlusSVG, "新建分身", d.busy).Clicked() {
+					d.openProfileCreator()
+				}
 			case pageGuard:
 				if button(c, p, buttonPrimary, LaunchSVG, "安全打开 Claude", d.busy).Clicked() {
 					d.triggerOpenClaude()
 				}
 			case pageDiag:
+				if button(c, p, buttonPlain, CopySVG, "复制脱敏诊断单", d.busy).Clicked() {
+					d.triggerCopySupportReport()
+				}
 				if button(c, p, buttonPrimary, PlaySVG, "运行自检", d.busy).Clicked() {
 					d.triggerSelfTest()
 				}
@@ -1104,19 +1285,88 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 	if d.modalBusy {
 		return
 	}
-	u, err := d.buildUpstreamFromDraft()
-	if err != nil {
-		d.modalFeedback = err.Error()
-		d.modalLevel = 2
-		return
+
+	var customBackup core.UpstreamConfig
+	hasCustomBackup := false
+	if bRaw := strings.TrimSpace(d.upBackupLine); bRaw != "" {
+		parsedB, bErr := core.ParseProxyLine(bRaw)
+		if bErr != nil {
+			d.modalFeedback = "备用节点格式错误：" + bErr.Error()
+			d.modalLevel = 2
+			return
+		}
+		parsedB.DialMode = d.selectedDialMode()
+		customBackup = parsedB
+		hasCustomBackup = true
 	}
+
+	qline := strings.TrimSpace(d.upQuickLine)
+	isActivationToken := strings.TrimSpace(d.upHost) == "" && strings.HasPrefix(strings.ToLower(qline), core.ActivationTokenPrefix)
+
+	var primary core.UpstreamConfig
+	if !isActivationToken {
+		var err error
+		primary, err = d.buildUpstreamFromDraft()
+		if err != nil {
+			d.modalFeedback = err.Error()
+			d.modalLevel = 2
+			return
+		}
+	}
+
+	allowClaudeOnly := d.upAllowClaudeOnly
+	clearBackup := d.upClearBackup
+	customLabel := strings.TrimSpace(d.upLabel)
+	selectedDial := d.selectedDialMode()
+
 	d.modalBusy = true
 	d.modalFeedback = "正在保存并启动本地零冲突中转…"
 	d.modalLevel = 0
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		snap, err := d.ctrl.SaveUpstream(ctx, u, true)
+
+		var snap core.StatusSnapshot
+		var err error
+		if isActivationToken {
+			snap, err = d.ctrl.ImportActivationToken(ctx, qline)
+			if err == nil {
+				cfg := core.LoadConfig()
+				needPatch := false
+				if customLabel != "" && customLabel != cfg.Upstream.Label {
+					cfg.Upstream.Label = customLabel
+					needPatch = true
+				}
+				if selectedDial != "" && selectedDial != cfg.Upstream.DialMode {
+					cfg.Upstream.DialMode = selectedDial
+					needPatch = true
+				}
+				if hasCustomBackup {
+					cfg.BackupUpstream = customBackup
+					needPatch = true
+				} else if clearBackup {
+					cfg.BackupUpstream = core.UpstreamConfig{Protocol: core.UpstreamProtoAuto, DialMode: core.DialAuto}
+					needPatch = true
+				}
+				if cfg.AllowClaudeOnly != allowClaudeOnly {
+					cfg.AllowClaudeOnly = allowClaudeOnly
+					needPatch = true
+				}
+				if needPatch {
+					snap, err = d.ctrl.SaveUpstreamWithBackup(ctx, cfg.Upstream, cfg.BackupUpstream, cfg.AllowClaudeOnly, true)
+				}
+			}
+		} else {
+			cfg := core.LoadConfig()
+			backup := cfg.BackupUpstream
+			if hasCustomBackup {
+				backup = customBackup
+			} else if clearBackup || (!primary.Bundled && backup.Bundled) {
+				backup = core.UpstreamConfig{Protocol: core.UpstreamProtoAuto, DialMode: core.DialAuto}
+			}
+			snap, err = d.ctrl.SaveUpstreamWithBackup(ctx, primary, backup, allowClaudeOnly, true)
+		}
+
 		d.dispatchUI(func() {
 			d.modalBusy = false
 			d.applySnapshot(snap)
@@ -1130,6 +1380,164 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 				d.report(toneGood, fmt.Sprintf("专属 IP 已就绪：%s (%s)", snap.ExitCountryName, snap.ExitIPMasked))
 			} else {
 				d.report(toneWarn, "已保存专属 IP："+snap.StatusNote)
+			}
+		})
+	}()
+}
+
+func (d *DesktopUI) triggerRefreshSubscription() {
+	if d.busy || d.modalBusy {
+		return
+	}
+	d.busy = true
+	d.modalBusy = true
+	d.progress("正在拉取远程加密订阅…")
+	if d.showUpstreamModal {
+		d.modalFeedback = "正在同步远程订阅节点与到期时间…"
+		d.modalLevel = 0
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		snap, err := d.ctrl.RefreshRemoteSubscription(ctx)
+		cfg := core.LoadConfig()
+		d.dispatchUI(func() {
+			d.busy = false
+			d.modalBusy = false
+			d.loadUpstreamDraft(cfg)
+			d.applySnapshot(snap)
+			if err != nil {
+				if d.showUpstreamModal {
+					d.modalFeedback = "订阅同步失败：" + err.Error()
+					d.modalLevel = 2
+				}
+				d.report(toneBad, "远程订阅同步失败："+err.Error())
+				return
+			}
+			if d.showUpstreamModal {
+				d.modalFeedback = "✓ 远程订阅已更新：" + snap.UpstreamSummary
+				d.modalLevel = 1
+			}
+			d.report(toneGood, "已同步远程订阅节点："+snap.UpstreamSummary)
+		})
+	}()
+}
+
+func (d *DesktopUI) triggerCopySupportReport() {
+	var report string
+	if d.ctrl != nil {
+		report = d.ctrl.BuildSupportReport()
+	} else {
+		var purity *core.PurityResult
+		if d.lastTest != nil {
+			purity = d.lastTest.Purity
+		}
+		var evs []string
+		for i := len(d.events) - 1; i >= 0 && len(evs) < 3; i-- {
+			evs = append(evs, fmt.Sprintf("%s %s", d.events[i].at, d.events[i].text))
+		}
+		report = core.FormatSupportDiagReport(d.snap, purity, evs)
+	}
+	mygo.Clipboard.WriteText(report)
+	d.report(toneGood, "已复制脱敏诊断单至剪贴板（不含真实 IP 与密钥）")
+}
+
+func (d *DesktopUI) triggerSaveProfileModal() {
+	name := strings.TrimSpace(d.profName)
+	if name == "" {
+		name = fmt.Sprintf("账号 %d", len(d.profiles)+1)
+	}
+	tz := strings.TrimSpace(d.profTZMode)
+	if tz == "" {
+		tz = core.TimezoneAuto
+	}
+	prof := core.AccountProfile{
+		ID:           d.profEditID,
+		Name:         name,
+		ChannelMode:  core.ProfileChannelDefault,
+		TimezoneMode: tz,
+	}
+	if d.profChanSeg == 1 {
+		prof.ChannelMode = core.ProfileChannelUpstream
+		rawLine := strings.TrimSpace(d.profProxyLine)
+		if rawLine != "" {
+			u, err := core.ParseProxyLine(rawLine)
+			if err != nil {
+				d.profModalFeedback = "节点格式错误：" + err.Error()
+				d.profModalLevel = 2
+				return
+			}
+			if lbl := strings.TrimSpace(d.profUpstreamLabel); lbl != "" {
+				u.Label = lbl
+			}
+			prof.Upstream = u
+		} else if d.profExistingUpstream.IsValid() {
+			u := d.profExistingUpstream
+			if lbl := strings.TrimSpace(d.profUpstreamLabel); lbl != "" {
+				u.Label = lbl
+			}
+			prof.Upstream = u
+		} else {
+			d.profModalFeedback = "请粘贴分身专属静态 IP 或 cg1:// 激活码"
+			d.profModalLevel = 2
+			return
+		}
+	}
+
+	var list []core.AccountProfile
+	var err error
+	if d.ctrl != nil {
+		list, err = d.ctrl.SaveProfile(prof)
+	} else {
+		list, err = core.UpsertProfile(prof)
+	}
+	if err != nil {
+		d.profModalFeedback = "保存失败：" + err.Error()
+		d.profModalLevel = 2
+		return
+	}
+	d.profiles = list
+	d.showProfileModal = false
+	d.report(toneGood, fmt.Sprintf("已保存账号分身「%s」(%s)", prof.Name, prof.ChannelSummary()))
+}
+
+func (d *DesktopUI) triggerDeleteProfile(id string) {
+	if d.busy {
+		return
+	}
+	var list []core.AccountProfile
+	var err error
+	if d.ctrl != nil {
+		list, err = d.ctrl.RemoveProfile(id)
+	} else {
+		list, err = core.DeleteProfile(id)
+	}
+	if err != nil {
+		d.report(toneBad, "删除分身失败："+err.Error())
+		return
+	}
+	d.profiles = list
+	d.report(toneNeutral, "已移除账号分身及其独立会话目录")
+}
+
+func (d *DesktopUI) triggerLaunchProfile(id string) {
+	if d.busy || d.ctrl == nil {
+		return
+	}
+	d.busy = true
+	d.progress("正在校验分身通道并启动独立 Claude 实例…")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		err := d.ctrl.LaunchProfile(ctx, id)
+		profs := d.ctrl.ListProfiles()
+		d.dispatchUI(func() {
+			d.busy = false
+			d.profiles = profs
+			if err != nil {
+				d.report(toneBad, "分身启动失败："+err.Error())
+			} else {
+				d.report(toneGood, "已安全启动独立 Claude 桌面分身实例")
 			}
 		})
 	}()
@@ -1231,7 +1639,7 @@ func (d *DesktopUI) triggerSelfTest() {
 		return
 	}
 	d.busy, d.testing = true, true
-	d.progress("正在执行四合一防直连自检…")
+	d.progress("正在执行五合一防漏与节点纯净度自检…")
 	start := time.Now()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1293,6 +1701,7 @@ func (d *DesktopUI) triggerUninstall() {
 		d.dispatchUI(func() {
 			d.busy = false
 			d.events = nil
+			d.profiles = nil
 			d.applySnapshot(snap)
 			d.report(toneNeutral, "已还原全部终端、编辑器与本地配置")
 		})

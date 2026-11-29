@@ -1,6 +1,8 @@
 package uiapp
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,17 +15,18 @@ func sampleSnapshot() core.StatusSnapshot {
 	return core.StatusSnapshot{
 		Version: core.Version, Platform: "darwin", Enabled: true, WatchdogActive: true,
 		ProxyPort: 7890, ProxyPortOpen: true, ProxyProtocol: "mixed", AutoPort: true,
-		TunInterface: "utun5", TunActive: true, ExitReachable: true, ExitIPMasked: "179.253.*.*",
+		TunInterface: "utun5", TunActive: true, ExitReachable: true, ExitIPMasked: "198.51.*.*",
 		ExitCountry: "US", ExitCountryName: "美国", ExitNodeType: "isp", ExitNodeLabel: "ISP 住宅",
 		ExitLatencyMs: 128, TimezoneMode: core.TimezoneAuto, EffectiveTimezone: "America/Los_Angeles",
-		LocaleAlign: true, GuardDesktopLaunch: true, ProtectIDEExtensions: true,
+		LocaleAlign: true, GuardDesktopLaunch: true, ProtectIDEExtensions: true, AllowClaudeOnly: true,
+		TodayTrafficBytes: 12_400_000, TotalTrafficBytes: 420_000_000, BlockedDomainCount: 5,
 		ProtectedIDEs: []string{"Cursor", "VS Code"}, StatusNote: "出口地区受支持",
 		ClaudeCLIPath: "/usr/local/bin/claude", ClaudeAppPath: "/Applications/Claude.app",
 		ClaudeAppInstalled: true, ClaudeAppRunning: true, UpdatedAt: "19:18:00",
 	}
 }
 
-// TestRenderEveryPage builds and paints every page (including Dedicated IP mode & modal)
+// TestRenderEveryPage builds and paints every page (including Profiles, Bundled/Expiry states, Purity & Modals)
 // in both appearances and several protection states, catching layout panics and nil dereferences.
 func TestRenderEveryPage(t *testing.T) {
 	on := sampleSnapshot()
@@ -38,14 +41,79 @@ func TestRenderEveryPage(t *testing.T) {
 	upstream := on
 	upstream.ChannelMode = core.ChannelUpstream
 	upstream.UpstreamConfigured = true
-	upstream.UpstreamSummary = "美西原生 ISP · us-west.isp.example:10002"
+	upstream.UpstreamSummary = "美西原生独享 · 预置加密节点"
+	upstream.BackupConfigured = true
+	upstream.ExpiresAt = "2026-12-01"
+	upstream.DaysRemaining = 2
+	upstream.ExpiryStatus = core.ExpiryStatusSoon
+	upstream.SubscriptionURL = "https://sub.isp.example/v1/token"
 	upstream.RelayActive, upstream.RelayPort, upstream.LocalChainPort = true, 17890, 7890
+
+	expired := upstream
+	expired.ExpiresAt = "2026-10-01"
+	expired.DaysRemaining = -12
+	expired.ExpiryStatus = core.ExpiryStatusExpired
+	expired.UsingBackupIP = true
+
+	sampleProfiles := []core.AccountProfile{
+		{
+			ID:           "prof-main01",
+			Name:         "主力账号",
+			ChannelMode:  core.ProfileChannelUpstream,
+			Upstream:     core.UpstreamConfig{Host: "us-west.isp.example", Port: 10002, Label: "美西独享", Bundled: true},
+			TimezoneMode: "America/Los_Angeles",
+			CreatedAt:    "2026-11-20 10:00",
+			LastUsedAt:   "2026-11-29 19:00",
+		},
+		{
+			ID:           "prof-work02",
+			Name:         "工作账号",
+			ChannelMode:  core.ProfileChannelDefault,
+			TimezoneMode: core.TimezoneAuto,
+			CreatedAt:    "2026-11-25 14:00",
+		},
+	}
+
+	purityNative := &core.PurityResult{
+		Checked:      true,
+		Score:        96,
+		Grade:        core.PurityGradeNative,
+		IsNative:     true,
+		NativeDetail: "双源地理库一致 (US)",
+		ASNType:      "isp",
+		LatencyMs:    118,
+		JitterMs:     8,
+		Summary:      "原生住宅 · 优 (96/100)",
+	}
+	purityHosting := &core.PurityResult{
+		Checked:      true,
+		Score:        58,
+		Grade:        core.PurityGradeHosting,
+		IsNative:     false,
+		NativeDetail: "数据中心 ASN",
+		ASNType:      "hosting",
+		LatencyMs:    180,
+		JitterMs:     45,
+		Summary:      "公共机房 · 一般 (58/100)",
+	}
 
 	tests := []*core.SelfTestResult{
 		nil,
-		{DirectLeakBlocked: true, DirectVerified: true, IPv6LeakBlocked: true, IPv6Verified: true, ProxyPassOK: true, RouteConsistent: true, DirectDetail: "ok", IPv6Detail: "ok", ProxyDetail: "ok", RouteDetail: "ok"},
-		{DirectVerified: false, IPv6Verified: false, RouteConsistent: true, DirectDetail: "未验证", IPv6Detail: "未验证", ProxyDetail: "当前未开启代理软件"},
-		{DirectVerified: true, DirectLeakBlocked: false, ExitRestricted: true, RouteConsistent: false, DirectDetail: "leak", ProxyDetail: "受限", RouteDetail: "mismatch"},
+		{
+			DirectLeakBlocked: true, DirectVerified: true, IPv6LeakBlocked: true, IPv6Verified: true,
+			ProxyPassOK: true, RouteConsistent: true,
+			DirectDetail: "ok", IPv6Detail: "ok", ProxyDetail: "ok", RouteDetail: "ok",
+			Purity: purityNative,
+		},
+		{
+			DirectVerified: false, IPv6Verified: false, ProxyPassOK: true, RouteConsistent: true,
+			DirectDetail: "未验证", IPv6Detail: "未验证", ProxyDetail: "ok", RouteDetail: "ok",
+			Purity: purityHosting,
+		},
+		{
+			DirectVerified: true, DirectLeakBlocked: false, ExitRestricted: true, RouteConsistent: false,
+			DirectDetail: "leak", ProxyDetail: "受限", RouteDetail: "mismatch",
+		},
 	}
 	events := [][3]string{{"19:12:04", "ok", "已开启"}, {"19:14:37", "warn", "断开"}, {"19:16:02", "err", "失败"}}
 
@@ -56,21 +124,55 @@ func TestRenderEveryPage(t *testing.T) {
 			t.Fatalf("%s: unexpected size %v", pv.Page, b)
 		}
 	}
-	for _, page := range []string{pageOverview, pageNetwork, pageGuard, pageDiag, pageSystem} {
-		for _, snap := range []core.StatusSnapshot{on, off, blocked, frozen, socks, upstream} {
+	for _, page := range []string{pageOverview, pageNetwork, pageProfiles, pageGuard, pageDiag, pageSystem} {
+		for _, snap := range []core.StatusSnapshot{on, off, blocked, frozen, socks, upstream, expired} {
 			for _, dark := range []bool{false, true} {
-				render(Preview{Snap: snap, Page: page, Dark: dark})
+				render(Preview{Snap: snap, Page: page, Dark: dark, Profiles: sampleProfiles})
 			}
 		}
 	}
 	for _, dark := range []bool{false, true} {
-		render(Preview{Snap: upstream, Page: pageNetwork, Dark: dark, OpenUpstreamModal: true})
+		render(Preview{Snap: upstream, Page: pageProfiles, Dark: dark, Profiles: nil})
+		render(Preview{Snap: upstream, Page: pageProfiles, Dark: dark, Profiles: sampleProfiles, OpenProfileModal: true})
+		render(Preview{Snap: upstream, Page: pageNetwork, Dark: dark, OpenUpstreamModal: true, BundledUpstream: false})
+		render(Preview{Snap: upstream, Page: pageNetwork, Dark: dark, OpenUpstreamModal: true, BundledUpstream: true})
 	}
 	for _, test := range tests {
-		render(Preview{Snap: on, Page: pageDiag, Test: test})
+		for _, dark := range []bool{false, true} {
+			render(Preview{Snap: upstream, Page: pageDiag, Dark: dark, Test: test})
+		}
 	}
 	for _, snap := range []core.StatusSnapshot{on, off, socks} {
 		render(Preview{Snap: snap, Page: pageNetwork, PortMode: 1})
+	}
+}
+
+func TestBundledUpstreamDraftNeverExposesCredentials(t *testing.T) {
+	var nonce [8]byte
+	_, _ = rand.Read(nonce[:])
+	dynCred := hex.EncodeToString(nonce[:])
+
+	cfg := core.DefaultConfig()
+	cfg.Upstream = core.UpstreamConfig{
+		Protocol: core.UpstreamProtoSOCKS5,
+		Host:     "us-west.isp.example",
+		Port:     10002,
+		Username: "u-" + dynCred[:6],
+		Password: dynCred,
+		Label:    "美西原生独享",
+		Bundled:  true,
+	}
+	d := &DesktopUI{}
+	d.loadUpstreamDraft(cfg)
+	if !d.upBundled {
+		t.Fatal("expected upBundled=true")
+	}
+	if d.upHost != "" || d.upPort != "" || d.upUser != "" || d.upPass != "" {
+		t.Fatalf("bundled upstream must never pre-fill raw host/port/user/pass, got host=%q port=%q user=%q pass=%q",
+			d.upHost, d.upPort, d.upUser, d.upPass)
+	}
+	if d.upLabel != "美西原生独享" {
+		t.Fatalf("expected label preserved, got %q", d.upLabel)
 	}
 }
 

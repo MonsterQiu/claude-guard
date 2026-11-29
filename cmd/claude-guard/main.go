@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -39,7 +40,7 @@ func main() {
 				os.Exit(core.RunLeakProbeV6())
 			}
 			os.Exit(core.RunLeakProbe())
-		case "on", "off", "status", "test", "uninstall", "gen-preset", "--help", "-h", "help":
+		case "on", "off", "status", "test", "uninstall", "gen-preset", "gen-token", "import-token", "--help", "-h", "help":
 			os.Exit(runCLI(selfExe, sub, rest))
 		case "--render-preview":
 			outDir := "."
@@ -105,8 +106,13 @@ func runCLI(selfExe, sub string, args []string) int {
 	autoPort := true
 	tzMode := ""
 	upstreamRaw := ""
+	backupRaw := ""
 	upstreamLabel := ""
 	dialMode := ""
+	expiresAt := ""
+	subURL := ""
+	tokenArg := ""
+	allowClaudeOnly := true
 	outFile := ""
 
 	for i := 0; i < len(args); i++ {
@@ -129,6 +135,11 @@ func runCLI(selfExe, sub string, args []string) int {
 				i++
 				upstreamRaw = args[i]
 			}
+		case "--backup-proxy":
+			if i+1 < len(args) {
+				i++
+				backupRaw = args[i]
+			}
 		case "--label":
 			if i+1 < len(args) {
 				i++
@@ -139,40 +150,96 @@ func runCLI(selfExe, sub string, args []string) int {
 				i++
 				dialMode = args[i]
 			}
+		case "--expires":
+			if i+1 < len(args) {
+				i++
+				expiresAt = args[i]
+			}
+		case "--sub-url":
+			if i+1 < len(args) {
+				i++
+				subURL = args[i]
+			}
+		case "--token":
+			if i+1 < len(args) {
+				i++
+				tokenArg = args[i]
+			}
+		case "--allow-all-domains":
+			allowClaudeOnly = false
 		case "--out":
 			if i+1 < len(args) {
 				i++
 				outFile = args[i]
 			}
+		default:
+			if sub == "import-token" && tokenArg == "" && !strings.HasPrefix(args[i], "-") {
+				tokenArg = args[i]
+			}
 		}
 	}
 
 	if sub == "gen-preset" {
-		return generatePresetBundle(upstreamRaw, upstreamLabel, dialMode, tzMode, outFile)
+		return generatePresetBundle(upstreamRaw, backupRaw, upstreamLabel, dialMode, tzMode, expiresAt, subURL, allowClaudeOnly, outFile)
+	}
+	if sub == "gen-token" {
+		return generateActivationTokenCLI(upstreamRaw, backupRaw, upstreamLabel, dialMode, expiresAt, subURL, allowClaudeOnly)
 	}
 
 	ctrl := platform.NewController(selfExe, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
+
+	if sub == "import-token" {
+		if strings.TrimSpace(tokenArg) == "" {
+			fmt.Fprintln(os.Stderr, "用法: claude-guard import-token <cg1://...> [--json]")
+			return 1
+		}
+		snap, err := ctrl.ImportActivationToken(ctx, tokenArg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "导入激活码失败:", err)
+			return 1
+		}
+		printOutput(snap, jsonMode)
+		return 0
+	}
 
 	if tzMode != "" {
 		_, _ = ctrl.UpdateTimezoneMode(ctx, tzMode)
 	}
 	if upstreamRaw != "" {
-		u, err := core.ParseProxyLine(upstreamRaw)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "专属 IP 格式错误:", err)
-			return 1
-		}
-		if upstreamLabel != "" {
-			u.Label = upstreamLabel
-		}
-		if dialMode != "" {
-			u.DialMode = dialMode
-		}
-		if _, err := ctrl.SaveUpstream(ctx, u, true); err != nil {
-			fmt.Fprintln(os.Stderr, "保存专属 IP 失败:", err)
-			return 1
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(upstreamRaw)), core.ActivationTokenPrefix) {
+			if _, err := ctrl.ImportActivationToken(ctx, upstreamRaw); err != nil {
+				fmt.Fprintln(os.Stderr, "导入专属激活码失败:", err)
+				return 1
+			}
+		} else {
+			u, err := core.ParseProxyLine(upstreamRaw)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "专属 IP 格式错误:", err)
+				return 1
+			}
+			if upstreamLabel != "" {
+				u.Label = upstreamLabel
+			}
+			if dialMode != "" {
+				u.DialMode = dialMode
+			}
+			var bu core.UpstreamConfig
+			if strings.TrimSpace(backupRaw) != "" {
+				bu, err = core.ParseProxyLine(backupRaw)
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "备用 IP 格式错误:", err)
+					return 1
+				}
+				if dialMode != "" {
+					bu.DialMode = dialMode
+				}
+			}
+			if _, err := ctrl.SaveUpstreamWithBackup(ctx, u, bu, allowClaudeOnly, true); err != nil {
+				fmt.Fprintln(os.Stderr, "保存专属 IP 失败:", err)
+				return 1
+			}
 		}
 	}
 
@@ -217,10 +284,34 @@ func runCLI(selfExe, sub string, args []string) int {
 			if res.RouteConsistent {
 				routeLbl = "PASS"
 			}
-			fmt.Printf("[1/4] IPv4 直连阻断: %s — %s\n", statusLabel(res.DirectVerified, res.DirectLeakBlocked), res.DirectDetail)
-			fmt.Printf("[2/4] IPv6 旁路阻断: %s — %s\n", statusLabel(res.IPv6Verified, res.IPv6LeakBlocked), res.IPv6Detail)
-			fmt.Printf("[3/4] 代理出口核验: %s — %s\n", proxyLbl, res.ProxyDetail)
-			fmt.Printf("[4/4] 分流路由一致: %s — %s\n", routeLbl, res.RouteDetail)
+			purityLbl := "SKIP"
+			purityDetail := "代理未就绪或受限，未执行纯净度探测"
+			if res.Purity != nil {
+				if !res.Purity.Checked {
+					purityLbl = "SKIP"
+					if res.Purity.Summary != "" {
+						purityDetail = res.Purity.Summary
+					}
+				} else {
+					switch {
+					case res.Purity.Score >= 75:
+						purityLbl = "PASS"
+					case res.Purity.Score >= 50:
+						purityLbl = "WARN"
+					default:
+						purityLbl = "FAIL"
+					}
+					purityDetail = res.Purity.Summary
+					if purityDetail == "" {
+						purityDetail = fmt.Sprintf("%s (%d/100)", res.Purity.Grade, res.Purity.Score)
+					}
+				}
+			}
+			fmt.Printf("[1/5] IPv4 直连阻断: %s — %s\n", statusLabel(res.DirectVerified, res.DirectLeakBlocked), res.DirectDetail)
+			fmt.Printf("[2/5] IPv6 旁路阻断: %s — %s\n", statusLabel(res.IPv6Verified, res.IPv6LeakBlocked), res.IPv6Detail)
+			fmt.Printf("[3/5] 代理出口核验: %s — %s\n", proxyLbl, res.ProxyDetail)
+			fmt.Printf("[4/5] 分流路由一致: %s — %s\n", routeLbl, res.RouteDetail)
+			fmt.Printf("[5/5] 节点纯净评级: %s — %s\n", purityLbl, purityDetail)
 		}
 	case "uninstall":
 		if err := ctrl.UninstallAll(); err != nil {
@@ -229,12 +320,58 @@ func runCLI(selfExe, sub string, args []string) int {
 		}
 		fmt.Println("已彻底还原并清理 Claude Guard 配置。")
 	default:
-		fmt.Println("用法: claude-guard [on|off|status|test|uninstall|gen-preset] [--proxy LINE] [--port PORT] [--tz MODE] [--json]")
+		fmt.Println("用法: claude-guard [on|off|status|test|uninstall|gen-preset|gen-token|import-token] [--proxy LINE] [--backup-proxy LINE] [--expires YYYY-MM-DD] [--sub-url URL] [--port PORT] [--tz MODE] [--json]")
 	}
 	return 0
 }
 
-func generatePresetBundle(proxyLine, label, dialMode, tzMode, outFile string) int {
+func generateActivationTokenCLI(proxyLine, backupLine, label, dialMode, expiresAt, subURL string, allowClaudeOnly bool) int {
+	u, err := core.ParseProxyLine(proxyLine)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "主代理格式校验失败:", err)
+		return 1
+	}
+	if label != "" {
+		u.Label = label
+	} else if u.Label == "" {
+		u.Label = "专属静态 IP"
+	}
+	if dialMode != "" {
+		u.DialMode = dialMode
+	}
+	u.Bundled = true
+
+	var backupPtr *core.UpstreamConfig
+	if strings.TrimSpace(backupLine) != "" {
+		bu, bErr := core.ParseProxyLine(backupLine)
+		if bErr != nil {
+			fmt.Fprintln(os.Stderr, "备用代理格式校验失败:", bErr)
+			return 1
+		}
+		if dialMode != "" {
+			bu.DialMode = dialMode
+		}
+		bu.Bundled = true
+		backupPtr = &bu
+	}
+
+	token, err := core.EncodeActivationToken(core.TokenPayload{
+		Upstream:        u,
+		BackupUpstream:  backupPtr,
+		Label:           u.Label,
+		ExpiresAt:       strings.TrimSpace(expiresAt),
+		SubscriptionURL: strings.TrimSpace(subURL),
+		AllowClaudeOnly: allowClaudeOnly,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "生成激活码失败:", err)
+		return 1
+	}
+	fmt.Println(token)
+	return 0
+}
+
+func generatePresetBundle(proxyLine, backupLine, label, dialMode, tzMode, expiresAt, subURL string, allowClaudeOnly bool, outFile string) int {
 	u, err := core.ParseProxyLine(proxyLine)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "代理格式校验失败:", err)
@@ -248,7 +385,28 @@ func generatePresetBundle(proxyLine, label, dialMode, tzMode, outFile string) in
 	if dialMode != "" {
 		u.DialMode = dialMode
 	}
-	u.Bundled = true
+	sealedPrimary, err := core.SealBundledUpstream(u)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "加密主节点凭证失败:", err)
+		return 1
+	}
+
+	var sealedBackup core.UpstreamConfig
+	if strings.TrimSpace(backupLine) != "" {
+		bu, bErr := core.ParseProxyLine(backupLine)
+		if bErr != nil {
+			fmt.Fprintln(os.Stderr, "备用代理格式校验失败:", bErr)
+			return 1
+		}
+		if dialMode != "" {
+			bu.DialMode = dialMode
+		}
+		sealedBackup, err = core.SealBundledUpstream(bu)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "加密备用节点凭证失败:", err)
+			return 1
+		}
+	}
 
 	var rnd [4]byte
 	_, _ = rand.Read(rnd[:])
@@ -261,7 +419,11 @@ func generatePresetBundle(proxyLine, label, dialMode, tzMode, outFile string) in
 		BundleID:             bundleID,
 		AutoEnable:           true,
 		ChannelMode:          core.ChannelUpstream,
-		Upstream:             u,
+		Upstream:             sealedPrimary,
+		BackupUpstream:       sealedBackup,
+		AllowClaudeOnly:      allowClaudeOnly,
+		ExpiresAt:            strings.TrimSpace(expiresAt),
+		SubscriptionURL:      strings.TrimSpace(subURL),
 		TimezoneMode:         tzMode,
 		LocaleAlign:          &tr,
 		AutoStart:            &tr,
@@ -305,16 +467,31 @@ func renderPreviewFiles(outDir string) int {
 		Version:              core.Version,
 		Platform:             "darwin",
 		Enabled:              true,
-		ChannelMode:          core.ChannelLocal,
+		ChannelMode:          core.ChannelUpstream,
+		UpstreamConfigured:   true,
+		UpstreamSummary:      "美西原生独享 · 预置加密节点",
+		UpstreamDialMode:     core.DialAuto,
+		BackupConfigured:     true,
+		AllowClaudeOnly:      true,
+		ExpiresAt:            "2026-12-31",
+		DaysRemaining:        32,
+		ExpiryStatus:         core.ExpiryStatusActive,
+		SubscriptionURL:      "https://sub.isp.example/v1/token",
+		TodayTrafficBytes:    18_432_000,
+		TotalTrafficBytes:    642_880_000,
+		BlockedDomainCount:   14,
+		RelayPort:            17890,
+		RelayActive:          true,
+		LocalChainPort:       7890,
 		WatchdogActive:       true,
-		ProxyPort:            7890,
+		ProxyPort:            17890,
 		ProxyPortOpen:        true,
-		ProxyProtocol:        "mixed",
+		ProxyProtocol:        "http",
 		AutoPort:             true,
 		TunInterface:         "utun5",
 		TunActive:            true,
 		ExitReachable:        true,
-		ExitIPMasked:         "179.253.*.*",
+		ExitIPMasked:         "198.51.*.*",
 		ExitCountry:          "US",
 		ExitCountryName:      "美国",
 		ExitNodeType:         "isp",
@@ -328,7 +505,7 @@ func renderPreviewFiles(outDir string) int {
 		ProtectIDEExtensions: true,
 		ProtectedIDEs:        []string{"Cursor", "VS Code"},
 		ExitRestricted:       false,
-		ExitLatencyMs:        128,
+		ExitLatencyMs:        118,
 		StatusNote:           "出口地区受支持",
 		ClaudeCLIPath:        "/Users/user/.local/bin/claude",
 		ClaudeAppPath:        "/Applications/Claude.app",
@@ -338,25 +515,39 @@ func renderPreviewFiles(outDir string) int {
 		UpdatedAt:            "19:18:00",
 	}
 
-	snapUpstream := snapOn
-	snapUpstream.ChannelMode = core.ChannelUpstream
-	snapUpstream.UpstreamConfigured = true
-	snapUpstream.UpstreamSummary = "美西原生 ISP · us-west.isp.example:10002"
-	snapUpstream.UpstreamDialMode = core.DialAuto
-	snapUpstream.RelayPort = 17890
-	snapUpstream.RelayActive = true
-	snapUpstream.LocalChainPort = 7890
-	snapUpstream.ProxyPort = 17890
+	snapSoon := snapOn
+	snapSoon.ExpiresAt = "2026-12-01"
+	snapSoon.DaysRemaining = 2
+	snapSoon.ExpiryStatus = core.ExpiryStatusSoon
 
-	snapOff := snapOn
+	snapLocal := snapOn
+	snapLocal.ChannelMode = core.ChannelLocal
+	snapLocal.ProxyPort = 7890
+	snapLocal.ProxyProtocol = "mixed"
+	snapLocal.ExpiresAt = ""
+	snapLocal.ExpiryStatus = ""
+	snapLocal.SubscriptionURL = ""
+
+	snapOff := snapLocal
 	snapOff.Enabled = false
 	snapOff.AutoPort = false
 
-	snapBlocked := snapOn
+	snapBlocked := snapLocal
 	snapBlocked.ProxyPortOpen = false
 	snapBlocked.ExitReachable = false
 	snapBlocked.TunActive = false
 
+	purityGood := &core.PurityResult{
+		Checked:      true,
+		Score:        96,
+		Grade:        core.PurityGradeNative,
+		IsNative:     true,
+		NativeDetail: "双源地理库一致 (US · America/Los_Angeles)，原生家庭宽带 ASN",
+		ASNType:      "isp",
+		LatencyMs:    118,
+		JitterMs:     9,
+		Summary:      "原生住宅 · 优 (96/100) · 双源地理库一致 (US)",
+	}
 	test := &core.SelfTestResult{
 		DirectLeakBlocked: true,
 		DirectVerified:    true,
@@ -364,11 +555,12 @@ func renderPreviewFiles(outDir string) int {
 		IPv6Verified:      true,
 		ProxyPassOK:       true,
 		RouteConsistent:   true,
-		ProxyPort:         7890,
+		ProxyPort:         17890,
 		DirectDetail:      "Seatbelt 内核已拒绝沙盒内直连 1.1.1.1:443 (operation not permitted)",
 		IPv6Detail:        "Seatbelt 内核已拒绝沙盒内直连 IPv6 [2606:4700:4700::1111]:443 (operation not permitted)",
-		ProxyDetail:       "经 127.0.0.1:7890 → 美国 (179.253.*.* · ISP 住宅) · America/Los_Angeles",
+		ProxyDetail:       "经 127.0.0.1:17890 → 美国 (198.51.*.* · ISP 住宅) · America/Los_Angeles",
 		RouteDetail:       "claude.ai 路由出口与主节点一致",
+		Purity:            purityGood,
 	}
 	unverified := &core.SelfTestResult{
 		DirectVerified:  false,
@@ -378,33 +570,63 @@ func renderPreviewFiles(outDir string) int {
 		ProxyPort:       7890,
 		DirectDetail:    "未启用 WFP 内核拦截，仅依靠代理参数与启动预检，无法验证裸连阻断（以管理员身份运行可启用 WFP）",
 		IPv6Detail:      "未启用 WFP 内核拦截（以管理员身份运行可激活 ALEConnectV6 内核级封锁）",
-		ProxyDetail:     "经 127.0.0.1:7890 → 美国 (179.253.*.* · ISP 住宅)",
+		ProxyDetail:     "经 127.0.0.1:7890 → 美国 (198.51.*.* · ISP 住宅)",
 		RouteDetail:     "claude.ai 路由出口与主节点一致",
+		Purity:          purityGood,
 	}
+
+	profiles := []core.AccountProfile{
+		{
+			ID:          "prof-main01",
+			Name:        "主力账号",
+			ChannelMode: core.ProfileChannelUpstream,
+			Upstream: core.UpstreamConfig{
+				Protocol: core.UpstreamProtoSOCKS5,
+				Host:     "us-west.isp.example",
+				Port:     10002,
+				Label:    "美西原生独享",
+				Bundled:  true,
+			},
+			TimezoneMode: "America/Los_Angeles",
+			CreatedAt:    "2026-11-20 10:00",
+			LastUsedAt:   "2026-11-29 19:10",
+		},
+		{
+			ID:           "prof-work02",
+			Name:         "工作账号",
+			ChannelMode:  core.ProfileChannelDefault,
+			TimezoneMode: core.TimezoneAuto,
+			CreatedAt:    "2026-11-24 14:30",
+			LastUsedAt:   "2026-11-29 18:42",
+		},
+	}
+
 	events := [][3]string{
 		{"19:12:04", "ok", "已开启防直连保护，终端、桌面端与编辑器插件即刻生效"},
-		{"19:14:37", "warn", "代理通道已断开，已阻断 Claude 联网"},
-		{"19:14:41", "ok", "代理通道已恢复监听 (127.0.0.1:7890)"},
-		{"19:16:02", "", "已切换至 Claude 专属静态 IP 通道（与本机梯子零冲突）"},
-		{"19:18:00", "ok", "自检通过 · 裸连已阻断 · 经 127.0.0.1:17890 → 美国 (179.253.*.*)"},
+		{"19:14:37", "warn", "拦截非 Claude 域名旁路请求，保护专属静态 IP 流量"},
+		{"19:16:02", "ok", "已加载加密预置节点（主备容灾就绪 · 凭证已脱敏保护）"},
+		{"19:18:00", "ok", "五合一自检通过 · 原生住宅 96/100 · 经 127.0.0.1:17890 → 美国 (198.51.*.*)"},
 	}
-	okMsg := "自检通过 · 裸连已阻断 · 经 127.0.0.1:7890 → 美国 (179.253.*.*)"
+	okMsg := "五合一自检通过 · 原生住宅 96/100 · 经 127.0.0.1:17890 → 美国 (198.51.*.*)"
 
 	previews := []struct {
 		name string
 		pv   uiapp.Preview
 	}{
-		{"overview", uiapp.Preview{Snap: snapOn, Page: "overview", Feedback: okMsg, Tone: 1, Events: events}},
-		{"overview_dark", uiapp.Preview{Snap: snapUpstream, Page: "overview", Feedback: okMsg, Tone: 1, Events: events, Dark: true}},
+		{"overview", uiapp.Preview{Snap: snapSoon, Page: "overview", Feedback: okMsg, Tone: 1, Events: events}},
+		{"overview_dark", uiapp.Preview{Snap: snapOn, Page: "overview", Feedback: okMsg, Tone: 1, Events: events, Dark: true}},
 		{"overview_blocked", uiapp.Preview{Snap: snapBlocked, Page: "overview", Feedback: "已阻止启动：未检测到运行中的代理软件", Tone: 3, Events: events}},
-		{"network", uiapp.Preview{Snap: snapOn, Page: "network", Events: events}},
-		{"network_upstream", uiapp.Preview{Snap: snapUpstream, Page: "network", Events: events}},
-		{"network_modal", uiapp.Preview{Snap: snapUpstream, Page: "network", OpenUpstreamModal: true, Events: events}},
+		{"network", uiapp.Preview{Snap: snapLocal, Page: "network", Events: events}},
+		{"network_upstream", uiapp.Preview{Snap: snapOn, Page: "network", Events: events}},
+		{"network_modal", uiapp.Preview{Snap: snapOn, Page: "network", OpenUpstreamModal: true, BundledUpstream: true, Events: events}},
 		{"network_manual_dark", uiapp.Preview{Snap: snapOff, Page: "network", PortMode: 1, Dark: true}},
+		{"profiles", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, Feedback: "已创建 2 个物理隔离账号分身", Tone: 1, Events: events}},
+		{"profiles_modal", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, OpenProfileModal: true, Events: events}},
+		{"profiles_dark", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, Dark: true, Events: events}},
 		{"guard", uiapp.Preview{Snap: snapOn, Page: "guard", Events: events}},
 		{"diagnostics", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Feedback: okMsg, Tone: 1, Test: test, Events: events}},
 		{"diagnostics_dark", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Test: test, Events: events, Dark: true}},
-		{"diagnostics_unverified", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Test: unverified, Events: events,
+		{"diagnostics_unverified", uiapp.Preview{Snap: snapLocal, Page: "diagnostics", Test: unverified, Events: events,
 			Feedback: "裸连阻断未验证 · " + unverified.DirectDetail, Tone: 2}},
 		{"system", uiapp.Preview{Snap: snapOn, Page: "system"}},
 	}
