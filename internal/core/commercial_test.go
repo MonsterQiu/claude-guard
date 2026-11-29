@@ -727,7 +727,12 @@ func handleSingleMockConnect(conn net.Conn, redirectTarget string) {
 		}
 		defer dst.Close()
 		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
-		go func() { _, _ = io.Copy(dst, br) }()
+		go func() {
+			_, _ = io.Copy(dst, br)
+			if cw, ok := dst.(closeWriter); ok {
+				_ = cw.CloseWrite()
+			}
+		}()
 		_, _ = io.Copy(conn, dst)
 		return
 	}
