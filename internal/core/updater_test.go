@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -637,15 +638,22 @@ func TestStageOrApplyUpdate_BundleAndWindowsExeSwap(t *testing.T) {
 	}
 	e2eManifest.Store(&builtE2E)
 
-	stageRes, err := DownloadAndStageUpdate(context.Background(), e2eSrv.URL+"/latest.json", "1.4.0", pubKey, 0, oldMacBin)
+	targetExe := oldMacBin
+	wantUpdatedBytes := "mac-bin-v1.5.0-e2e"
+	if runtime.GOOS == "windows" {
+		targetExe = oldWinExe
+		wantUpdatedBytes = "win-exe-v1.5.0-e2e"
+	}
+
+	stageRes, err := DownloadAndStageUpdate(context.Background(), e2eSrv.URL+"/latest.json", "1.4.0", pubKey, 0, targetExe)
 	if err != nil {
 		t.Fatalf("DownloadAndStageUpdate failed: %v", err)
 	}
 	if !stageRes.Applied {
 		t.Fatalf("expected DownloadAndStageUpdate Applied=true, got %+v", stageRes)
 	}
-	finalMacBin, err := os.ReadFile(oldMacBin)
-	if err != nil || string(finalMacBin) != "mac-bin-v1.5.0-e2e" {
-		t.Fatalf("finalMacBin = %q, err=%v", string(finalMacBin), err)
+	finalBin, err := os.ReadFile(targetExe)
+	if err != nil || string(finalBin) != wantUpdatedBytes {
+		t.Fatalf("finalBin = %q, want %q, err=%v", string(finalBin), wantUpdatedBytes, err)
 	}
 }
