@@ -63,6 +63,10 @@ func normalizeConfig(cfg *Config) {
 	if cfg.CustomPort <= 0 || cfg.CustomPort > 65535 || IsGuardRelayPort(cfg.CustomPort) {
 		cfg.CustomPort = 7890
 	}
+	if cfg.FastTerminalLaunch == nil {
+		fastLaunch := true
+		cfg.FastTerminalLaunch = &fastLaunch
+	}
 }
 
 func LoadConfig() Config {

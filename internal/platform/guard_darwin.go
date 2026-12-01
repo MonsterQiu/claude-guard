@@ -341,8 +341,18 @@ func (d *darwinAdapter) StartElevatedFirewall(string, []string) error {
 	return errors.New("macOS 不需要管理员权限")
 }
 
+func (d *darwinAdapter) IsKernelAutoTaskInstalled() bool { return false }
+
+func (d *darwinAdapter) SetKernelAutoTask(bool) error { return nil }
+
 // RunWFPHolder is Windows' elevated filter helper; macOS has none.
 func RunWFPHolder([]string) int { return 1 }
+
+// RunWFPDaemon is Windows' logon WFP background helper; macOS has none.
+func RunWFPDaemon([]string) int { return 1 }
+
+// RunWFPDaemonIfRequested dispatches __wfp-daemon on Windows; no-op on macOS.
+func RunWFPDaemonIfRequested([]string) (int, bool) { return 0, false }
 
 func (d *darwinAdapter) IDEWrapperPath() string {
 	return filepath.Join(core.BinDir(), "claude-ide-wrapper")

@@ -42,6 +42,12 @@ type windowsAdapter struct {
 	// (elevate_windows.go), and the event that tells it to stop.
 	helper     windows.Handle
 	helperStop windows.Handle
+
+	selfExe string
+
+	taskMu        sync.Mutex
+	taskCheckedAt time.Time
+	taskInstalled bool
 }
 
 func newPlatformAdapter() Adapter {
@@ -441,17 +447,41 @@ const (
 )
 
 func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	exePaths := validWFPExePaths(claudePaths)
+	_ = SaveWFPDesiredState(WFPDesiredState{
+		Enabled:       true,
+		ClaudePaths:   exePaths,
+		UninstallTask: false,
+	})
+	signalWFPDesiredEvent()
 
+	w.mu.Lock()
 	w.closeWfpLocked()
-	if engine, ok := openDynamicWFP(claudePaths); ok {
+	if engine, ok := openDynamicWFP(exePaths); ok {
 		w.wfpEngine = engine
+		selfExe := w.selfExe
+		w.mu.Unlock()
+		// When already elevated and AutoStart / KernelAutoTask is enabled, ensure
+		// the logon task is registered with zero extra UAC prompts.
+		if cfg := core.LoadConfig(); (cfg.AutoStart || cfg.KernelAutoTask) && os.Getenv("CLAUDE_GUARD_SKIP_RC") != "1" && !w.IsKernelAutoTaskInstalled() {
+			if exe := resolveWindowsSelfExe(selfExe); exe != "" {
+				if uid := currentWindowsUserPrincipal(); uid != "" {
+					if installWFPScheduledTask(exe, uid) == nil {
+						w.invalidateTaskCache()
+					}
+				}
+			}
+		}
 		return true
 	}
-	// Unelevated, this process cannot open the filter engine; an elevated
-	// helper the user started holds the same filters for it.
-	return w.helperAliveLocked()
+	alive := w.helperAliveLocked()
+	w.mu.Unlock()
+	if alive {
+		return true
+	}
+	// Unelevated, check whether the logon __wfp-daemon picked up wfp_desired.json
+	// and holds the dynamic WFP filters on our behalf.
+	return waitForWFPDaemonActive(250 * time.Millisecond)
 }
 
 // openDynamicWFP opens a dynamic WFP session and adds the anti-leak filters
@@ -557,10 +587,20 @@ func addDynamicAppFilters(engine uintptr, exePath string) bool {
 }
 
 func (w *windowsAdapter) DisableKernelFirewall() {
+	if prev, ok := LoadWFPDesiredState(); ok && !prev.UninstallTask {
+		prev.Enabled = core.LoadConfig().Enabled
+		_ = SaveWFPDesiredState(prev)
+	}
+	signalWFPDesiredEvent()
+
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	w.closeWfpLocked()
 	w.stopHelperLocked()
+	w.mu.Unlock()
+
+	if !core.LoadConfig().Enabled {
+		waitForWFPDaemonInactive(200 * time.Millisecond)
+	}
 }
 
 func (w *windowsAdapter) closeWfpLocked() {
@@ -645,6 +685,9 @@ func (w *windowsAdapter) UninstallCLIShim() error {
 }
 
 func (w *windowsAdapter) SetAutoStart(enable bool, selfExe string) error {
+	if selfExe != "" {
+		w.setSelfExe(selfExe)
+	}
 	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
 		return nil
 	}
@@ -656,6 +699,9 @@ func (w *windowsAdapter) SetAutoStart(enable bool, selfExe string) error {
 
 	if !enable {
 		_ = k.DeleteValue(winAutoStartValueName)
+		if !core.LoadConfig().KernelAutoTask && w.IsKernelAutoTaskInstalled() {
+			_ = w.SetKernelAutoTask(false)
+		}
 		return nil
 	}
 	if selfExe == "" {
@@ -876,6 +922,9 @@ func (w *windowsAdapter) TestDirectLeakBlocked(_ context.Context, _ int) (core.L
 	w.mu.Lock()
 	hasWfp := w.wfpEngine != 0 || w.helperAliveLocked()
 	w.mu.Unlock()
+	if !hasWfp && isWFPDaemonActive() {
+		hasWfp = true
+	}
 	if hasWfp {
 		return core.LeakUnverified, "WFP 内核规则已加载（仅放行本地回环与 Fake-IP），Windows 上无法在本进程做流量级验证"
 	}
@@ -886,6 +935,9 @@ func (w *windowsAdapter) TestIPv6LeakBlocked(_ context.Context) (core.LeakCheck,
 	w.mu.Lock()
 	hasWfp := w.wfpEngine != 0 || w.helperAliveLocked()
 	w.mu.Unlock()
+	if !hasWfp && isWFPDaemonActive() {
+		hasWfp = true
+	}
 	if hasWfp {
 		return core.LeakUnverified, "WFP ALEConnectV6 内核规则已加载（全量封锁 Claude IPv6 出站），Windows 上无法在本进程做流量级验证"
 	}

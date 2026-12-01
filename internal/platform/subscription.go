@@ -117,6 +117,7 @@ func (c *Controller) syncSubscription(ctx context.Context) (bool, error) {
 	}
 	next = core.LoadConfig()
 	if restart {
+		core.ClearVerifiedExit()
 		c.stopRelay()
 	}
 	if next.ChannelMode == core.ChannelUpstream {

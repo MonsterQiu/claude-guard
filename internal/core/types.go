@@ -157,11 +157,27 @@ type Config struct {
 	AutoStart              bool           `json:"autoStart"`
 	GuardDesktopLaunch     bool           `json:"guardDesktopLaunch"`
 	ProtectIDEExtensions   bool           `json:"protectIdeExtensions"`
+	FastTerminalLaunch     *bool          `json:"fastTerminalLaunch,omitempty"`
+	KernelAutoTask         bool           `json:"kernelAutoTask,omitempty"`
 	AppliedBundleID        string         `json:"appliedBundleId,omitempty"`
 	SafeTimezone           string         `json:"safeTimezone,omitempty"`
 }
 
+// FastTerminalLaunchEnabled reports whether terminal CLI launches may reuse a
+// fresh (<60s) verified exit cache when the local proxy/relay port is open.
+// Defaults to true when unset so upgrades from earlier configs benefit automatically.
+func (c Config) FastTerminalLaunchEnabled() bool {
+	return c.FastTerminalLaunch == nil || *c.FastTerminalLaunch
+}
+
+// SetFastTerminalLaunch sets FastTerminalLaunch without mutating any shared bool pointer.
+func (c *Config) SetFastTerminalLaunch(enabled bool) {
+	v := enabled
+	c.FastTerminalLaunch = &v
+}
+
 func DefaultConfig() Config {
+	fastLaunch := true
 	return Config{
 		Enabled:                false,
 		ChannelMode:            ChannelLocal,
@@ -176,6 +192,8 @@ func DefaultConfig() Config {
 		AutoStart:              false,
 		GuardDesktopLaunch:     true,
 		ProtectIDEExtensions:   true,
+		FastTerminalLaunch:     &fastLaunch,
+		KernelAutoTask:         false,
 	}
 }
 
@@ -249,6 +267,8 @@ type StatusSnapshot struct {
 	AutoStart            bool     `json:"autoStart"`
 	GuardDesktopLaunch   bool     `json:"guardDesktopLaunch"`
 	ProtectIDEExtensions bool     `json:"protectIdeExtensions"`
+	FastTerminalLaunch   bool     `json:"fastTerminalLaunch"`
+	KernelAutoTask       bool     `json:"kernelAutoTask,omitempty"`
 	ProtectedIDEs        []string `json:"protectedIdes,omitempty"`
 	ExitRestricted       bool     `json:"exitRestricted"`
 	StatusNote           string   `json:"statusNote"`
