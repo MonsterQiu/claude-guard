@@ -37,6 +37,11 @@ type windowsAdapter struct {
 	// pay every 2 seconds while Claude runs.
 	unprotFor string
 	unprotIs  bool
+
+	// The elevated helper holding the WFP filters for an unelevated guard
+	// (elevate_windows.go), and the event that tells it to stop.
+	helper     windows.Handle
+	helperStop windows.Handle
 }
 
 func newPlatformAdapter() Adapter {
@@ -194,7 +199,7 @@ func (w *windowsAdapter) IsClaudeDesktopRunning() bool {
 
 func (w *windowsAdapter) IsClaudeDesktopUnprotected() bool {
 	w.mu.Lock()
-	hasWfp := w.wfpEngine != 0
+	hasWfp := w.wfpEngine != 0 || w.helperAliveLocked()
 	protAt := w.protectedAt
 	w.mu.Unlock()
 	if hasWfp {
@@ -440,10 +445,22 @@ func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool 
 	defer w.mu.Unlock()
 
 	w.closeWfpLocked()
-	if len(claudePaths) == 0 {
-		return false
+	if engine, ok := openDynamicWFP(claudePaths); ok {
+		w.wfpEngine = engine
+		return true
 	}
+	// Unelevated, this process cannot open the filter engine; an elevated
+	// helper the user started holds the same filters for it.
+	return w.helperAliveLocked()
+}
 
+// openDynamicWFP opens a dynamic WFP session and adds the anti-leak filters
+// for each Claude executable; they last as long as the returned engine
+// handle, which needs administrator rights to open.
+func openDynamicWFP(claudePaths []string) (uintptr, bool) {
+	if len(claudePaths) == 0 {
+		return 0, false
+	}
 	namePtr, _ := windows.UTF16PtrFromString("Claude Guard Dynamic Anti-Leak")
 	sess := fwpmSession0{
 		displayData: fwpmDisplayData0{name: namePtr, description: namePtr},
@@ -453,7 +470,7 @@ func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool 
 	var engine uintptr
 	r1, _, _ := procFwpmEngineOpen0.Call(0, rpcCAuthnWinnt, 0, uintptr(unsafe.Pointer(&sess)), uintptr(unsafe.Pointer(&engine)))
 	if r1 != 0 || engine == 0 {
-		return false
+		return 0, false
 	}
 
 	addedAny := false
@@ -465,13 +482,11 @@ func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool 
 			addedAny = true
 		}
 	}
-
 	if !addedAny {
 		procFwpmEngineClose0.Call(engine)
-		return false
+		return 0, false
 	}
-	w.wfpEngine = engine
-	return true
+	return engine, true
 }
 
 func addDynamicAppFilters(engine uintptr, exePath string) bool {
@@ -545,6 +560,7 @@ func (w *windowsAdapter) DisableKernelFirewall() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.closeWfpLocked()
+	w.stopHelperLocked()
 }
 
 func (w *windowsAdapter) closeWfpLocked() {
@@ -858,7 +874,7 @@ func (w *windowsAdapter) netSignature() string {
 // so this process cannot run a traffic-level drill under them.
 func (w *windowsAdapter) TestDirectLeakBlocked(_ context.Context, _ int) (core.LeakCheck, string) {
 	w.mu.Lock()
-	hasWfp := w.wfpEngine != 0
+	hasWfp := w.wfpEngine != 0 || w.helperAliveLocked()
 	w.mu.Unlock()
 	if hasWfp {
 		return core.LeakUnverified, "WFP 内核规则已加载（仅放行本地回环与 Fake-IP），Windows 上无法在本进程做流量级验证"
@@ -868,7 +884,7 @@ func (w *windowsAdapter) TestDirectLeakBlocked(_ context.Context, _ int) (core.L
 
 func (w *windowsAdapter) TestIPv6LeakBlocked(_ context.Context) (core.LeakCheck, string) {
 	w.mu.Lock()
-	hasWfp := w.wfpEngine != 0
+	hasWfp := w.wfpEngine != 0 || w.helperAliveLocked()
 	w.mu.Unlock()
 	if hasWfp {
 		return core.LeakUnverified, "WFP ALEConnectV6 内核规则已加载（全量封锁 Claude IPv6 出站），Windows 上无法在本进程做流量级验证"

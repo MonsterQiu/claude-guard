@@ -35,6 +35,8 @@ func main() {
 		case "__wrap":
 			ctrl := platform.NewController(selfExe, nil)
 			os.Exit(ctrl.RunIDEWrapper(rest))
+		case "__wfp-hold":
+			os.Exit(platform.RunWFPHolder(rest))
 		case "__leakprobe":
 			if len(rest) > 0 && rest[0] == "-6" {
 				os.Exit(core.RunLeakProbeV6())
@@ -532,6 +534,10 @@ func renderPreviewFiles(outDir string) int {
 	snapOff.Enabled = false
 	snapOff.AutoPort = false
 
+	snapElevate := snapOn
+	snapElevate.Platform = "windows"
+	snapElevate.ElevationAvailable = true
+
 	snapBlocked := snapLocal
 	snapBlocked.ProxyPortOpen = false
 	snapBlocked.ExitReachable = false
@@ -608,6 +614,11 @@ func renderPreviewFiles(outDir string) int {
 		{"19:18:00", "ok", "五合一自检通过 · 原生住宅 96/100 · 经 127.0.0.1:17890 → 美国 (198.51.*.*)"},
 	}
 	okMsg := "自检通过，直连已阻断"
+	history := []core.SelfTestRecord{
+		{Time: "2026-11-29 19:18", Passed: 5, Total: 5, Worst: "ok", Country: "US", LatencyMs: 118, PurityScore: 96},
+		{Time: "2026-11-29 09:02", Passed: 5, Total: 5, Worst: "ok", Country: "US", LatencyMs: 124, PurityScore: 95},
+		{Time: "2026-11-28 21:40", Passed: 4, Total: 5, Worst: "warn", Country: "US", LatencyMs: 310, PurityScore: 61},
+	}
 
 	previews := []struct {
 		name string
@@ -624,7 +635,8 @@ func renderPreviewFiles(outDir string) int {
 		{"profiles_modal", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, OpenProfileModal: true, Events: events}},
 		{"profiles_dark", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, Dark: true, Events: events}},
 		{"guard", uiapp.Preview{Snap: snapOn, Page: "guard", Events: events}},
-		{"diagnostics", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Feedback: okMsg, Tone: 1, Test: test, Events: events}},
+		{"guard_windows_elevate", uiapp.Preview{Snap: snapElevate, Page: "guard", Events: events}},
+		{"diagnostics", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Feedback: okMsg, Tone: 1, Test: test, Events: events, History: history}},
 		{"diagnostics_dark", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Test: test, Events: events, Dark: true}},
 		{"diagnostics_unverified", uiapp.Preview{Snap: snapLocal, Page: "diagnostics", Test: unverified, Events: events,
 			Feedback: "裸连阻断未验证 · " + unverified.DirectDetail, Tone: 2}},

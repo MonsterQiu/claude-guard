@@ -55,6 +55,16 @@
 | 23 | ✅ | 每次解密预置节点都重新做 4096 轮 SHA-256 密钥派生，配置加载、看门狗、界面刷新反复触发 | `internal/core/crypto_token.go` `deriveCryptoKey` | 密钥只依赖固定域名，首次派生后缓存 | 基准：解密 777 µs → 1.6 µs/次；现有激活码与落盘密文测试全部通过 |
 | 24 | ✅ | 上游 CONNECT 握手带出多余字节时，连接包装丢失半关闭，客户端关闭后另一方向要等上游超时才释放 | `internal/core/relay.go` `bufferedConn` | 实现 `CloseWrite` 透传 | 现有中转与主备切换测试通过 |
 
+## 六、可靠性（v1.3.x 第三轮）
+
+| # | 状态 | 问题 | 位置 | 修复方式 | 如何测试 |
+|---|---|---|---|---|---|
+| 25 | 🧪 | Claude Guard 在急停冻结 Claude 桌面端期间崩溃、被强制结束或更新重启，再次启动后不会解冻，Claude 一直卡住 | `internal/platform/platform.go` `recoverFreeze`、`internal/core/config.go` | 冻结时写入 `~/.claude-guard/frozen` 记录，解冻或正常退出时删除；启动时发现记录：保护已关则立即解冻，保护开启则接管冻结状态，由看门狗在出口恢复合规后解冻（不盲目解冻，避免防护空窗） | 单元测试覆盖三种情况。真机：断开代理触发急停后，在活动监视器 / 任务管理器中强制结束 Claude Guard 再打开，恢复代理后 Claude 自动解冻 |
+| 26 | ✅ | Claude 运行期间每 30 秒的出口巡检、以及冻结期间每 2 秒的解冻检查，都先请求 ipinfo.io（免费额度有限），被限流时每次多等最长 2.8 秒 | `internal/core/probe.go` `ProbeExitCountryViaProxy`、`internal/platform/platform.go` `watchdogLoop` | 巡检与解冻检查改用不限流的 Cloudflare trace（只取出口 IP 与国家）；手动刷新、启动核验、裸开接管仍用含时区与 ASN 的完整探测 | 现有探测与看门狗测试通过；真机运行 Claude 一段时间，诊断日志不再出现出口探测超时 |
+| 27 | ✅ | 面板与终端 `claude` 自带的中转（面板未运行时）各自计数并整份写入 `traffic.json`，后写的覆盖先写的，流量少算 | `internal/core/traffic.go` | 每个进程只记录自己未保存的增量，保存时读取文件当前值再加上增量；面板发现文件被其他进程更新时重新读取；临时文件名带进程号避免互相覆盖 | 单元测试：两个计量器交替保存，总数相加无丢失，面板能看到另一进程保存的计数 |
+| 28 | ✅ | 中转启动的服务协程读取共享字段 `r.srv`，启动后立即停止（切换通道、订阅换节点）时可能读到空值导致程序崩溃 | `internal/core/relay.go` `Start` | 协程使用启动时的局部变量 | `go test -race` 下订阅换节点测试连续 5 次无竞态 |
+| 29 | 🧪 | Windows 非管理员运行时 WFP 内核拦截静默失败，自检第 1、2 项一直「未验证」，界面没有入口 | `internal/platform/elevate_windows.go`、「防护」页 | 普通权限运行且保护开启时，「防护」页出现「内核级拦截 → 以管理员身份启用」。点击后经 UAC 授权启动一个只挂载 WFP 规则的管理员助手进程；Guard 与 Claude 仍以普通权限运行（避免 Claude 被以管理员身份启动）。关闭保护时通知助手撤销规则，Guard 退出时助手随之退出、规则自动撤销 | Windows CI 校验结构体布局与助手异常退出码。真机：普通用户开启保护 → 点按钮并同意 UAC → 任务管理器出现第二个 claude-guard 进程（管理员）→ 诊断自检第 1 项变为通过；关闭保护后该进程消失 |
+
 ## 测试时可留意的行为变化
 
 - **自检结果更诚实**：Windows 上第 1 项现在显示 UNVERIFIED（黄色），诊断导航会出现黄色提示点；这是预期结果，不是新故障。macOS 断网时自检也会显示 UNVERIFIED。

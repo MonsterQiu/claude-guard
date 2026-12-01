@@ -505,6 +505,15 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 				b.Tooltip(d.snap.KernelLockMode)
 			}
 		})
+		if d.snap.ElevationAvailable {
+			rowSeparator(c, p)
+			row(c, p, "内核级拦截", func() {
+				if button(c, p, buttonPlain, LockSVG, "以管理员身份启用", d.busy).
+					Tooltip("Windows 会请求一次管理员授权，Claude 仍以普通权限运行").Clicked() {
+					d.triggerElevate()
+				}
+			})
+		}
 		rowSeparator(c, p)
 		row(c, p, "开机自动启动", func() {
 			if toggleSwitch(c, p, &d.autoStartOn, "开机自动启动", d.busy).Changed() {
@@ -662,6 +671,20 @@ func (d *DesktopUI) diagnosticsPage(c *ui.Context, p palette) {
 		}
 	})
 
+	if len(d.history) > 0 {
+		section(c, p, "自检历史", nil, func() {
+			for i, r := range d.history {
+				if i == 7 {
+					break
+				}
+				if i > 0 {
+					rowSeparator(c, p)
+				}
+				historyRow(c, p, r)
+			}
+		})
+	}
+
 	section(c, p, "事件日志", func() {
 		if len(d.events) > 0 {
 			if button(c, p, buttonGhost, nil, "清空", d.busy).Clicked() {
@@ -679,6 +702,33 @@ func (d *DesktopUI) diagnosticsPage(c *ui.Context, p palette) {
 			}
 			eventRow(c, p, d.events[i])
 		}
+	})
+}
+
+// historyRow is one past self-test: its verdict, where it exited, how fast
+// and how clean the node was, and when.
+func historyRow(c *ui.Context, p palette, r core.SelfTestRecord) {
+	tn := map[string]tone{"ok": toneGood, "warn": toneWarn, "bad": toneBad}[r.Worst]
+	base, _ := p.tint(tn)
+	var parts []string
+	if r.Country != "" {
+		parts = append(parts, core.CountryDisplayName(r.Country))
+	}
+	if r.LatencyMs > 0 {
+		parts = append(parts, fmt.Sprintf("%d ms", r.LatencyMs))
+	}
+	if r.PurityScore > 0 {
+		parts = append(parts, fmt.Sprintf("纯净度 %d", r.PurityScore))
+	}
+	when := r.Time
+	if len(when) == len("2006-01-02 15:04") {
+		when = when[5:]
+	}
+	ui.Row(c).MinHeight(42).Padding(8, rowPadX).Gap(10).AlignItems(ui.Center).Children(func() {
+		ui.Box(c).Size(7, 7).Radius(4).Background(base).Shrink(0)
+		ui.Text(c, fmt.Sprintf("%d / %d 项通过", r.Passed, r.Total)).FontSize(13).TextColor(p.label).SingleLine().Shrink(0)
+		ui.Text(c, strings.Join(parts, " · ")).FontSize(textSmall).TextColor(p.secondary).SingleLine().Grow(1).Shrink(1)
+		tabular(c, when, textSmall, p.tertiary).Shrink(0)
 	})
 }
 

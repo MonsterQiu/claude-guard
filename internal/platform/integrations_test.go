@@ -66,6 +66,9 @@ func TestSyncIDEWrapperSettingsPreservesJSONAndJSONC(t *testing.T) {
 
 type stubAdapter struct{}
 
+func (stubAdapter) ElevationAvailable() bool                     { return false }
+func (stubAdapter) StartElevatedFirewall(string, []string) error { return nil }
+
 func (stubAdapter) DetectSystemProxyPort() int              { return 0 }
 func (stubAdapter) DetectTunInterface() (string, bool)      { return "", false }
 func (stubAdapter) KernelLockMode() string                  { return "stub-lock" }

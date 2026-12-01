@@ -36,6 +36,12 @@ type Adapter interface {
 	WatchNetworkChanges(ctx context.Context, ch chan<- struct{})
 	TestDirectLeakBlocked(ctx context.Context, proxyPort int) (check core.LeakCheck, detail string)
 	TestIPv6LeakBlocked(ctx context.Context) (check core.LeakCheck, detail string)
+	// ElevationAvailable reports whether the kernel filters need
+	// administrator rights the guard lacks (Windows without elevation), and
+	// StartElevatedFirewall asks for them once for a helper that holds the
+	// filters while the guard runs.
+	ElevationAvailable() bool
+	StartElevatedFirewall(selfExe string, claudePaths []string) error
 }
 
 // NotifyFunc delivers OS desktop notifications when emergency freeze/resume or bare-launch takeover triggers.
@@ -55,6 +61,7 @@ type Controller struct {
 	wfpLocked     bool
 	watchdogRun   bool
 	cancelWatch   context.CancelFunc
+	cancelUpkeep  context.CancelFunc
 	lastTakeover  time.Time
 	lastSnapshot  core.StatusSnapshot
 	lastPurity    *core.PurityResult
@@ -87,6 +94,7 @@ func (c *Controller) Init(ctx context.Context) core.StatusSnapshot {
 	}
 
 	cfg := core.LoadConfig()
+	c.recoverFreeze(cfg)
 	if cfg.AutoStart {
 		_ = c.adapter.SetAutoStart(true, c.selfExe)
 	}
@@ -100,6 +108,7 @@ func (c *Controller) Init(ctx context.Context) core.StatusSnapshot {
 		c.applyKernelFirewall(activePort)
 		c.ensureWatchdogRunning()
 	}
+	c.startUpkeep()
 	return c.RefreshStatus(ctx)
 }
 
@@ -308,10 +317,9 @@ func (c *Controller) Disable(ctx context.Context) (core.StatusSnapshot, error) {
 	c.adapter.DisableKernelFirewall()
 	c.mu.Lock()
 	c.wfpLocked = false
-	c.frozen = false
-	c.freezeReason = ""
 	c.mu.Unlock()
 	c.adapter.ThawClaudeDesktop()
+	c.clearFrozen()
 
 	core.AppendEvent("info", "关闭防直连保护", "已恢复 Claude 默认直通模式")
 	return c.RefreshStatus(ctx), err
@@ -382,29 +390,8 @@ func (c *Controller) SaveUpstreamWithBackup(ctx context.Context, primary, backup
 	return c.RefreshStatus(ctx), nil
 }
 
-func (c *Controller) applyActivationPayload(ctx context.Context, cfg core.Config, payload core.TokenPayload, preserveSubURL bool, eventTitle string) (core.StatusSnapshot, error) {
-	u := payload.Upstream
-	u.Bundled = true
-	if lbl := strings.TrimSpace(payload.Label); lbl != "" && strings.TrimSpace(u.Label) == "" {
-		u.Label = lbl
-	}
-	cfg.Upstream = u
-
-	if payload.BackupUpstream != nil && payload.BackupUpstream.IsValid() {
-		b := *payload.BackupUpstream
-		b.Bundled = true
-		cfg.BackupUpstream = b
-	} else {
-		cfg.BackupUpstream = core.UpstreamConfig{Protocol: core.UpstreamProtoAuto, DialMode: core.DialAuto}
-	}
-
-	cfg.ExpiresAt = strings.TrimSpace(payload.ExpiresAt)
-	if sub := strings.TrimSpace(payload.SubscriptionURL); sub != "" || !preserveSubURL {
-		cfg.SubscriptionURL = sub
-	}
-	cfg.AllowClaudeOnly = payload.AllowClaudeOnly
-	cfg.ChannelMode = core.ChannelUpstream
-
+func (c *Controller) applyActivationPayload(ctx context.Context, cfg core.Config, payload core.TokenPayload, eventTitle string) (core.StatusSnapshot, error) {
+	cfg = withActivationPayload(cfg, payload, false)
 	if err := core.SaveConfig(cfg); err != nil {
 		return c.RefreshStatus(ctx), err
 	}
@@ -428,25 +415,14 @@ func (c *Controller) ImportActivationToken(ctx context.Context, token string) (c
 		return c.RefreshStatus(ctx), err
 	}
 	cfg := core.LoadConfig()
-	return c.applyActivationPayload(ctx, cfg, payload, false, "导入加密激活码")
+	return c.applyActivationPayload(ctx, cfg, payload, "导入加密激活码")
 }
 
+// RefreshRemoteSubscription fetches the remote subscription now, as the
+// panel's 更新订阅 button asks; the guard also does it by itself (startUpkeep).
 func (c *Controller) RefreshRemoteSubscription(ctx context.Context) (core.StatusSnapshot, error) {
-	cfg := core.LoadConfig()
-	subURL := strings.TrimSpace(cfg.SubscriptionURL)
-	if subURL == "" {
-		return c.RefreshStatus(ctx), fmt.Errorf("当前未配置远程订阅链接")
-	}
-
-	sysPort := c.adapter.DetectSystemProxyPort()
-	payload, err := core.FetchRemoteSubscription(ctx, subURL, sysPort)
-	if err != nil && sysPort > 0 {
-		payload, err = core.FetchRemoteSubscription(ctx, subURL, 0)
-	}
-	if err != nil {
-		return c.RefreshStatus(ctx), err
-	}
-	return c.applyActivationPayload(ctx, cfg, payload, true, "刷新远程订阅")
+	_, err := c.syncSubscription(ctx)
+	return c.RefreshStatus(ctx), err
 }
 
 func (c *Controller) TestUpstreamCandidate(ctx context.Context, u core.UpstreamConfig) (core.ExitInfo, int, error) {
@@ -536,11 +512,56 @@ func (c *Controller) UninstallAll() error {
 }
 
 func (c *Controller) Shutdown() {
+	c.stopUpkeep()
 	c.stopWatchdog()
 	c.stopRelay()
 	c.stopAllProfileRelays()
 	c.adapter.DisableKernelFirewall()
 	c.adapter.ThawClaudeDesktop()
+	core.ClearClaudeFrozen()
+}
+
+// markFrozen records that the guard froze Claude Desktop, in memory and on
+// disk, where a guard that starts again after a crash finds it.
+func (c *Controller) markFrozen(reason string) {
+	c.mu.Lock()
+	c.frozen = true
+	c.freezeReason = reason
+	c.mu.Unlock()
+	core.MarkClaudeFrozen(reason)
+}
+
+// clearFrozen records that Claude Desktop runs again.
+func (c *Controller) clearFrozen() {
+	c.mu.Lock()
+	c.frozen = false
+	c.freezeReason = ""
+	c.mu.Unlock()
+	core.ClearClaudeFrozen()
+}
+
+// recoverFreeze handles a freeze left by a guard that stopped without
+// thawing Claude Desktop (a crash, a forced quit, an update): Claude may
+// still be stopped, and nothing else would resume it. With protection off it
+// thaws Claude at once. With protection on it takes the freeze over rather
+// than thaw blindly, and the watchdog thaws Claude once a compliant exit is
+// back, as it does for its own freezes.
+func (c *Controller) recoverFreeze(cfg core.Config) {
+	reason, ok := core.ClaudeFrozenMark()
+	if !ok {
+		return
+	}
+	if !cfg.Enabled {
+		c.adapter.ThawClaudeDesktop()
+		c.clearFrozen()
+		core.AppendEvent("info", "已解冻上次遗留的 Claude 暂停", reason)
+		return
+	}
+	c.mu.Lock()
+	c.frozen = true
+	c.freezeReason = reason
+	c.mu.Unlock()
+	core.AppendEvent("info", "接管上次遗留的 Claude 暂停", "出口恢复合规后自动解冻")
 }
 
 func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
@@ -665,6 +686,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		ClaudeAppInstalled:   appPath != "",
 		ClaudeAppRunning:     appRunning,
 		ClaudeAppFrozen:      frozen,
+		ElevationAvailable:   cfg.Enabled && c.adapter.ElevationAvailable(),
 		LastEventSummary:     lastEvSummary,
 		EventCount:           len(events),
 		UpdatedAt:            time.Now().Format("15:04:05"),
@@ -1092,7 +1114,8 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 	return c.adapter.ExecProtectedClaudeCLI(targetBin, args, port, effectiveTZ, cfg.LocaleAlign, keepAliveRelay)
 }
 
-func (c *Controller) applyKernelFirewall(port int) {
+// claudePaths lists the Claude executables the kernel filters cover.
+func (c *Controller) claudePaths() []string {
 	var paths []string
 	if cli := c.adapter.FindRealClaudeCLI(core.BinDir()); cli != "" {
 		paths = append(paths, cli)
@@ -1100,7 +1123,28 @@ func (c *Controller) applyKernelFirewall(port int) {
 	if app := c.adapter.FindClaudeDesktopApp(); app != "" {
 		paths = append(paths, app)
 	}
-	locked := c.adapter.EnableKernelFirewall(paths, port)
+	return paths
+}
+
+// EnableElevatedFirewall asks Windows once for administrator rights, for a
+// helper that holds the WFP kernel filters while the guard runs; the guard
+// and Claude keep running without them. Protection must be on.
+func (c *Controller) EnableElevatedFirewall(ctx context.Context) (core.StatusSnapshot, error) {
+	cfg := core.LoadConfig()
+	if !cfg.Enabled {
+		return c.RefreshStatus(ctx), fmt.Errorf("请先开启防直连保护")
+	}
+	if err := c.adapter.StartElevatedFirewall(c.selfExe, c.claudePaths()); err != nil {
+		return c.RefreshStatus(ctx), err
+	}
+	port, _ := c.resolveActiveChannelPort(cfg)
+	c.applyKernelFirewall(port)
+	core.AppendEvent("info", "已启用内核级拦截", "管理员助手进程已挂载 WFP 规则，Claude 仍以普通权限运行")
+	return c.RefreshStatus(ctx), nil
+}
+
+func (c *Controller) applyKernelFirewall(port int) {
+	locked := c.adapter.EnableKernelFirewall(c.claudePaths(), port)
 	c.mu.Lock()
 	c.wfpLocked = locked
 	c.mu.Unlock()
@@ -1213,10 +1257,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 
 				if !channelHealthy {
 					if c.adapter.FreezeClaudeDesktop() {
-						c.mu.Lock()
-						c.frozen = true
-						c.freezeReason = "无代理裸开急停"
-						c.mu.Unlock()
+						c.markFrozen("无代理裸开急停")
 						core.AppendEvent("block", "阻止桌面端裸开直连", "检测到未开代理直接打开 Claude，已紧急冻结进程")
 						if c.notify != nil {
 							c.notify("已阻止 Claude 裸奔发包", "检测到代理未就绪时直接打开了 Claude，已自动暂停进程防止真实 IP 暴露。")
@@ -1244,10 +1285,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 					}
 				} else if exitInfo.Restricted {
 					if c.adapter.FreezeClaudeDesktop() {
-						c.mu.Lock()
-						c.frozen = true
-						c.freezeReason = "受限地区急停"
-						c.mu.Unlock()
+						c.markFrozen("受限地区急停")
 						core.AppendEvent("block", "阻止受限地区裸开桌面端", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.MaskedIP))
 						if c.notify != nil {
 							c.notify("Claude 地域红线急停", fmt.Sprintf("检测到当前节点位于 %s，已冻结桌面端防止封号。", exitInfo.CountryName))
@@ -1263,10 +1301,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		if !channelHealthy {
 			if !currentlyFrozen {
 				if c.adapter.FreezeClaudeDesktop() {
-					c.mu.Lock()
-					c.frozen = true
-					c.freezeReason = "代理断开急停"
-					c.mu.Unlock()
+					c.markFrozen("代理断开急停")
 					core.AppendEvent("block", "代理断开触发急停", "已暂停 Claude 桌面端发包，恢复代理后自动解冻")
 					if c.notify != nil {
 						c.notify("Claude 防直连急停已触发", "检测到代理通道断开，已暂停 Claude 桌面端发包防止真实 IP 暴露。")
@@ -1281,14 +1316,11 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		if !currentlyFrozen && (full || time.Since(lastRegionProbe) >= 30*time.Second) {
 			lastRegionProbe = time.Now()
 			probeCtx, cancel := context.WithTimeout(ctx, 3800*time.Millisecond)
-			exitInfo := core.ProbeExitViaProxy(probeCtx, st.port)
+			exitInfo := core.ProbeExitCountryViaProxy(probeCtx, st.port)
 			cancel()
 			if !exitInfo.Reachable || (cfg.BlockRestrictedRegions && exitInfo.Restricted) {
 				if c.adapter.FreezeClaudeDesktop() {
-					c.mu.Lock()
-					c.frozen = true
-					c.freezeReason = exitInfo.Message
-					c.mu.Unlock()
+					c.markFrozen(exitInfo.Message)
 					title := "节点异常触发急停"
 					body := "检测到代理出口不可达，已暂停 Claude 桌面端。"
 					if exitInfo.Restricted {
@@ -1308,14 +1340,11 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		// 4. Automatic thaw once a compliant non-restricted exit is restored
 		if currentlyFrozen {
 			probeCtx, cancel := context.WithTimeout(ctx, 3800*time.Millisecond)
-			exitInfo := core.ProbeExitViaProxy(probeCtx, st.port)
+			exitInfo := core.ProbeExitCountryViaProxy(probeCtx, st.port)
 			cancel()
 			if exitInfo.Reachable && (!cfg.BlockRestrictedRegions || !exitInfo.Restricted) {
 				c.adapter.ThawClaudeDesktop()
-				c.mu.Lock()
-				c.frozen = false
-				c.freezeReason = ""
-				c.mu.Unlock()
+				c.clearFrozen()
 				core.AppendEvent("info", "安全出口恢复解冻", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.MaskedIP))
 				if c.notify != nil {
 					c.notify("Claude 防直连已恢复", fmt.Sprintf("检测到安全代理出口恢复 (%s)，已自动解除 Claude 桌面端暂停。", exitInfo.CountryName))

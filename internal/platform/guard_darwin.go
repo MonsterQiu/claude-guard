@@ -46,6 +46,9 @@ type darwinAdapter struct {
 	mu        sync.Mutex
 	unprotFor string
 	unprotIs  bool
+	// pidPattern overrides `/Claude\.app/Contents/` in tests so real SIGSTOP /
+	// SIGCONT crash-recovery drills never touch a user's running Claude.app.
+	pidPattern string
 }
 
 func newPlatformAdapter() Adapter {
@@ -283,7 +286,11 @@ func (d *darwinAdapter) TerminateClaudeDesktop() bool {
 }
 
 func (d *darwinAdapter) claudeDesktopPIDs() []int {
-	out, err := exec.Command("/usr/bin/pgrep", "-f", `/Claude\.app/Contents/`).Output()
+	pattern := d.pidPattern
+	if pattern == "" {
+		pattern = `/Claude\.app/Contents/`
+	}
+	out, err := exec.Command("/usr/bin/pgrep", "-f", pattern).Output()
 	if err != nil {
 		return nil
 	}
@@ -326,6 +333,16 @@ func (d *darwinAdapter) EnableKernelFirewall(_ []string, _ int) bool {
 }
 
 func (d *darwinAdapter) DisableKernelFirewall() {}
+
+// ElevationAvailable is false: the Seatbelt sandbox needs no administrator rights.
+func (d *darwinAdapter) ElevationAvailable() bool { return false }
+
+func (d *darwinAdapter) StartElevatedFirewall(string, []string) error {
+	return errors.New("macOS 不需要管理员权限")
+}
+
+// RunWFPHolder is Windows' elevated filter helper; macOS has none.
+func RunWFPHolder([]string) int { return 1 }
 
 func (d *darwinAdapter) IDEWrapperPath() string {
 	return filepath.Join(core.BinDir(), "claude-ide-wrapper")
