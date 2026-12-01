@@ -1,0 +1,1658 @@
+package core
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	// MaxUpdateManifestBytes caps manifest responses at 1 MiB (matching mygo's MaxManifestSize).
+	MaxUpdateManifestBytes = 1 << 20
+	// MaxUpdateAssetBytes caps update archive/binary downloads at 512 MiB.
+	MaxUpdateAssetBytes = 512 << 20
+
+	updateAssetSigDomain    = "claude-guard-update-asset:v1"
+	updateManifestSigDomain = "claude-guard-update-manifest:v1"
+
+	EnvUpdateURL     = "CLAUDE_GUARD_UPDATE_URL"
+	EnvUpdatePubKey  = "CLAUDE_GUARD_UPDATE_PUBKEY"
+	EnvUpdatePrivKey = "CLAUDE_GUARD_UPDATE_PRIVKEY"
+)
+
+// BuiltinUpdateURL and BuiltinUpdatePublicKey can be injected at release build time via -ldflags -X.
+var (
+	BuiltinUpdateURL       = ""
+	BuiltinUpdatePublicKey = ""
+)
+
+// UpdateAsset describes a single platform release package in UpdateManifest.
+//
+// Canonical Signature Format (UpdateAsset.Signature):
+//
+//	Standard Base64 (RFC 4648, matching mygo's Ed25519 key/signature encoding) over:
+//	  "claude-guard-update-asset:v1\n<normalized_version>\n<platform>\n<lower_sha256>\n<size_decimal>\n<url>"
+type UpdateAsset struct {
+	URL       string `json:"url"`
+	SHA256    string `json:"sha256"`
+	Size      int64  `json:"size"`
+	Signature string `json:"signature"`
+}
+
+// UpdateManifest describes a signed multi-platform release manifest (latest.json) suitable for
+// static hosting on S3, Cloudflare R2, OSS, Nginx, or GitHub Releases.
+//
+// Canonical Signature Format (UpdateManifest.Signature):
+//
+//	Standard Base64 (RFC 4648) Ed25519 signature over:
+//	  "claude-guard-update-manifest:v1\n"
+//	  "version=<normalized_version>\n"
+//	  "publishedAt=<trimmed_rfc3339>\n"
+//	  "notes_sha256=<sha256_hex_of_notes>\n"
+//	  followed by one line per sorted platform key:
+//	  "platform=<platform>\t<lower_sha256>\t<size_decimal>\t<url>\n"
+type UpdateManifest struct {
+	Version     string                 `json:"version"`
+	PublishedAt string                 `json:"publishedAt"`
+	Notes       string                 `json:"notes,omitempty"`
+	Platforms   map[string]UpdateAsset `json:"platforms"`
+	Signature   string                 `json:"signature"`
+}
+
+// UpdateCheckResult summarizes the result of CheckForUpdate for CLI and UI presentation.
+type UpdateCheckResult struct {
+	Available      bool   `json:"available"`
+	CurrentVersion string `json:"currentVersion"`
+	LatestVersion  string `json:"latestVersion"`
+	Notes          string `json:"notes,omitempty"`
+	AssetURL       string `json:"assetUrl,omitempty"`
+	AssetSHA256    string `json:"assetSha256,omitempty"`
+	Verified       bool   `json:"verified"`
+	Summary        string `json:"summary"`
+}
+
+// UpdateStageResult describes the outcome of StageOrApplyUpdate.
+type UpdateStageResult struct {
+	Applied      bool   `json:"applied"`
+	StagedPath   string `json:"stagedPath"`
+	TargetPath   string `json:"targetPath,omitempty"`
+	NeedsRestart bool   `json:"needsRestart"`
+	Summary      string `json:"summary"`
+}
+
+// GenerateUpdateKeypair generates a fresh Ed25519 keypair encoded in standard Base64
+// (32-byte public key, 64-byte private key, compatible with mygo's update key format).
+func GenerateUpdateKeypair() (pubKey string, privKey string, err error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", "", fmt.Errorf("生成 Ed25519 更新密钥对失败: %w", err)
+	}
+	return base64.StdEncoding.EncodeToString(pub), base64.StdEncoding.EncodeToString(priv), nil
+}
+
+// ParseUpdatePublicKey parses a Base64 (std/raw/url) or hex-encoded 32-byte Ed25519 public key.
+func ParseUpdatePublicKey(raw string) (ed25519.PublicKey, error) {
+	b, err := decodeFlexibleKeyBytes(raw)
+	if err != nil || len(b) != ed25519.PublicKeySize {
+		return nil, errors.New("更新公钥格式无效（需为 32 字节 Ed25519 Base64 或 Hex 公钥）")
+	}
+	return ed25519.PublicKey(b), nil
+}
+
+// ParseUpdatePrivateKey parses a Base64 (std/raw/url) or hex-encoded 64-byte Ed25519 private key
+// (or 32-byte Ed25519 seed).
+func ParseUpdatePrivateKey(raw string) (ed25519.PrivateKey, error) {
+	b, err := decodeFlexibleKeyBytes(raw)
+	if err != nil {
+		return nil, errors.New("更新私钥格式无效")
+	}
+	switch len(b) {
+	case ed25519.PrivateKeySize:
+		priv := ed25519.PrivateKey(b)
+		// Sanity-check that embedded public half matches derived seed public half.
+		derived := ed25519.NewKeyFromSeed(priv.Seed())
+		if subtle.ConstantTimeCompare(derived, priv) != 1 {
+			return nil, errors.New("更新私钥校验失败（公私钥分量不匹配）")
+		}
+		return priv, nil
+	case ed25519.SeedSize:
+		return ed25519.NewKeyFromSeed(b), nil
+	default:
+		return nil, errors.New("更新私钥长度无效（需为 64 字节 Ed25519 私钥或 32 字节种子）")
+	}
+}
+
+func decodeFlexibleKeyBytes(raw string) ([]byte, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, errors.New("empty key")
+	}
+	if len(s) == 64 || len(s) == 128 {
+		if b, err := hex.DecodeString(s); err == nil {
+			return b, nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if b, err := enc.DecodeString(s); err == nil {
+			return b, nil
+		}
+	}
+	return nil, errors.New("invalid encoding")
+}
+
+// NormalizeSemver trims whitespace and strips a leading "v" or "V" prefix.
+func NormalizeSemver(v string) string {
+	s := strings.TrimSpace(v)
+	if len(s) > 0 && (s[0] == 'v' || s[0] == 'V') {
+		s = strings.TrimSpace(s[1:])
+	}
+	return s
+}
+
+// CompareSemver compares semantic version strings a and b (stripping optional "v" prefixes and
+// ignoring "+build" metadata), returning -1 if a < b, 0 if a == b, and +1 if a > b.
+// Pre-release versions sort before their corresponding release (e.g. 1.4.0-beta.1 < 1.4.0).
+func CompareSemver(a, b string) int {
+	sa := NormalizeSemver(a)
+	sb := NormalizeSemver(b)
+	if idx := strings.IndexByte(sa, '+'); idx >= 0 {
+		sa = sa[:idx]
+	}
+	if idx := strings.IndexByte(sb, '+'); idx >= 0 {
+		sb = sb[:idx]
+	}
+	coreA, preA, hasPreA := strings.Cut(sa, "-")
+	coreB, preB, hasPreB := strings.Cut(sb, "-")
+	if c := compareCoreSemverFields(coreA, coreB); c != 0 {
+		return c
+	}
+	switch {
+	case !hasPreA && !hasPreB:
+		return 0
+	case !hasPreA && hasPreB:
+		return 1
+	case hasPreA && !hasPreB:
+		return -1
+	default:
+		return comparePreSemverFields(preA, preB)
+	}
+}
+
+func compareCoreSemverFields(a, b string) int {
+	af := strings.Split(a, ".")
+	bf := strings.Split(b, ".")
+	n := max(len(af), len(bf))
+	for i := range n {
+		xa := "0"
+		if i < len(af) && af[i] != "" {
+			xa = af[i]
+		}
+		xb := "0"
+		if i < len(bf) && bf[i] != "" {
+			xb = bf[i]
+		}
+		na, errA := strconv.Atoi(xa)
+		nb, errB := strconv.Atoi(xb)
+		switch {
+		case errA == nil && errB == nil:
+			if na < nb {
+				return -1
+			}
+			if na > nb {
+				return 1
+			}
+		default:
+			if c := strings.Compare(xa, xb); c != 0 {
+				return c
+			}
+		}
+	}
+	return 0
+}
+
+func comparePreSemverFields(a, b string) int {
+	af := strings.Split(a, ".")
+	bf := strings.Split(b, ".")
+	n := max(len(af), len(bf))
+	for i := range n {
+		if i >= len(af) {
+			return -1
+		}
+		if i >= len(bf) {
+			return 1
+		}
+		xa, xb := af[i], bf[i]
+		if xa == xb {
+			continue
+		}
+		na, errA := strconv.Atoi(xa)
+		nb, errB := strconv.Atoi(xb)
+		switch {
+		case errA == nil && errB == nil:
+			if na < nb {
+				return -1
+			}
+			if na > nb {
+				return 1
+			}
+		case errA == nil:
+			return -1 // numeric pre-release identifiers sort before non-numeric
+		case errB == nil:
+			return 1
+		default:
+			return strings.Compare(xa, xb)
+		}
+	}
+	return 0
+}
+
+func isValidSemverCore(v string) bool {
+	norm := NormalizeSemver(v)
+	if norm == "" {
+		return false
+	}
+	if idx := strings.IndexByte(norm, '+'); idx >= 0 {
+		norm = norm[:idx]
+	}
+	corePart, _, _ := strings.Cut(norm, "-")
+	parts := strings.Split(corePart, ".")
+	if len(parts) < 2 || len(parts) > 4 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isValidHexSHA256(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(trimmed)
+	return err == nil
+}
+
+func isLoopbackUpdateHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func validateUpdateURL(rawURL string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, errors.New("更新地址为空")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" {
+		return nil, fmt.Errorf("更新地址格式无效: %q", rawURL)
+	}
+	if u.User != nil {
+		return nil, errors.New("更新地址不允许内嵌账号密码凭据")
+	}
+	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackUpdateHost(u.Hostname())) {
+		return nil, fmt.Errorf("更新地址必须使用 HTTPS 协议: %q", rawURL)
+	}
+	return u, nil
+}
+
+// CanonicalAssetPayload constructs the deterministic byte payload signed for a single UpdateAsset.
+func CanonicalAssetPayload(version, platform string, asset UpdateAsset) []byte {
+	var b strings.Builder
+	b.WriteString(updateAssetSigDomain)
+	b.WriteByte('\n')
+	b.WriteString(NormalizeSemver(version))
+	b.WriteByte('\n')
+	b.WriteString(strings.ToLower(strings.TrimSpace(platform)))
+	b.WriteByte('\n')
+	b.WriteString(strings.ToLower(strings.TrimSpace(asset.SHA256)))
+	b.WriteByte('\n')
+	b.WriteString(strconv.FormatInt(asset.Size, 10))
+	b.WriteByte('\n')
+	b.WriteString(strings.TrimSpace(asset.URL))
+	return []byte(b.String())
+}
+
+// CanonicalManifestPayload constructs the deterministic byte payload signed for an UpdateManifest.
+func CanonicalManifestPayload(m UpdateManifest) []byte {
+	notesSum := sha256.Sum256([]byte(m.Notes))
+	keys := make([]string, 0, len(m.Platforms))
+	for k := range m.Platforms {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var b strings.Builder
+	b.WriteString(updateManifestSigDomain)
+	b.WriteByte('\n')
+	b.WriteString("version=")
+	b.WriteString(NormalizeSemver(m.Version))
+	b.WriteByte('\n')
+	b.WriteString("publishedAt=")
+	b.WriteString(strings.TrimSpace(m.PublishedAt))
+	b.WriteByte('\n')
+	b.WriteString("notes_sha256=")
+	b.WriteString(hex.EncodeToString(notesSum[:]))
+	b.WriteByte('\n')
+	for _, k := range keys {
+		a := m.Platforms[k]
+		b.WriteString("platform=")
+		b.WriteString(strings.ToLower(strings.TrimSpace(k)))
+		b.WriteByte('\t')
+		b.WriteString(strings.ToLower(strings.TrimSpace(a.SHA256)))
+		b.WriteByte('\t')
+		b.WriteString(strconv.FormatInt(a.Size, 10))
+		b.WriteByte('\t')
+		b.WriteString(strings.TrimSpace(a.URL))
+		b.WriteByte('\n')
+	}
+	return []byte(b.String())
+}
+
+func signEd25519Base64(priv ed25519.PrivateKey, payload []byte) string {
+	return base64.StdEncoding.EncodeToString(ed25519.Sign(priv, payload))
+}
+
+func verifyEd25519Flexible(pub ed25519.PublicKey, payload []byte, sigRaw string) bool {
+	s := strings.TrimSpace(sigRaw)
+	if s == "" {
+		return false
+	}
+	var sig []byte
+	var err error
+	if len(s) == 128 {
+		sig, err = hex.DecodeString(s)
+	}
+	if len(sig) != ed25519.SignatureSize || err != nil {
+		for _, enc := range []*base64.Encoding{
+			base64.StdEncoding,
+			base64.RawStdEncoding,
+			base64.URLEncoding,
+			base64.RawURLEncoding,
+		} {
+			if decoded, decErr := enc.DecodeString(s); decErr == nil && len(decoded) == ed25519.SignatureSize {
+				sig = decoded
+				break
+			}
+		}
+	}
+	if len(sig) != ed25519.SignatureSize {
+		return false
+	}
+	return ed25519.Verify(pub, payload, sig)
+}
+
+// VerifyUpdateManifest verifies the Ed25519 cryptographic signatures and structural integrity
+// of an UpdateManifest and all of its platform UpdateAssets against pubKey.
+func VerifyUpdateManifest(m UpdateManifest, pubKey string) error {
+	pub, err := ParseUpdatePublicKey(pubKey)
+	if err != nil {
+		return err
+	}
+	if err := validateManifestStructure(m); err != nil {
+		return err
+	}
+	if !verifyEd25519Flexible(pub, CanonicalManifestPayload(m), m.Signature) {
+		return errors.New("更新清单 Ed25519 主签名校验失败（清单可能被篡改或公钥不匹配）")
+	}
+
+	keys := make([]string, 0, len(m.Platforms))
+	for k := range m.Platforms {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, plat := range keys {
+		asset := m.Platforms[plat]
+		if !verifyEd25519Flexible(pub, CanonicalAssetPayload(m.Version, plat, asset), asset.Signature) {
+			return fmt.Errorf("平台 %s 安装包签名校验失败", plat)
+		}
+	}
+	return nil
+}
+
+func validateManifestStructure(m UpdateManifest) error {
+	if !isValidSemverCore(m.Version) {
+		return fmt.Errorf("更新清单版本号无效: %q", m.Version)
+	}
+	if strings.TrimSpace(m.Signature) == "" {
+		return errors.New("更新清单缺少 Ed25519 签名")
+	}
+	if len(m.Platforms) == 0 {
+		return errors.New("更新清单未包含任何平台安装包")
+	}
+	for plat, asset := range m.Platforms {
+		if strings.TrimSpace(plat) == "" || !strings.Contains(plat, "/") {
+			return fmt.Errorf("更新清单平台标识无效: %q", plat)
+		}
+		if _, err := validateUpdateURL(asset.URL); err != nil {
+			return fmt.Errorf("平台 %s 下载地址无效: %w", plat, err)
+		}
+		if !isValidHexSHA256(asset.SHA256) {
+			return fmt.Errorf("平台 %s SHA-256 摘要格式无效", plat)
+		}
+		if asset.Size <= 0 || asset.Size > MaxUpdateAssetBytes {
+			return fmt.Errorf("平台 %s 安装包大小无效 (%d)", plat, asset.Size)
+		}
+		if strings.TrimSpace(asset.Signature) == "" {
+			return fmt.Errorf("平台 %s 安装包缺少 Ed25519 签名", plat)
+		}
+	}
+	return nil
+}
+
+// BuildSignedManifest scans distDir for release artifacts, computes SHA-256 digests and byte sizes,
+// and signs both per-platform UpdateAssets and the top-level UpdateManifest with privKey.
+func BuildSignedManifest(version string, distDir string, baseURL string, notes string, privKey string) (UpdateManifest, error) {
+	normVer := NormalizeSemver(version)
+	if !isValidSemverCore(normVer) {
+		return UpdateManifest{}, fmt.Errorf("无效的发布版本号 %q（示例: 1.4.0）", version)
+	}
+	priv, err := ParseUpdatePrivateKey(privKey)
+	if err != nil {
+		return UpdateManifest{}, err
+	}
+	cleanBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if _, err := validateUpdateURL(cleanBase); err != nil {
+		return UpdateManifest{}, err
+	}
+
+	discovered, err := discoverDistPlatformFiles(distDir)
+	if err != nil {
+		return UpdateManifest{}, err
+	}
+	if len(discovered) == 0 {
+		return UpdateManifest{}, fmt.Errorf("未在目录 %s 中找到可签名的发布包产物", distDir)
+	}
+
+	type fileMeta struct {
+		sha256 string
+		size   int64
+		url    string
+	}
+	metaCache := make(map[string]fileMeta)
+	platforms := make(map[string]UpdateAsset, len(discovered))
+
+	platKeys := make([]string, 0, len(discovered))
+	for k := range discovered {
+		platKeys = append(platKeys, k)
+	}
+	sort.Strings(platKeys)
+
+	for _, plat := range platKeys {
+		fileName := discovered[plat]
+		fullPath := filepath.Join(distDir, fileName)
+		meta, ok := metaCache[fullPath]
+		if !ok {
+			sumHex, sz, hErr := hashAndSizeFile(fullPath)
+			if hErr != nil {
+				return UpdateManifest{}, fmt.Errorf("读取产物 %s 失败: %w", fileName, hErr)
+			}
+			if sz <= 0 {
+				return UpdateManifest{}, fmt.Errorf("产物 %s 文件为空", fileName)
+			}
+			assetURL := cleanBase + "/" + url.PathEscape(fileName)
+			meta = fileMeta{sha256: sumHex, size: sz, url: assetURL}
+			metaCache[fullPath] = meta
+		}
+		asset := UpdateAsset{
+			URL:    meta.url,
+			SHA256: meta.sha256,
+			Size:   meta.size,
+		}
+		asset.Signature = signEd25519Base64(priv, CanonicalAssetPayload(normVer, plat, asset))
+		platforms[plat] = asset
+	}
+
+	manifest := UpdateManifest{
+		Version:     normVer,
+		PublishedAt: time.Now().UTC().Format(time.RFC3339),
+		Notes:       strings.TrimSpace(notes),
+		Platforms:   platforms,
+	}
+	manifest.Signature = signEd25519Base64(priv, CanonicalManifestPayload(manifest))
+
+	pubKeyB64 := base64.StdEncoding.EncodeToString(priv.Public().(ed25519.PublicKey))
+	if err := VerifyUpdateManifest(manifest, pubKeyB64); err != nil {
+		return UpdateManifest{}, fmt.Errorf("生成签名清单自检失败: %w", err)
+	}
+	return manifest, nil
+}
+
+func discoverDistPlatformFiles(distDir string) (map[string]string, error) {
+	entries, err := os.ReadDir(distDir)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取构建目录 %s: %w", distDir, err)
+	}
+
+	regularByLower := make(map[string]string, len(entries))
+	var regularNames []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, iErr := e.Info()
+		if iErr != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+			continue
+		}
+		name := e.Name()
+		if shouldIgnoreDistFile(name) {
+			continue
+		}
+		regularByLower[strings.ToLower(name)] = name
+		regularNames = append(regularNames, name)
+	}
+	sort.Strings(regularNames)
+
+	pickFirst := func(candidates ...string) string {
+		for _, c := range candidates {
+			if actual, ok := regularByLower[strings.ToLower(c)]; ok {
+				return actual
+			}
+		}
+		return ""
+	}
+
+	out := make(map[string]string)
+
+	// 1. macOS Universal (.zip preferred for seamless .app bundle extraction, fallback to .tar.gz / .dmg)
+	if u := pickFirst(
+		"ClaudeGuard-macOS-Universal.zip",
+		"ClaudeGuard-darwin-universal.zip",
+		"ClaudeGuard-macOS-Universal.tar.gz",
+		"ClaudeGuard-darwin-universal.tar.gz",
+		"ClaudeGuard-macOS-Universal.dmg",
+	); u != "" {
+		out["darwin/universal"] = u
+	}
+
+	// 2. macOS arm64 & amd64 (prefer packaged archives; if Universal archive exists, map arm64/amd64 to it
+	// rather than unarchived intermediate Mach-O binaries that aren't uploaded to release buckets)
+	if arm := pickFirst(
+		"ClaudeGuard-macOS-arm64.zip",
+		"ClaudeGuard-darwin-arm64.zip",
+		"ClaudeGuard-darwin-arm64.tar.gz",
+		"claude-guard-darwin-arm64.zip",
+		"claude-guard-darwin-arm64.tar.gz",
+		"ClaudeGuard-macOS-arm64.dmg",
+	); arm != "" {
+		out["darwin/arm64"] = arm
+	} else if u, ok := out["darwin/universal"]; ok {
+		out["darwin/arm64"] = u
+	} else if bare := pickFirst("claude-guard-darwin-arm64"); bare != "" {
+		out["darwin/arm64"] = bare
+	}
+
+	if amd := pickFirst(
+		"ClaudeGuard-macOS-amd64.zip",
+		"ClaudeGuard-macOS-x64.zip",
+		"ClaudeGuard-darwin-amd64.zip",
+		"ClaudeGuard-darwin-amd64.tar.gz",
+		"claude-guard-darwin-amd64.zip",
+		"claude-guard-darwin-amd64.tar.gz",
+		"ClaudeGuard-macOS-amd64.dmg",
+	); amd != "" {
+		out["darwin/amd64"] = amd
+	} else if u, ok := out["darwin/universal"]; ok {
+		out["darwin/amd64"] = u
+	} else if bare := pickFirst("claude-guard-darwin-amd64"); bare != "" {
+		out["darwin/amd64"] = bare
+	}
+
+	// 3. Windows amd64 (.zip preferred, fallback to standalone .exe)
+	if win := pickFirst(
+		"ClaudeGuard-Windows-x64.zip",
+		"ClaudeGuard-windows-amd64.zip",
+		"ClaudeGuard-windows-amd64.tar.gz",
+		"claude-guard-windows-amd64.zip",
+		"ClaudeGuard-windows-amd64.exe",
+		"ClaudeGuard.exe",
+		"claude-guard.exe",
+	); win != "" {
+		out["windows/amd64"] = win
+	}
+
+	// 4. Heuristic scan for custom-named archives in distDir (e.g. CI/E2E custom artifacts)
+	for _, name := range regularNames {
+		low := strings.ToLower(name)
+		switch {
+		case strings.Contains(low, "darwin") || strings.Contains(low, "macos") || strings.HasSuffix(low, ".dmg"):
+			if strings.Contains(low, "universal") {
+				if _, exists := out["darwin/universal"]; !exists {
+					out["darwin/universal"] = name
+				}
+			} else if strings.Contains(low, "arm64") || strings.Contains(low, "aarch64") {
+				if _, exists := out["darwin/arm64"]; !exists {
+					out["darwin/arm64"] = name
+				}
+			} else if strings.Contains(low, "amd64") || strings.Contains(low, "x86_64") || strings.Contains(low, "x64") {
+				if _, exists := out["darwin/amd64"]; !exists {
+					out["darwin/amd64"] = name
+				}
+			} else if _, exists := out["darwin/universal"]; !exists {
+				out["darwin/universal"] = name
+			}
+		case strings.Contains(low, "windows") || strings.Contains(low, "win64") || strings.Contains(low, "win-x64") || strings.HasSuffix(low, ".exe"):
+			if _, exists := out["windows/amd64"]; !exists {
+				out["windows/amd64"] = name
+			}
+		case strings.Contains(low, "linux"):
+			if strings.Contains(low, "arm64") || strings.Contains(low, "aarch64") {
+				if _, exists := out["linux/arm64"]; !exists {
+					out["linux/arm64"] = name
+				}
+			} else if _, exists := out["linux/amd64"]; !exists {
+				out["linux/amd64"] = name
+			}
+		}
+	}
+
+	// Propagate darwin/universal to darwin/arm64 & darwin/amd64 if heuristic scan discovered a universal package
+	if u, ok := out["darwin/universal"]; ok {
+		if _, hasArm := out["darwin/arm64"]; !hasArm {
+			out["darwin/arm64"] = u
+		}
+		if _, hasAmd := out["darwin/amd64"]; !hasAmd {
+			out["darwin/amd64"] = u
+		}
+	}
+
+	return out, nil
+}
+
+func shouldIgnoreDistFile(name string) bool {
+	if strings.HasPrefix(name, ".") {
+		return true
+	}
+	low := strings.ToLower(name)
+	if strings.HasPrefix(low, "sha256sums") || strings.HasPrefix(low, "icon") {
+		return true
+	}
+	for _, ext := range []string{".json", ".txt", ".md", ".sig", ".asc", ".sha256", ".icns", ".png", ".syso", ".part", ".tmp"} {
+		if strings.HasSuffix(low, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func hashAndSizeFile(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// WriteSignedManifestFile writes an UpdateManifest atomically to outPath as formatted JSON.
+func WriteSignedManifestFile(outPath string, m UpdateManifest) error {
+	if strings.TrimSpace(outPath) == "" {
+		return errors.New("输出路径为空")
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp := outPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, outPath)
+}
+
+// ReadUpdateManifestFile reads and parses an UpdateManifest JSON file from disk.
+func ReadUpdateManifestFile(path string) (UpdateManifest, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return UpdateManifest{}, err
+	}
+	var m UpdateManifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return UpdateManifest{}, fmt.Errorf("解析更新清单失败: %w", err)
+	}
+	return m, nil
+}
+
+// NormalizeManifestURL appends "/latest.json" if rawURL points to a directory root (ending in "/" or empty path).
+func NormalizeManifestURL(rawURL string) string {
+	s := strings.TrimSpace(rawURL)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return s
+	}
+	if u.Path == "" || u.Path == "/" {
+		u.Path = "/latest.json"
+		return u.String()
+	}
+	if strings.HasSuffix(u.Path, "/") {
+		u.Path += "latest.json"
+		return u.String()
+	}
+	return s
+}
+
+// ResolveEffectiveUpdateSettings resolves the active manifest URL and Ed25519 public key using
+// environment overrides (CLAUDE_GUARD_UPDATE_URL / CLAUDE_GUARD_UPDATE_PUBKEY), persisted config,
+// and build-time defaults.
+func ResolveEffectiveUpdateSettings(cfgURL, cfgPubKey string) (manifestURL, pubKey string) {
+	manifestURL = strings.TrimSpace(os.Getenv(EnvUpdateURL))
+	if manifestURL == "" {
+		manifestURL = strings.TrimSpace(cfgURL)
+	}
+	if manifestURL == "" {
+		manifestURL = strings.TrimSpace(BuiltinUpdateURL)
+	}
+	manifestURL = NormalizeManifestURL(manifestURL)
+
+	pubKey = strings.TrimSpace(os.Getenv(EnvUpdatePubKey))
+	if pubKey == "" {
+		pubKey = strings.TrimSpace(cfgPubKey)
+	}
+	if pubKey == "" {
+		pubKey = strings.TrimSpace(BuiltinUpdatePublicKey)
+	}
+	return manifestURL, pubKey
+}
+
+// ResolvePlatformAsset selects the matching UpdateAsset from m.Platforms for goos/goarch.
+func ResolvePlatformAsset(m UpdateManifest, goos, goarch string) (string, UpdateAsset, bool) {
+	if len(m.Platforms) == 0 {
+		return "", UpdateAsset{}, false
+	}
+	exact := goos + "/" + goarch
+	if a, ok := m.Platforms[exact]; ok {
+		return exact, a, true
+	}
+	switch goos {
+	case "darwin":
+		for _, candidate := range []string{"darwin/universal", "darwin/arm64", "darwin/amd64"} {
+			if a, ok := m.Platforms[candidate]; ok {
+				return candidate, a, true
+			}
+		}
+	case "windows":
+		if a, ok := m.Platforms["windows/amd64"]; ok {
+			return "windows/amd64", a, true
+		}
+	default:
+		// Non-desktop OS (e.g. headless Linux CI): check linux/amd64 first, then deterministic desktop target
+		for _, candidate := range []string{"linux/amd64", "darwin/universal", "darwin/arm64", "windows/amd64"} {
+			if a, ok := m.Platforms[candidate]; ok {
+				return candidate, a, true
+			}
+		}
+	}
+	return "", UpdateAsset{}, false
+}
+
+// CheckForUpdate fetches and validates a remote UpdateManifest, routing via 127.0.0.1:<localProxyPort>
+// when > 0 with automatic direct fallback. Unsigned or tampered manifests are strictly rejected.
+func CheckForUpdate(ctx context.Context, manifestURL string, currentVersion string, pubKey string, localProxyPort int) (UpdateCheckResult, *UpdateManifest, error) {
+	normCurrent := NormalizeSemver(currentVersion)
+	if normCurrent == "" {
+		normCurrent = NormalizeSemver(Version)
+	}
+	if _, err := validateUpdateURL(manifestURL); err != nil {
+		return UpdateCheckResult{CurrentVersion: normCurrent}, nil, err
+	}
+
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
+
+	resp, err := doUpdateHTTPGet(reqCtx, strings.TrimSpace(manifestURL), localProxyPort, 6*time.Second)
+	if err != nil {
+		return UpdateCheckResult{CurrentVersion: normCurrent}, nil, fmt.Errorf("拉取更新清单失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return UpdateCheckResult{CurrentVersion: normCurrent}, nil, fmt.Errorf("更新源返回异常状态码 (%d)", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxUpdateManifestBytes+1))
+	if err != nil {
+		return UpdateCheckResult{CurrentVersion: normCurrent}, nil, fmt.Errorf("读取更新清单失败: %w", err)
+	}
+	if len(body) > MaxUpdateManifestBytes {
+		return UpdateCheckResult{CurrentVersion: normCurrent}, nil, errors.New("更新清单体积超出安全上限 (1 MiB)")
+	}
+
+	var m UpdateManifest
+	if err := json.Unmarshal(body, &m); err != nil {
+		return UpdateCheckResult{CurrentVersion: normCurrent}, nil, fmt.Errorf("解析更新清单 JSON 失败: %w", err)
+	}
+
+	// Always enforce structural & signature presence (rejects unsigned manifests even when pubKey == "").
+	if err := validateManifestStructure(m); err != nil {
+		return UpdateCheckResult{CurrentVersion: normCurrent}, nil, err
+	}
+
+	verified := false
+	trimmedPub := strings.TrimSpace(pubKey)
+	if trimmedPub != "" {
+		if err := VerifyUpdateManifest(m, trimmedPub); err != nil {
+			return UpdateCheckResult{CurrentVersion: normCurrent}, nil, err
+		}
+		verified = true
+	}
+
+	normLatest := NormalizeSemver(m.Version)
+	if CompareSemver(normLatest, normCurrent) <= 0 {
+		return UpdateCheckResult{
+			Available:      false,
+			CurrentVersion: normCurrent,
+			LatestVersion:  normLatest,
+			Notes:          m.Notes,
+			Verified:       verified,
+			Summary:        fmt.Sprintf("当前已是最新版本 (v%s)", normCurrent),
+		}, &m, nil
+	}
+
+	_, asset, ok := ResolvePlatformAsset(m, runtime.GOOS, runtime.GOARCH)
+	if !ok {
+		return UpdateCheckResult{
+			Available:      false,
+			CurrentVersion: normCurrent,
+			LatestVersion:  normLatest,
+			Notes:          m.Notes,
+			Verified:       verified,
+			Summary:        fmt.Sprintf("发现新版本 v%s，但暂无当前平台 (%s/%s) 安装包", normLatest, runtime.GOOS, runtime.GOARCH),
+		}, &m, nil
+	}
+
+	summary := fmt.Sprintf("发现新版本 v%s（当前 v%s）", normLatest, normCurrent)
+	if verified {
+		summary = fmt.Sprintf("发现签名认证新版本 v%s（当前 v%s）", normLatest, normCurrent)
+	}
+
+	return UpdateCheckResult{
+		Available:      true,
+		CurrentVersion: normCurrent,
+		LatestVersion:  normLatest,
+		Notes:          m.Notes,
+		AssetURL:       asset.URL,
+		AssetSHA256:    strings.ToLower(strings.TrimSpace(asset.SHA256)),
+		Verified:       verified,
+		Summary:        summary,
+	}, &m, nil
+}
+
+// DownloadVerifiedAsset streams asset.URL to a temporary file next to destPath (routing via
+// 127.0.0.1:<localProxyPort> when > 0 with direct fallback), verifies exact SHA-256 and byte size,
+// and atomically renames into destPath. Any size/hash/network mismatch deletes the temporary file.
+func DownloadVerifiedAsset(ctx context.Context, asset UpdateAsset, destPath string, localProxyPort int) error {
+	cleanDest := strings.TrimSpace(destPath)
+	if cleanDest == "" {
+		return errors.New("目标保存路径为空")
+	}
+	if _, err := validateUpdateURL(asset.URL); err != nil {
+		return err
+	}
+	if !isValidHexSHA256(asset.SHA256) {
+		return errors.New("安装包预期 SHA-256 摘要无效")
+	}
+	if asset.Size < 0 || asset.Size > MaxUpdateAssetBytes {
+		return fmt.Errorf("安装包预期大小无效 (%d)", asset.Size)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(cleanDest), 0o755); err != nil {
+		return fmt.Errorf("创建下载目录失败: %w", err)
+	}
+
+	resp, err := doUpdateHTTPGet(ctx, strings.TrimSpace(asset.URL), localProxyPort, 15*time.Second)
+	if err != nil {
+		return fmt.Errorf("下载更新包失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("下载更新包返回异常状态码 (%d)", resp.StatusCode)
+	}
+
+	tmpFile, err := os.CreateTemp(filepath.Dir(cleanDest), ".cg-update-*.part")
+	if err != nil {
+		return fmt.Errorf("创建临时下载文件失败: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	maxRead := int64(MaxUpdateAssetBytes)
+	if asset.Size > 0 {
+		maxRead = asset.Size
+	}
+	hasher := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), io.LimitReader(resp.Body, maxRead+1))
+	syncErr := tmpFile.Sync()
+	closeErr := tmpFile.Close()
+	if copyErr != nil {
+		return fmt.Errorf("写入更新包流失败: %w", copyErr)
+	}
+	if syncErr != nil {
+		return fmt.Errorf("刷盘更新包失败: %w", syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("关闭临时文件失败: %w", closeErr)
+	}
+
+	if asset.Size > 0 && written != asset.Size {
+		return fmt.Errorf("更新包大小校验失败（实际 %d 字节，预期 %d 字节）", written, asset.Size)
+	}
+	if written <= 0 || written > MaxUpdateAssetBytes {
+		return fmt.Errorf("更新包体积异常 (%d 字节)", written)
+	}
+
+	gotSum := hex.EncodeToString(hasher.Sum(nil))
+	wantSum := strings.ToLower(strings.TrimSpace(asset.SHA256))
+	if subtle.ConstantTimeCompare([]byte(gotSum), []byte(wantSum)) != 1 {
+		return fmt.Errorf("更新包 SHA-256 校验失败（已拦截并清理损坏文件）")
+	}
+
+	_ = os.Chmod(tmpPath, 0o644)
+	if err := os.Rename(tmpPath, cleanDest); err != nil {
+		return fmt.Errorf("原子替换目标文件失败: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+type transportBoundBody struct {
+	io.ReadCloser
+	tr *http.Transport
+}
+
+func (b *transportBoundBody) Close() error {
+	err := b.ReadCloser.Close()
+	if b.tr != nil {
+		b.tr.CloseIdleConnections()
+	}
+	return err
+}
+
+func doUpdateHTTPGet(ctx context.Context, rawURL string, localProxyPort int, headerTimeout time.Duration) (*http.Response, error) {
+	if localProxyPort > 0 && IsLocalPortOpen(localProxyPort, 250*time.Millisecond) {
+		proto := DetectProxyProtocol(localProxyPort)
+		if proxyURL, pErr := url.Parse(ProxyURL(localProxyPort, proto)); pErr == nil {
+			resp, err := doSingleUpdateGet(ctx, rawURL, proxyURL, headerTimeout)
+			if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return resp, nil
+			}
+			if resp != nil {
+				shouldFallback := slices.Contains([]int{
+					http.StatusForbidden,
+					http.StatusProxyAuthRequired,
+					http.StatusBadGateway,
+					http.StatusServiceUnavailable,
+					http.StatusGatewayTimeout,
+				}, resp.StatusCode)
+				if !shouldFallback {
+					return resp, nil
+				}
+				_ = resp.Body.Close()
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+	}
+	return doSingleUpdateGet(ctx, rawURL, nil, headerTimeout)
+}
+
+func doSingleUpdateGet(ctx context.Context, rawURL string, proxyURL *url.URL, headerTimeout time.Duration) (*http.Response, error) {
+	tr := &http.Transport{
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: headerTimeout,
+	}
+	if proxyURL != nil {
+		tr.Proxy = http.ProxyURL(proxyURL)
+	}
+	client := &http.Client{Transport: tr}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		tr.CloseIdleConnections()
+		return nil, err
+	}
+	// ASCII-only User-Agent avoids CDN 400 errors on non-ASCII bytes (same safeguard as mygo-updater).
+	req.Header.Set("User-Agent", "ClaudeGuard-Updater/"+NormalizeSemver(Version))
+	req.Header.Set("Cache-Control", "no-cache")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		tr.CloseIdleConnections()
+		return nil, err
+	}
+	resp.Body = &transportBoundBody{ReadCloser: resp.Body, tr: tr}
+	return resp, nil
+}
+
+// UpdateStagingDir returns ~/.claude-guard/updates/v<version> for downloaded release packages.
+func UpdateStagingDir(version string) string {
+	v := NormalizeSemver(version)
+	if v == "" {
+		v = "latest"
+	}
+	return filepath.Join(HomeDir(), "updates", "v"+v)
+}
+
+// DownloadAndStageUpdate performs end-to-end signed manifest verification, verified asset download,
+// and safe bundle/executable staging or replacement.
+func DownloadAndStageUpdate(ctx context.Context, manifestURL, currentVersion, pubKey string, localProxyPort int, currentExePath string) (UpdateStageResult, error) {
+	checkRes, manifest, err := CheckForUpdate(ctx, manifestURL, currentVersion, pubKey, localProxyPort)
+	if err != nil {
+		return UpdateStageResult{}, err
+	}
+	if !checkRes.Available || manifest == nil {
+		return UpdateStageResult{
+			Applied: false,
+			Summary: checkRes.Summary,
+		}, nil
+	}
+	_, asset, ok := ResolvePlatformAsset(*manifest, runtime.GOOS, runtime.GOARCH)
+	if !ok {
+		return UpdateStageResult{}, fmt.Errorf("未找到适用于 %s/%s 的更新安装包", runtime.GOOS, runtime.GOARCH)
+	}
+	u, err := url.Parse(asset.URL)
+	if err != nil {
+		return UpdateStageResult{}, err
+	}
+	fileName := path.Base(u.Path)
+	if fileName == "" || fileName == "." || fileName == "/" {
+		fileName = "ClaudeGuard-update.zip"
+	}
+	destPath := filepath.Join(UpdateStagingDir(manifest.Version), fileName)
+	if err := DownloadVerifiedAsset(ctx, asset, destPath, localProxyPort); err != nil {
+		return UpdateStageResult{}, err
+	}
+	return StageOrApplyUpdate(destPath, manifest.Version, currentExePath)
+}
+
+// CleanupStaleUpdateFiles removes leftover ".<exe>.old-<pid>" files left from prior Windows updates
+// (matching mygo's cleanUpdateLeftovers behavior).
+func CleanupStaleUpdateFiles(exePath string) {
+	cleanExe := strings.TrimSpace(exePath)
+	if cleanExe == "" {
+		cleanExe, _ = os.Executable()
+	}
+	if cleanExe == "" {
+		return
+	}
+	pattern := filepath.Join(filepath.Dir(cleanExe), ".*.old-*")
+	matches, _ := filepath.Glob(pattern)
+	for _, m := range matches {
+		_ = os.RemoveAll(m)
+	}
+}
+
+// postExitBundleSwapScript mirrors mygo's installAfterExit helper: waits for the running PID to exit,
+// atomically swaps the macOS .app bundle with rollback on failure, and cleans up the staging directory.
+const postExitBundleSwapScript = `pid=$1 target=$2 new=$3 work=$4
+trap '' HUP
+while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+if mv "$target" "$work/old"; then
+	mv "$new" "$target" || mv "$work/old" "$target"
+fi
+rm -rf "$work"
+`
+
+// StageOrApplyUpdate unpacks and safely applies (or stages) a verified update package for macOS/Windows:
+//   - macOS (.app bundle): extracts .zip/.tar.gz next to the .app bundle, validates code signature if
+//     present, and schedules a post-exit atomic swap when updating the live process (or swaps immediately
+//     when targeting an external bundle path).
+//   - Windows (.exe): extracts .exe from .zip/.tar.gz (or uses direct .exe), renames the target .exe
+//     aside to ".<name>.old-<pid>" (allowed on running Windows binaries), and moves the new .exe into
+//     place with automatic rollback on failure.
+//   - Fallback (DMG images, non-bundle dev builds, or read-only install directories): keeps the verified
+//     artifact staged at downloadedPath and returns Applied=false with a clear user-facing summary.
+func StageOrApplyUpdate(downloadedPath string, targetVersion string, currentExePath string) (UpdateStageResult, error) {
+	cleanDownload := strings.TrimSpace(downloadedPath)
+	st, err := os.Stat(cleanDownload)
+	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 {
+		return UpdateStageResult{}, fmt.Errorf("待应用的更新包不存在或为空: %s", downloadedPath)
+	}
+
+	normVer := NormalizeSemver(targetVersion)
+	exePath := strings.TrimSpace(currentExePath)
+	selfExe, _ := os.Executable()
+	if exePath == "" {
+		exePath = selfExe
+	}
+	resolvedExe := exePath
+	if real, rErr := filepath.EvalSymlinks(exePath); rErr == nil {
+		resolvedExe = real
+	}
+	resolvedSelf := selfExe
+	if selfExe != "" {
+		if real, rErr := filepath.EvalSymlinks(selfExe); rErr == nil {
+			resolvedSelf = real
+		}
+	}
+	isSelfRunning := resolvedExe != "" && resolvedSelf != "" && filepath.Clean(resolvedExe) == filepath.Clean(resolvedSelf)
+
+	if bundlePath, ok := detectMacAppBundlePath(resolvedExe); ok {
+		return stageOrApplyMacBundle(cleanDownload, normVer, bundlePath, isSelfRunning)
+	}
+	if strings.HasSuffix(strings.ToLower(resolvedExe), ".exe") {
+		return stageOrApplyWindowsExe(cleanDownload, normVer, resolvedExe, isSelfRunning)
+	}
+
+	return UpdateStageResult{
+		Applied:      false,
+		StagedPath:   cleanDownload,
+		TargetPath:   resolvedExe,
+		NeedsRestart: false,
+		Summary:      fmt.Sprintf("新版本 v%s 已通过校验并下载至 %s", normVer, cleanDownload),
+	}, nil
+}
+
+func detectMacAppBundlePath(exePath string) (string, bool) {
+	if exePath == "" {
+		return "", false
+	}
+	macOSDir := filepath.Dir(exePath)
+	contentsDir := filepath.Dir(macOSDir)
+	bundleDir := filepath.Dir(contentsDir)
+	if filepath.Base(macOSDir) == "MacOS" &&
+		filepath.Base(contentsDir) == "Contents" &&
+		strings.HasSuffix(bundleDir, ".app") {
+		return bundleDir, true
+	}
+	return "", false
+}
+
+func stageOrApplyMacBundle(downloadedPath, normVer, bundlePath string, isSelfRunning bool) (UpdateStageResult, error) {
+	low := strings.ToLower(downloadedPath)
+	if strings.HasSuffix(low, ".dmg") {
+		return UpdateStageResult{
+			Applied:      false,
+			StagedPath:   downloadedPath,
+			TargetPath:   bundlePath,
+			NeedsRestart: false,
+			Summary:      fmt.Sprintf("v%s 安装镜像已验证并保存至 %s，请双击镜像完成更新", normVer, downloadedPath),
+		}, nil
+	}
+	if !strings.HasSuffix(low, ".zip") && !strings.HasSuffix(low, ".tar.gz") && !strings.HasSuffix(low, ".tgz") {
+		return UpdateStageResult{
+			Applied:      false,
+			StagedPath:   downloadedPath,
+			TargetPath:   bundlePath,
+			NeedsRestart: false,
+			Summary:      fmt.Sprintf("v%s 更新包已验证并保存至 %s", normVer, downloadedPath),
+		}, nil
+	}
+
+	workDir, err := os.MkdirTemp(filepath.Dir(bundlePath), "."+filepath.Base(bundlePath)+".update-")
+	if err != nil {
+		return UpdateStageResult{
+			Applied:      false,
+			StagedPath:   downloadedPath,
+			TargetPath:   bundlePath,
+			NeedsRestart: false,
+			Summary:      fmt.Sprintf("应用所在目录无写入权限，已将验证通过的 v%s 更新包保存至 %s", normVer, downloadedPath),
+		}, nil
+	}
+	keepWork := false
+	defer func() {
+		if !keepWork {
+			_ = os.RemoveAll(workDir)
+		}
+	}()
+
+	unpackedDir := filepath.Join(workDir, "unpacked")
+	if err := os.MkdirAll(unpackedDir, 0o755); err != nil {
+		return UpdateStageResult{}, err
+	}
+	if strings.HasSuffix(low, ".zip") {
+		if err := extractBundleZip(downloadedPath, unpackedDir); err != nil {
+			return UpdateStageResult{}, fmt.Errorf("解压 macOS 更新包失败: %w", err)
+		}
+	} else {
+		if err := extractTarGzSafe(downloadedPath, unpackedDir); err != nil {
+			return UpdateStageResult{}, fmt.Errorf("解压 macOS tar.gz 更新包失败: %w", err)
+		}
+	}
+
+	newAppPath, err := findAppBundleInDir(unpackedDir)
+	if err != nil {
+		return UpdateStageResult{}, err
+	}
+
+	// Verify Apple code signature when the extracted bundle includes _CodeSignature on darwin.
+	if runtime.GOOS == "darwin" {
+		if _, csErr := os.Stat(filepath.Join(newAppPath, "Contents", "_CodeSignature")); csErr == nil {
+			if out, vErr := exec.Command("/usr/bin/codesign", "--verify", "--deep", "--strict", newAppPath).CombinedOutput(); vErr != nil {
+				return UpdateStageResult{}, fmt.Errorf("新版本应用代码签名校验未通过: %s", strings.TrimSpace(string(out)))
+			}
+		}
+	}
+
+	if isSelfRunning && runtime.GOOS == "darwin" {
+		cmd := exec.Command("/bin/sh", "-c", postExitBundleSwapScript, "cg-update", strconv.Itoa(os.Getpid()), bundlePath, newAppPath, workDir)
+		if err := cmd.Start(); err != nil {
+			return UpdateStageResult{}, fmt.Errorf("启动退出后自动替换助手失败: %w", err)
+		}
+		_ = cmd.Process.Release()
+		keepWork = true
+		return UpdateStageResult{
+			Applied:      true,
+			StagedPath:   downloadedPath,
+			TargetPath:   bundlePath,
+			NeedsRestart: true,
+			Summary:      fmt.Sprintf("v%s 已完成签名验证并就绪，重启 Claude Guard 后自动生效", normVer),
+		}, nil
+	}
+
+	oldPath := filepath.Join(workDir, "old.app")
+	if _, statErr := os.Lstat(bundlePath); statErr == nil {
+		if err := os.Rename(bundlePath, oldPath); err != nil {
+			return UpdateStageResult{}, fmt.Errorf("移动旧版应用包失败: %w", err)
+		}
+	}
+	if err := os.Rename(newAppPath, bundlePath); err != nil {
+		if _, oldErr := os.Lstat(oldPath); oldErr == nil {
+			_ = os.Rename(oldPath, bundlePath)
+		}
+		return UpdateStageResult{}, fmt.Errorf("替换新版应用包失败: %w", err)
+	}
+	return UpdateStageResult{
+		Applied:      true,
+		StagedPath:   downloadedPath,
+		TargetPath:   bundlePath,
+		NeedsRestart: false,
+		Summary:      fmt.Sprintf("已将 %s 更新至 v%s", filepath.Base(bundlePath), normVer),
+	}, nil
+}
+
+func stageOrApplyWindowsExe(downloadedPath, normVer, exePath string, isSelfRunning bool) (UpdateStageResult, error) {
+	workDir, err := os.MkdirTemp(filepath.Dir(exePath), ".cg-win-update-")
+	if err != nil {
+		return UpdateStageResult{
+			Applied:      false,
+			StagedPath:   downloadedPath,
+			TargetPath:   exePath,
+			NeedsRestart: false,
+			Summary:      fmt.Sprintf("程序目录无写入权限，已将验证通过的 v%s 更新包保存至 %s", normVer, downloadedPath),
+		}, nil
+	}
+	defer func() { _ = os.RemoveAll(workDir) }()
+
+	low := strings.ToLower(downloadedPath)
+	var stagedExe string
+	switch {
+	case strings.HasSuffix(low, ".zip"):
+		unpackedDir := filepath.Join(workDir, "unpacked")
+		if err := extractZipSafe(downloadedPath, unpackedDir); err != nil {
+			return UpdateStageResult{}, fmt.Errorf("解压 Windows 更新包失败: %w", err)
+		}
+		found, fErr := findExeInDir(unpackedDir)
+		if fErr != nil {
+			return UpdateStageResult{}, fErr
+		}
+		stagedExe = found
+	case strings.HasSuffix(low, ".tar.gz") || strings.HasSuffix(low, ".tgz"):
+		unpackedDir := filepath.Join(workDir, "unpacked")
+		if err := extractTarGzSafe(downloadedPath, unpackedDir); err != nil {
+			return UpdateStageResult{}, fmt.Errorf("解压 Windows tar.gz 更新包失败: %w", err)
+		}
+		found, fErr := findExeInDir(unpackedDir)
+		if fErr != nil {
+			return UpdateStageResult{}, fErr
+		}
+		stagedExe = found
+	case strings.HasSuffix(low, ".exe"):
+		stagedExe = filepath.Join(workDir, "new.exe")
+		if err := copyRegularFile(downloadedPath, stagedExe, 0o755); err != nil {
+			return UpdateStageResult{}, fmt.Errorf("准备新版可执行文件失败: %w", err)
+		}
+	default:
+		return UpdateStageResult{
+			Applied:      false,
+			StagedPath:   downloadedPath,
+			TargetPath:   exePath,
+			NeedsRestart: false,
+			Summary:      fmt.Sprintf("v%s 更新包已验证并保存至 %s", normVer, downloadedPath),
+		}, nil
+	}
+
+	asidePath := filepath.Join(filepath.Dir(exePath), fmt.Sprintf(".%s.old-%d", filepath.Base(exePath), os.Getpid()))
+	_ = os.RemoveAll(asidePath)
+
+	hadExisting := false
+	if _, statErr := os.Lstat(exePath); statErr == nil {
+		if err := os.Rename(exePath, asidePath); err != nil {
+			return UpdateStageResult{}, fmt.Errorf("重命名当前可执行文件失败: %w", err)
+		}
+		hadExisting = true
+	}
+
+	if err := os.Rename(stagedExe, exePath); err != nil {
+		if hadExisting {
+			_ = os.Rename(asidePath, exePath)
+		}
+		return UpdateStageResult{}, fmt.Errorf("写入新版可执行文件失败: %w", err)
+	}
+
+	if !isSelfRunning && hadExisting {
+		_ = os.RemoveAll(asidePath)
+	}
+
+	summary := fmt.Sprintf("已将 %s 更新至 v%s", filepath.Base(exePath), normVer)
+	if isSelfRunning {
+		summary = fmt.Sprintf("v%s 已就地替换完成，重启 Claude Guard 后生效", normVer)
+	}
+	return UpdateStageResult{
+		Applied:      true,
+		StagedPath:   downloadedPath,
+		TargetPath:   exePath,
+		NeedsRestart: isSelfRunning,
+		Summary:      summary,
+	}, nil
+}
+
+func extractBundleZip(zipPath, destDir string) error {
+	if err := validateZipSafe(zipPath); err != nil {
+		return err
+	}
+	if runtime.GOOS == "darwin" {
+		if _, err := os.Stat("/usr/bin/ditto"); err == nil {
+			if out, dErr := exec.Command("/usr/bin/ditto", "-x", "-k", zipPath, destDir).CombinedOutput(); dErr == nil {
+				return nil
+			} else {
+				_ = out
+			}
+		}
+	}
+	return extractZipSafe(zipPath, destDir)
+}
+
+func validateZipSafe(zipPath string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	var totalUncompressed uint64
+	for _, f := range zr.File {
+		clean := path.Clean(strings.ReplaceAll(f.Name, "\\", "/"))
+		if clean == "." || strings.HasPrefix(clean, "/") || !fs.ValidPath(clean) {
+			return fmt.Errorf("压缩包包含非法路径 %q", f.Name)
+		}
+		totalUncompressed += f.UncompressedSize64
+		if totalUncompressed > MaxUpdateAssetBytes*2 {
+			return errors.New("压缩包解压体积超出安全上限")
+		}
+	}
+	return nil
+}
+
+func extractZipSafe(zipPath, destDir string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	var totalWritten int64
+	for _, f := range zr.File {
+		clean := path.Clean(strings.ReplaceAll(f.Name, "\\", "/"))
+		if clean == "." || strings.HasPrefix(clean, "/") || !fs.ValidPath(clean) {
+			return fmt.Errorf("压缩包包含非法路径 %q", f.Name)
+		}
+		target := filepath.Join(destDir, filepath.FromSlash(clean))
+		mode := f.Mode()
+		if mode&fs.ModeSymlink != 0 {
+			rc, oErr := f.Open()
+			if oErr != nil {
+				return oErr
+			}
+			linkBytes, rErr := io.ReadAll(io.LimitReader(rc, 4096))
+			_ = rc.Close()
+			if rErr != nil {
+				return rErr
+			}
+			linkTarget := string(linkBytes)
+			resolved := path.Join(path.Dir(clean), strings.ReplaceAll(linkTarget, "\\", "/"))
+			if path.IsAbs(linkTarget) || !fs.ValidPath(resolved) {
+				return fmt.Errorf("压缩包符号链接越界: %q", f.Name)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			if err := os.Symlink(linkTarget, target); err != nil {
+				return err
+			}
+			continue
+		}
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		perm := mode.Perm()
+		if perm == 0 {
+			perm = 0o644
+		}
+		outFile, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm|0o200)
+		if err != nil {
+			_ = rc.Close()
+			return err
+		}
+		remain := int64(MaxUpdateAssetBytes*2) - totalWritten
+		n, copyErr := io.Copy(outFile, io.LimitReader(rc, remain+1))
+		_ = rc.Close()
+		closeErr := outFile.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		totalWritten += n
+		if totalWritten > MaxUpdateAssetBytes*2 {
+			return errors.New("解压后总大小超出安全上限")
+		}
+		_ = os.Chmod(target, perm)
+	}
+	return nil
+}
+
+func extractTarGzSafe(archivePath, destDir string) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	var totalWritten int64
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		clean := path.Clean(hdr.Name)
+		if clean == "." || !fs.ValidPath(clean) {
+			return fmt.Errorf("tar 归档包含非法路径 %q", hdr.Name)
+		}
+		target := filepath.Join(destDir, filepath.FromSlash(clean))
+		perm := fs.FileMode(hdr.Mode).Perm()
+		if perm == 0 {
+			perm = 0o644
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			outFile, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm|0o200)
+			if err != nil {
+				return err
+			}
+			remain := int64(MaxUpdateAssetBytes*2) - totalWritten
+			n, copyErr := io.Copy(outFile, io.LimitReader(tr, remain+1))
+			closeErr := outFile.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			totalWritten += n
+			if totalWritten > MaxUpdateAssetBytes*2 {
+				return errors.New("tar 解压体积超出安全上限")
+			}
+			_ = os.Chmod(target, perm)
+		case tar.TypeSymlink:
+			resolved := path.Join(path.Dir(clean), hdr.Linkname)
+			if path.IsAbs(hdr.Linkname) || !fs.ValidPath(resolved) {
+				return fmt.Errorf("tar 符号链接越界: %q", hdr.Name)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			if err := os.Symlink(hdr.Linkname, target); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("不支持的 tar 条目类型: %q", hdr.Name)
+		}
+	}
+}
+
+func findAppBundleInDir(dir string) (string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasSuffix(e.Name(), ".app") {
+			candidate := filepath.Join(dir, e.Name())
+			macOSDir := filepath.Join(candidate, "Contents", "MacOS")
+			if bins, bErr := os.ReadDir(macOSDir); bErr == nil && len(bins) > 0 {
+				return candidate, nil
+			}
+		}
+	}
+	return "", errors.New("更新压缩包中未找到有效的 macOS .app 应用包")
+}
+
+func findExeInDir(dir string) (string, error) {
+	var found string
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || found != "" {
+			return nil
+		}
+		if strings.HasSuffix(strings.ToLower(d.Name()), ".exe") && !strings.HasPrefix(d.Name(), ".") {
+			found = p
+		}
+		return nil
+	})
+	if found == "" {
+		return "", errors.New("更新压缩包中未找到 Windows .exe 可执行文件")
+	}
+	return found, nil
+}
+
+func copyRegularFile(src, dst string, mode fs.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	syncErr := out.Sync()
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
