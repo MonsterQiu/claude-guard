@@ -46,6 +46,9 @@ type darwinAdapter struct {
 	mu        sync.Mutex
 	unprotFor string
 	unprotIs  bool
+	// pidPattern overrides `/Claude\.app/Contents/` in tests so real SIGSTOP /
+	// SIGCONT crash-recovery drills never touch a user's running Claude.app.
+	pidPattern string
 }
 
 func newPlatformAdapter() Adapter {
@@ -283,7 +286,11 @@ func (d *darwinAdapter) TerminateClaudeDesktop() bool {
 }
 
 func (d *darwinAdapter) claudeDesktopPIDs() []int {
-	out, err := exec.Command("/usr/bin/pgrep", "-f", `/Claude\.app/Contents/`).Output()
+	pattern := d.pidPattern
+	if pattern == "" {
+		pattern = `/Claude\.app/Contents/`
+	}
+	out, err := exec.Command("/usr/bin/pgrep", "-f", pattern).Output()
 	if err != nil {
 		return nil
 	}

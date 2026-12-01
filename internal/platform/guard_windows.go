@@ -874,7 +874,7 @@ func (w *windowsAdapter) netSignature() string {
 // so this process cannot run a traffic-level drill under them.
 func (w *windowsAdapter) TestDirectLeakBlocked(_ context.Context, _ int) (core.LeakCheck, string) {
 	w.mu.Lock()
-	hasWfp := w.wfpEngine != 0
+	hasWfp := w.wfpEngine != 0 || w.helperAliveLocked()
 	w.mu.Unlock()
 	if hasWfp {
 		return core.LeakUnverified, "WFP 内核规则已加载（仅放行本地回环与 Fake-IP），Windows 上无法在本进程做流量级验证"
@@ -884,7 +884,7 @@ func (w *windowsAdapter) TestDirectLeakBlocked(_ context.Context, _ int) (core.L
 
 func (w *windowsAdapter) TestIPv6LeakBlocked(_ context.Context) (core.LeakCheck, string) {
 	w.mu.Lock()
-	hasWfp := w.wfpEngine != 0
+	hasWfp := w.wfpEngine != 0 || w.helperAliveLocked()
 	w.mu.Unlock()
 	if hasWfp {
 		return core.LeakUnverified, "WFP ALEConnectV6 内核规则已加载（全量封锁 Claude IPv6 出站），Windows 上无法在本进程做流量级验证"

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func readTrafficFile(t *testing.T) TrafficStats {
@@ -150,6 +151,53 @@ func TestTrafficMetersInTwoProcessesAddUp(t *testing.T) {
 	panel.Flush()
 	if st := readTrafficFile(t); st.TotalBytes != 5107 {
 		t.Fatalf("a later save must build on the other process's, disk has %d", st.TotalBytes)
+	}
+
+	// Same byte-length JSON + identical filesystem timestamp (as on coarse-tick Windows NTFS):
+	// panel writes 5107, terminal adds 1000 -> 6107 (identical 4-digit length) with pinned mtime.
+	fixedTime := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	_ = os.Chtimes(TrafficPath(), fixedTime, fixedTime)
+	panel.Stats()
+	terminal.AddBytes(1000)
+	terminal.Flush()
+	_ = os.Chtimes(TrafficPath(), fixedTime, fixedTime)
+	if st := panel.Stats(); st.TotalBytes != 6107 {
+		t.Fatalf("equal-size write within same mtime tick must still be seen, got %d", st.TotalBytes)
+	}
+	panel.AddBytes(3)
+	panel.Flush()
+	if st := readTrafficFile(t); st.TotalBytes != 6110 {
+		t.Fatalf("panel Flush after same-tick external write must not overwrite, got %d", st.TotalBytes)
+	}
+}
+
+func TestTrafficMeterConcurrentFlushAndStatsNeverDoubleCounts(t *testing.T) {
+	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	m := NewTrafficMeter()
+	const steps = 200
+	var done atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var last int64
+		for !done.Load() {
+			got := m.Stats().TotalBytes
+			if got < last || got > steps*100 {
+				t.Errorf("non-monotonic or double-counted Stats: last=%d got=%d max=%d", last, got, steps*100)
+				return
+			}
+			last = got
+		}
+	}()
+	for range steps {
+		m.AddBytes(100)
+		m.Flush()
+	}
+	done.Store(true)
+	wg.Wait()
+	if got := m.Stats().TotalBytes; got != steps*100 {
+		t.Fatalf("final TotalBytes = %d, want %d", got, steps*100)
 	}
 }
 

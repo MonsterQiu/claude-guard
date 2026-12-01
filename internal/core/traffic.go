@@ -128,14 +128,10 @@ type TrafficMeter struct {
 	pendingBlocked atomic.Int64
 	nextSave       atomic.Int64 // UnixNano when counting next saves
 
-	saveMu sync.Mutex // one writer of the file at a time in this process
-
-	mu         sync.Mutex // guards the fields below
+	mu         sync.Mutex // guards base/delta folding and file persistence
 	customPath string
 	loadedPath string       // the file base was read from
 	base       TrafficStats // the file as last read or written
-	baseMod    time.Time    // its modification time and size then, to notice
-	baseSize   int64        // another process's save
 	delta      trafficDelta // counted here and not yet saved
 }
 
@@ -173,26 +169,26 @@ func (m *TrafficMeter) foldLocked() {
 	m.delta.blocked += m.pendingBlocked.Swap(0)
 }
 
-// syncBaseLocked reads traffic.json again when it changed since this meter
-// last read or wrote it, as when another process saved its counts. A missing
-// file counts as empty, as after "还原并卸载".
+// syncBaseLocked reads traffic.json so counts saved by another process (even
+// within the same filesystem timestamp tick or with identical byte length) are
+// always observed. A missing file counts as empty, as after "还原并卸载".
 func (m *TrafficMeter) syncBaseLocked() {
 	p := m.targetPath()
-	st, err := os.Stat(p)
+	data, err := os.ReadFile(p)
 	if err != nil {
-		m.base, m.loadedPath, m.baseMod, m.baseSize = TrafficStats{}, p, time.Time{}, 0
-		return
-	}
-	if m.loadedPath == p && st.ModTime().Equal(m.baseMod) && st.Size() == m.baseSize {
+		if os.IsNotExist(err) || m.loadedPath != p {
+			m.base = TrafficStats{}
+		}
+		m.loadedPath = p
 		return
 	}
 	var base TrafficStats
-	if data, err := os.ReadFile(p); err == nil && len(data) > 0 && json.Unmarshal(data, &base) == nil {
+	if len(data) > 0 && json.Unmarshal(data, &base) == nil {
 		m.base = base
 	} else if m.loadedPath != p {
 		m.base = TrafficStats{}
 	}
-	m.loadedPath, m.baseMod, m.baseSize = p, st.ModTime(), st.Size()
+	m.loadedPath = p
 }
 
 // viewLocked returns the file's counts with this meter's unsaved ones added,
@@ -212,15 +208,23 @@ func (m *TrafficMeter) viewLocked() TrafficStats {
 // writeTrafficFile saves stats to path atomically, and reports whether it did.
 func writeTrafficFile(path string, stats TrafficStats) bool {
 	// Never recreate HomeDir() if missing (e.g. after "还原并卸载" deleted ~/.claude-guard)
-	if st, err := os.Stat(filepath.Dir(path)); err != nil || !st.IsDir() {
+	dir := filepath.Dir(path)
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		return false
 	}
 	data, err := json.MarshalIndent(stats, "", "  ")
 	if err != nil {
 		return false
 	}
-	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
-	if os.WriteFile(tmp, data, 0o600) != nil {
+	f, err := os.CreateTemp(dir, "traffic-*.tmp")
+	if err != nil {
+		return false
+	}
+	tmp := f.Name()
+	_, wErr := f.Write(data)
+	cErr := f.Close()
+	if wErr != nil || cErr != nil {
+		_ = os.Remove(tmp)
 		return false
 	}
 	if os.Rename(tmp, path) != nil {
@@ -262,34 +266,23 @@ func (m *TrafficMeter) RecordBlocked() {
 }
 
 // Flush adds this meter's unsaved counts to traffic.json as it is now, if
-// HomeDir() exists. Another process saving in the same few milliseconds can
-// still lose its latest counts to this write; nothing is lost otherwise.
+// HomeDir() exists. Holding m.mu keeps Stats linearizable with Flush (no
+// double-counting window) while AddBytes/RecordAllowed/RecordBlocked stay lock-free.
 func (m *TrafficMeter) Flush() {
-	m.saveMu.Lock()
-	defer m.saveMu.Unlock()
-
 	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	m.foldLocked()
 	m.syncBaseLocked()
-	merged, saving, path := m.viewLocked(), m.delta, m.targetPath()
-	if saving == (trafficDelta{}) && merged.Date == m.base.Date {
-		m.mu.Unlock()
+	merged, path := m.viewLocked(), m.targetPath()
+	if m.delta == (trafficDelta{}) && merged.Date == m.base.Date {
 		return
 	}
-	m.mu.Unlock()
-
 	if !writeTrafficFile(path, merged) {
 		return
 	}
-	m.mu.Lock()
-	m.delta.bytes -= saving.bytes
-	m.delta.allowed -= saving.allowed
-	m.delta.blocked -= saving.blocked
+	m.delta = trafficDelta{}
 	m.base, m.loadedPath = merged, path
-	if st, err := os.Stat(path); err == nil {
-		m.baseMod, m.baseSize = st.ModTime(), st.Size()
-	}
-	m.mu.Unlock()
 }
 
 // Stats returns the counts of every process sharing traffic.json, this

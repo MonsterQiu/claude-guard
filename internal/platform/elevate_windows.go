@@ -5,6 +5,7 @@ package platform
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -56,6 +57,40 @@ func helperStopEventName(guardPID int) string {
 	return fmt.Sprintf(`Local\ClaudeGuard-WFP-Stop-%d`, guardPID)
 }
 
+func isLocalDrivePath(p string) bool {
+	if len(p) < 3 || strings.IndexByte(p, 0) >= 0 {
+		return false
+	}
+	c := p[0]
+	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) || p[1] != ':' || (p[2] != '\\' && p[2] != '/') {
+		return false
+	}
+	return !strings.HasPrefix(p, `\\`)
+}
+
+// validWFPExePaths filters candidate paths down to clean, local-drive absolute
+// Claude.exe / claude.exe paths, rejecting UNC paths, relative paths, and .cmd scripts.
+func validWFPExePaths(paths []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(paths))
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if !isLocalDrivePath(p) {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if !isLocalDrivePath(clean) || !strings.EqualFold(filepath.Base(clean), "claude.exe") {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
 // ElevationAvailable reports whether the guard runs without administrator
 // rights and no elevated helper holds the WFP filters for it yet.
 func (w *windowsAdapter) ElevationAvailable() bool {
@@ -71,8 +106,13 @@ func (w *windowsAdapter) ElevationAvailable() bool {
 // helper that holds the WFP filters for claudePaths, and returns once the
 // helper holds them, or failed or was declined.
 func (w *windowsAdapter) StartElevatedFirewall(selfExe string, claudePaths []string) error {
-	if len(claudePaths) == 0 {
-		return fmt.Errorf("未找到 Claude 程序，无法设置内核拦截")
+	exePaths := validWFPExePaths(claudePaths)
+	if len(exePaths) == 0 {
+		return fmt.Errorf("未找到可挂载内核规则的 Claude.exe 程序")
+	}
+	selfClean := filepath.Clean(strings.TrimSpace(selfExe))
+	if !isLocalDrivePath(selfClean) || !strings.EqualFold(filepath.Ext(selfClean), ".exe") {
+		return fmt.Errorf("当前程序路径无效，无法启动内核拦截助手")
 	}
 	w.mu.Lock()
 	alive := w.helperAliveLocked()
@@ -90,13 +130,13 @@ func (w *windowsAdapter) StartElevatedFirewall(selfExe string, claudePaths []str
 	_ = windows.ResetEvent(stop)
 
 	args := []string{"__wfp-hold", strconv.Itoa(guardPID)}
-	args = append(args, claudePaths...)
+	args = append(args, exePaths...)
 	quoted := make([]string, len(args))
 	for i, a := range args {
 		quoted[i] = syscall.EscapeArg(a)
 	}
 	verb, _ := windows.UTF16PtrFromString("runas")
-	file, _ := windows.UTF16PtrFromString(selfExe)
+	file, _ := windows.UTF16PtrFromString(selfClean)
 	params, _ := windows.UTF16PtrFromString(strings.Join(quoted, " "))
 	sei := shellExecuteInfo{
 		fMask:        seeMaskNoCloseProcess | seeMaskNoAsync,
@@ -177,11 +217,16 @@ func RunWFPHolder(args []string) int {
 	if len(args) < 2 {
 		return 2
 	}
-	guardPID, err := strconv.Atoi(args[0])
-	if err != nil || guardPID <= 0 {
+	pid64, err := strconv.ParseUint(args[0], 10, 32)
+	if err != nil || pid64 == 0 {
 		return 2
 	}
-	guard, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(guardPID))
+	exePaths := validWFPExePaths(args[1:])
+	if len(exePaths) == 0 {
+		return 2
+	}
+	guardPID := int(pid64)
+	guard, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid64))
 	if err != nil {
 		return 3 // the guard is gone already
 	}
@@ -194,7 +239,7 @@ func RunWFPHolder(args []string) int {
 	}
 	defer windows.CloseHandle(stop)
 
-	engine, ok := openDynamicWFP(args[1:])
+	engine, ok := openDynamicWFP(exePaths)
 	if !ok {
 		return 4
 	}

@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -85,6 +87,18 @@ func TestSubscriptionRenewalKeepsTheRelay(t *testing.T) {
 	if c.relay != relay {
 		t.Fatal("a renewal must not restart the relay")
 	}
+	assertSealedOnDisk := func(forbiddenHost string) {
+		t.Helper()
+		raw, err := os.ReadFile(core.ConfigPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		disk := string(raw)
+		if !strings.Contains(disk, "enc1:") || strings.Contains(disk, forbiddenHost) || strings.Contains(disk, node.Username) || strings.Contains(disk, node.Password) {
+			t.Fatalf("config.json must keep bundled credentials sealed on disk, got:\n%s", disk)
+		}
+	}
+	assertSealedOnDisk("gate.isp.example")
 
 	if changed, err := c.syncSubscription(ctx); err != nil || changed {
 		t.Fatalf("the same subscription again must change nothing: changed=%v err=%v", changed, err)
@@ -99,6 +113,7 @@ func TestSubscriptionRenewalKeepsTheRelay(t *testing.T) {
 	if c.relay == relay || core.LoadConfig().Upstream.Host != "renewed.isp.example" {
 		t.Fatal("a new node must restart the relay on it")
 	}
+	assertSealedOnDisk("renewed.isp.example")
 }
 
 // TestUpkeepNotifiesExpiryOncePerDay checks the expiry reminder: once a day
