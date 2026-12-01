@@ -133,13 +133,16 @@ func (r *RelayServer) Start() (int, error) {
 	tcpAddr := ln.Addr().(*net.TCPAddr)
 	r.ln = ln
 	r.port = tcpAddr.Port
-	r.srv = &http.Server{
+	srv := &http.Server{
 		Handler:           http.HandlerFunc(r.serveHTTP),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
+	r.srv = srv
 
+	// Serve the local server, not r.srv: a Stop right after Start sets r.srv
+	// to nil, and the goroutine reading it then would call Serve on nil.
 	go func() {
-		_ = r.srv.Serve(ln)
+		_ = srv.Serve(ln)
 	}()
 	return r.port, nil
 }

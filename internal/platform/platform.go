@@ -55,6 +55,7 @@ type Controller struct {
 	wfpLocked     bool
 	watchdogRun   bool
 	cancelWatch   context.CancelFunc
+	cancelUpkeep  context.CancelFunc
 	lastTakeover  time.Time
 	lastSnapshot  core.StatusSnapshot
 	lastPurity    *core.PurityResult
@@ -101,6 +102,7 @@ func (c *Controller) Init(ctx context.Context) core.StatusSnapshot {
 		c.applyKernelFirewall(activePort)
 		c.ensureWatchdogRunning()
 	}
+	c.startUpkeep()
 	return c.RefreshStatus(ctx)
 }
 
@@ -382,29 +384,8 @@ func (c *Controller) SaveUpstreamWithBackup(ctx context.Context, primary, backup
 	return c.RefreshStatus(ctx), nil
 }
 
-func (c *Controller) applyActivationPayload(ctx context.Context, cfg core.Config, payload core.TokenPayload, preserveSubURL bool, eventTitle string) (core.StatusSnapshot, error) {
-	u := payload.Upstream
-	u.Bundled = true
-	if lbl := strings.TrimSpace(payload.Label); lbl != "" && strings.TrimSpace(u.Label) == "" {
-		u.Label = lbl
-	}
-	cfg.Upstream = u
-
-	if payload.BackupUpstream != nil && payload.BackupUpstream.IsValid() {
-		b := *payload.BackupUpstream
-		b.Bundled = true
-		cfg.BackupUpstream = b
-	} else {
-		cfg.BackupUpstream = core.UpstreamConfig{Protocol: core.UpstreamProtoAuto, DialMode: core.DialAuto}
-	}
-
-	cfg.ExpiresAt = strings.TrimSpace(payload.ExpiresAt)
-	if sub := strings.TrimSpace(payload.SubscriptionURL); sub != "" || !preserveSubURL {
-		cfg.SubscriptionURL = sub
-	}
-	cfg.AllowClaudeOnly = payload.AllowClaudeOnly
-	cfg.ChannelMode = core.ChannelUpstream
-
+func (c *Controller) applyActivationPayload(ctx context.Context, cfg core.Config, payload core.TokenPayload, eventTitle string) (core.StatusSnapshot, error) {
+	cfg = withActivationPayload(cfg, payload, false)
 	if err := core.SaveConfig(cfg); err != nil {
 		return c.RefreshStatus(ctx), err
 	}
@@ -428,25 +409,14 @@ func (c *Controller) ImportActivationToken(ctx context.Context, token string) (c
 		return c.RefreshStatus(ctx), err
 	}
 	cfg := core.LoadConfig()
-	return c.applyActivationPayload(ctx, cfg, payload, false, "导入加密激活码")
+	return c.applyActivationPayload(ctx, cfg, payload, "导入加密激活码")
 }
 
+// RefreshRemoteSubscription fetches the remote subscription now, as the
+// panel's 更新订阅 button asks; the guard also does it by itself (startUpkeep).
 func (c *Controller) RefreshRemoteSubscription(ctx context.Context) (core.StatusSnapshot, error) {
-	cfg := core.LoadConfig()
-	subURL := strings.TrimSpace(cfg.SubscriptionURL)
-	if subURL == "" {
-		return c.RefreshStatus(ctx), fmt.Errorf("当前未配置远程订阅链接")
-	}
-
-	sysPort := c.adapter.DetectSystemProxyPort()
-	payload, err := core.FetchRemoteSubscription(ctx, subURL, sysPort)
-	if err != nil && sysPort > 0 {
-		payload, err = core.FetchRemoteSubscription(ctx, subURL, 0)
-	}
-	if err != nil {
-		return c.RefreshStatus(ctx), err
-	}
-	return c.applyActivationPayload(ctx, cfg, payload, true, "刷新远程订阅")
+	_, err := c.syncSubscription(ctx)
+	return c.RefreshStatus(ctx), err
 }
 
 func (c *Controller) TestUpstreamCandidate(ctx context.Context, u core.UpstreamConfig) (core.ExitInfo, int, error) {
@@ -536,6 +506,7 @@ func (c *Controller) UninstallAll() error {
 }
 
 func (c *Controller) Shutdown() {
+	c.stopUpkeep()
 	c.stopWatchdog()
 	c.stopRelay()
 	c.stopAllProfileRelays()

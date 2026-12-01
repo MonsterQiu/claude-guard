@@ -62,6 +62,7 @@
 | 25 | 🧪 | Claude Guard 在急停冻结 Claude 桌面端期间崩溃、被强制结束或更新重启，再次启动后不会解冻，Claude 一直卡住 | `internal/platform/platform.go` `recoverFreeze`、`internal/core/config.go` | 冻结时写入 `~/.claude-guard/frozen` 记录，解冻或正常退出时删除；启动时发现记录：保护已关则立即解冻，保护开启则接管冻结状态，由看门狗在出口恢复合规后解冻（不盲目解冻，避免防护空窗） | 单元测试覆盖三种情况。真机：断开代理触发急停后，在活动监视器 / 任务管理器中强制结束 Claude Guard 再打开，恢复代理后 Claude 自动解冻 |
 | 26 | ✅ | Claude 运行期间每 30 秒的出口巡检、以及冻结期间每 2 秒的解冻检查，都先请求 ipinfo.io（免费额度有限），被限流时每次多等最长 2.8 秒 | `internal/core/probe.go` `ProbeExitCountryViaProxy`、`internal/platform/platform.go` `watchdogLoop` | 巡检与解冻检查改用不限流的 Cloudflare trace（只取出口 IP 与国家）；手动刷新、启动核验、裸开接管仍用含时区与 ASN 的完整探测 | 现有探测与看门狗测试通过；真机运行 Claude 一段时间，诊断日志不再出现出口探测超时 |
 | 27 | ✅ | 面板与终端 `claude` 自带的中转（面板未运行时）各自计数并整份写入 `traffic.json`，后写的覆盖先写的，流量少算 | `internal/core/traffic.go` | 每个进程只记录自己未保存的增量，保存时读取文件当前值再加上增量；面板发现文件被其他进程更新时重新读取；临时文件名带进程号避免互相覆盖 | 单元测试：两个计量器交替保存，总数相加无丢失，面板能看到另一进程保存的计数 |
+| 28 | ✅ | 中转启动的服务协程读取共享字段 `r.srv`，启动后立即停止（切换通道、订阅换节点）时可能读到空值导致程序崩溃 | `internal/core/relay.go` `Start` | 协程使用启动时的局部变量 | `go test -race` 下订阅换节点测试连续 5 次无竞态 |
 
 ## 测试时可留意的行为变化
 
