@@ -111,6 +111,7 @@ type DesktopUI struct {
 	lastTest          *core.SelfTestResult
 	lastTestAt        string
 	lastTestDuration  time.Duration
+	history           []core.SelfTestRecord // self-test results, newest first
 	confirmUninstall  bool
 	confirmDelete     bool
 	deleteTarget      core.AccountProfile
@@ -181,6 +182,7 @@ func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
 		allowClaudeOnlyOn: cfg.AllowClaudeOnly,
 		profiles:          profs,
 		events:            loadEventLog(),
+		history:           core.LoadSelfTestRecords(),
 	}
 	d.loadUpstreamDraft(cfg)
 	return d
@@ -200,6 +202,7 @@ type Preview struct {
 	Profiles          []core.AccountProfile
 	Test              *core.SelfTestResult
 	Events            [][3]string // time, tone ("ok"/"warn"/"err"/""), text
+	History           []core.SelfTestRecord
 }
 
 // RenderPreview generates an offscreen @2x Retina image of the control window for visual verification.
@@ -235,6 +238,7 @@ func RenderPreview(pv Preview) *image.RGBA {
 		feedback:           pv.Feedback,
 		feedbackTone:       tone(pv.Tone),
 		lastTest:           pv.Test,
+		history:            pv.History,
 		showUpstreamModal:  pv.OpenUpstreamModal,
 		upBundled:          pv.BundledUpstream,
 		upBackupConfigured: pv.Snap.BackupConfigured,
@@ -1641,6 +1645,31 @@ func (d *DesktopUI) triggerPolicyToggle(key string, enabled bool) {
 	}()
 }
 
+// recordSelfTest adds the self-test just shown to the diagnostics history.
+func (d *DesktopUI) recordSelfTest(res core.SelfTestResult) {
+	items := d.checkItems()
+	if len(items) == 0 {
+		return
+	}
+	rec := core.SelfTestRecord{Time: time.Now().Format("2006-01-02 15:04"), Total: len(items), Country: res.ExitCountry}
+	worst := toneGood
+	for _, it := range items {
+		if it.tone == toneGood {
+			rec.Passed++
+		}
+		worst = max(worst, it.tone)
+	}
+	rec.Worst = map[tone]string{toneGood: "ok", toneWarn: "warn", toneBad: "bad"}[worst]
+	if res.Purity != nil && res.Purity.Checked {
+		rec.PurityScore, rec.LatencyMs = res.Purity.Score, int(res.Purity.LatencyMs)
+	}
+	core.AppendSelfTestRecord(rec)
+	d.history = append([]core.SelfTestRecord{rec}, d.history...)
+	if len(d.history) > 30 {
+		d.history = d.history[:30]
+	}
+}
+
 // triggerElevate asks Windows for administrator rights once, for the helper
 // that holds the WFP kernel filters; the UAC prompt waits for the user.
 func (d *DesktopUI) triggerElevate() {
@@ -1699,6 +1728,7 @@ func (d *DesktopUI) triggerSelfTest() {
 			d.lastTest = &res
 			d.lastTestAt = time.Now().Format("15:04:05")
 			d.lastTestDuration = time.Since(start)
+			d.recordSelfTest(res)
 			switch {
 			case res.DirectVerified && !res.DirectLeakBlocked:
 				d.report(toneBad, "自检未通过："+res.DirectDetail)
@@ -1750,6 +1780,7 @@ func (d *DesktopUI) triggerUninstall() {
 		d.dispatchUI(func() {
 			d.busy = false
 			d.events = nil
+			d.history = nil
 			d.profiles = nil
 			d.applySnapshot(snap)
 			d.report(toneNeutral, "已还原全部设置")

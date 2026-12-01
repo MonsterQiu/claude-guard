@@ -13,15 +13,18 @@ Claude Guard：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows
 | 界面减负：去掉英文标签 / 面包屑 / 说明卡，诊断改清单，底部状态栏改浮动提示，页面动效，分身删除确认 | PR #1（已 squash 合并到 `main`） |
 | 字体：中文用系统字体（苹方 / 微软雅黑），英文数字用内置圆体 Guard Rounded（约 75 KB，`internal/ui/fonts/`，`scripts/build-ui-font.py` 生成） | PR #1 |
 | 常驻开销优化（Windows PowerShell / macOS ps 轮询、中转每连接探测代理、流量计量锁、relay.json 频繁写、密钥派生缓存） | PR #1，`docs/OPTIMIZATION.md` 第 18–24 项 |
-| 可靠性：崩溃后遗留冻结的恢复、巡检改用 Cloudflare、多进程流量合并 | 分支 `claude/epic-einstein-elmnkz`，`docs/OPTIMIZATION.md` 第 25–27 项 |
+| 可靠性：崩溃后遗留冻结的恢复、巡检改用 Cloudflare、多进程流量合并 | PR #2，`docs/OPTIMIZATION.md` 第 25–27 项 |
+| 订阅自动续期（每天一次，临期每 3 小时）+ 到期前 3 天每日通知；续期不重启中转；修复中转启动竞态（第 28 项） | PR #2，`internal/platform/subscription.go` |
+| Windows 普通用户一键启用 WFP 内核拦截：UAC 启动只挂规则的管理员助手进程，Guard 与 Claude 仍为普通权限（第 29 项，需真机验证） | PR #2，`internal/platform/elevate_windows.go` |
+| 诊断页自检历史（最近 30 条存于 `~/.claude-guard/selftests.jsonl`，显示 7 条） | PR #2 |
 
 ## 候选待办（按建议顺序）
 
-1. **订阅自动续期 + 到期通知**：每天自动 `RefreshRemoteSubscription`，到期前 3 天和当天发系统通知。
-2. **Windows 非管理员一键提权**：非管理员时 WFP 不可用，自检第 1、2 项一直「未验证」。
-3. **终端 `claude` 启动提速**：复用面板最近 60 秒内的出口核验。会放宽启动前检查，**需要负责人确认后再做**。
-4. **自动更新**：mygo 自带签名更新（`docs/updates.md` in mygo），仓库私有，需要自有 HTTPS / S3 存放更新包。
-5. 多节点池按延迟 / 纯净度自动选择；诊断页一周历史趋势。
+1. **真机验证**：`docs/OPTIMIZATION.md` 中标 🧪 的项，尤其第 25 项（崩溃后自动解冻）与第 29 项（Windows 一键提权）。
+2. **终端 `claude` 启动提速**：复用面板最近 60 秒内的出口核验。会放宽启动前检查，**需要负责人确认后再做**。
+3. **Windows 开机自启时自动提权**：目前每次启动 Guard 都要点一次「以管理员身份启用」；可改为用计划任务（最高权限）在登录时启动助手进程。
+4. **自动更新**：mygo 自带签名更新（mygo 的 `docs/updates.md`），仓库私有，需要自有 HTTPS / S3 存放更新包与签名密钥。
+5. 多节点池按延迟 / 纯净度自动选择。
 
 ## 开发环境要点
 

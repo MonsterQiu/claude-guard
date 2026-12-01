@@ -176,3 +176,26 @@ func TestClaudeFrozenMarkDoesNotRecreateHome(t *testing.T) {
 		t.Fatal("recording a freeze after uninstall must not recreate ~/.claude-guard")
 	}
 }
+
+func TestSelfTestHistoryKeepsNewest(t *testing.T) {
+	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	for i := range maxSelfTestRecords + 5 {
+		AppendSelfTestRecord(SelfTestRecord{Time: "2026-12-01 10:00", Passed: i, Total: 5, Worst: "ok"})
+	}
+	got := LoadSelfTestRecords()
+	if len(got) != maxSelfTestRecords {
+		t.Fatalf("history must keep %d records, got %d", maxSelfTestRecords, len(got))
+	}
+	if got[0].Passed != maxSelfTestRecords+4 || got[len(got)-1].Passed != 5 {
+		t.Fatalf("history must list the newest first and drop the oldest: first=%d last=%d", got[0].Passed, got[len(got)-1].Passed)
+	}
+}
+
+func TestSelfTestHistoryDoesNotRecreateHome(t *testing.T) {
+	home := t.TempDir() + "/gone"
+	t.Setenv("CLAUDE_GUARD_HOME", home)
+	AppendSelfTestRecord(SelfTestRecord{Time: "2026-12-01 10:00"})
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatal("recording a self-test after uninstall must not recreate ~/.claude-guard")
+	}
+}

@@ -140,7 +140,10 @@ func TestRenderEveryPage(t *testing.T) {
 	}
 	for _, test := range tests {
 		for _, dark := range []bool{false, true} {
-			render(Preview{Snap: upstream, Page: pageDiag, Dark: dark, Test: test})
+			render(Preview{Snap: upstream, Page: pageDiag, Dark: dark, Test: test, History: []core.SelfTestRecord{
+				{Time: "2026-12-01 10:00", Passed: 5, Total: 5, Worst: "ok", Country: "US", LatencyMs: 118, PurityScore: 96},
+				{Time: "bad", Passed: 3, Total: 5, Worst: "bad"},
+			}})
 		}
 	}
 	for _, snap := range []core.StatusSnapshot{on, off, socks} {
