@@ -36,4 +36,4 @@ Claude Guard：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows
 
 - **GitGuardian 报警（11-29，8 个）**：人工核查 `2d3df45`、`d41a683`、`9a68195`、`b1ace34`，命中的都是测试数据和文档占位符（如 `buyer1/pw1`、`<账号>:<密码>`），当前代码已无真实服务商域名。需要负责人在 GitGuardian 中逐个确认并标记误报；若有真实凭证，先在服务商处轮换再清理历史。
 - **`cg1://` 激活码与 `enc1:` 密文**的解密密钥由代码中的常量派生，拿到程序文件即可解出代理账号密码。这是客户端必须持有明文凭证的固有限制，缓解方式是每个买家独立子账号并限流。
-- `fd4102b`（已不在 `main` 上）曾包含 4.7 MB 字体文件；PR #1 是 squash 合并，`main` 历史中没有它们。
+- `fd4102b` 曾包含 4.7 MB 字体文件；PR #1 是 squash 合并，`main` 历史中没有它们。但分支 `claude/epic-einstein-elmnkz` 的历史里仍有这个提交，**以后从这个分支合并到 `main` 必须用 Squash and merge**。
