@@ -50,5 +50,9 @@ func (linuxStub) TestIPv6LeakBlocked(context.Context) (core.LeakCheck, string) {
 }
 func (linuxStub) ElevationAvailable() bool                     { return false }
 func (linuxStub) StartElevatedFirewall(string, []string) error { return nil }
+func (linuxStub) IsKernelAutoTaskInstalled() bool              { return false }
+func (linuxStub) SetKernelAutoTask(bool) error                 { return nil }
 
-func RunWFPHolder([]string) int { return 1 }
+func RunWFPHolder([]string) int                  { return 1 }
+func RunWFPDaemon([]string) int                  { return 1 }
+func RunWFPDaemonIfRequested([]string) (int, bool) { return 0, false }

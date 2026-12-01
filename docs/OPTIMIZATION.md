@@ -65,6 +65,15 @@
 | 28 | ✅ | 中转启动的服务协程读取共享字段 `r.srv`，启动后立即停止（切换通道、订阅换节点）时可能读到空值导致程序崩溃 | `internal/core/relay.go` `Start` | 协程使用启动时的局部变量 | `go test -race` 下订阅换节点测试连续 5 次无竞态 |
 | 29 | 🧪 | Windows 非管理员运行时 WFP 内核拦截静默失败，自检第 1、2 项一直「未验证」，界面没有入口 | `internal/platform/elevate_windows.go`、「防护」页 | 普通权限运行且保护开启时，「防护」页出现「内核级拦截 → 以管理员身份启用」。点击后经 UAC 授权启动一个只挂载 WFP 规则的管理员助手进程；Guard 与 Claude 仍以普通权限运行（避免 Claude 被以管理员身份启动）。关闭保护时通知助手撤销规则，Guard 退出时助手随之退出、规则自动撤销 | Windows CI 校验结构体布局与助手异常退出码。真机：普通用户开启保护 → 点按钮并同意 UAC → 任务管理器出现第二个 claude-guard 进程（管理员）→ 诊断自检第 1 项变为通过；关闭保护后该进程消失 |
 
+## 七、体验与分发能力升级（v1.4.0 第四轮）
+
+| # | 状态 | 问题 | 位置 | 修复方式 | 如何测试 |
+|---|---|---|---|---|---|
+| 30 | ✅ | 终端每次执行 `claude` 都要等待远端出口探测（约 300ms–2s），连续运行命令体感慢 | `internal/core/fastcheck.go`、`internal/platform/platform.go`、「防护」页 | 新增 `~/.claude-guard/verified_exit.json`（`0600`）：60 秒内通道与节点指纹未变、未处于急停冻结且 `127.0.0.1:<port>` 在 `40ms` 内可连通时直接复用合规出口缓存（启动 `<10ms`）；关闭代理、切换网络/节点或关闭开关时立即清空缓存重检 | 单元测试验证 60s 命中、关端口 `<5ms` 即刻失效、换节点失效及卸载后不重建目录；「防护」页可开关「终端快速启动」 |
+| 31 | 🧪 | Windows 开启开机自启后，每次重启登录仍需手动点击「以管理员身份启用」并同意 UAC 才能挂载 WFP | `internal/platform/wfp_task.go`、`elevate_windows.go`、「防护」页 | 新增当前用户登录计划任务 `ClaudeGuardWFPHelper`（运行 `claude-guard.exe __wfp-daemon`）：首次 UAC 提权时一并注册，登录后后台静默按 `wfp_desired.json` 挂载/撤销动态 WFP 规则，Guard 与 Claude 全程保持普通权限；卸载或关闭开关时自动删除任务 | 单元测试校验 UTF-16LE XML 转义与路径白名单（拒绝 UNC / 相对路径 / 非 `.exe`）；Windows 真机重启登录后验证免 UAC 自动生效 |
+| 32 | ✅ | 私有分发场景下客户端缺少安全的在线升级能力 | `internal/core/updater.go`、`scripts/sign-release.sh`、「系统」页 | 实现 Ed25519 数字签名清单（`latest.json`）与安装包 SHA-256 + 大小校验下载，拒绝未签名或篡改包；支持本地代理优先与直连回退，macOS `.app` 退出后原子替换、Windows `.exe` 在线改名替换；提供 `gen-update-key` 与 `sign-release` 命令 | 单元测试覆盖密钥生成、篡改版本号/哈希拦截、错钥拒绝及 `httptest` 下载校验清理 |
+| 33 | ✅ | 拥有多个静态住宅 IP 时需逐一手动测试，频繁因微小延迟波动换节点反而容易触发风控 | `internal/core/nodepool.go`、`internal/platform/platform.go`、「网络」页 | 支持配置多节点候选池（静态 IP 或 `cg1://`，预置节点全部 `enc1:` 加密落盘），最多 4 路并发探测计算综合分（70% 纯净度 + 30% 延迟）；仅当当前主节点异常或新节点领先 `>=18` 分时才切换主节点，并优先配对同国家合规节点作为备用 | 单元测试验证受限地区归零、粘性阈值防跳变、同国备用优先与主节点未变时不中断中转 |
+
 ## 测试时可留意的行为变化
 
 - **自检结果更诚实**：Windows 上第 1 项现在显示 UNVERIFIED（黄色），诊断导航会出现黄色提示点；这是预期结果，不是新故障。macOS 断网时自检也会显示 UNVERIFIED。

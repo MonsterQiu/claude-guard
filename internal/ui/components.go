@@ -62,6 +62,19 @@ func row(c *ui.Context, p palette, label string, trailing func()) {
 	})
 }
 
+// descRow lays out a labeled row with a concise secondary description beneath the title.
+func descRow(c *ui.Context, p palette, label, desc string, trailing func()) {
+	ui.Row(c).MinHeight(54).Padding(10, rowPadX).AlignItems(ui.Center).Gap(12).Children(func() {
+		ui.Column(c).Grow(1).Shrink(1).Gap(2).Children(func() {
+			ui.Text(c, label).FontSize(textBody).TextColor(p.label).SingleLine()
+			if desc != "" {
+				ui.Text(c, desc).FontSize(textSmall).TextColor(p.secondary).MaxLines(2)
+			}
+		})
+		trailing()
+	})
+}
+
 // valueText is the read-only value at the end of a row; a technical one
 // (an address, a path) has tabular digits and loses its middle when long.
 func valueText(c *ui.Context, p palette, s string, technical bool, col ui.Color) ui.Element {
@@ -269,6 +282,16 @@ func fieldRow(c *ui.Context, p palette, label string, fields func()) {
 // field is a styled single-line text input.
 func field(c *ui.Context, p palette, value *string, placeholder, label string, isMono bool) ui.Element {
 	in := ui.TextInput(c, value).FontSize(13).Padding(6, 10).Radius(8).
+		Background(p.fill).Border(1, p.cardEdge).Placeholder(placeholder).Label(label)
+	if isMono {
+		in.Font(monoFont)
+	}
+	return in
+}
+
+// textArea is a styled compact multi-line text input.
+func textArea(c *ui.Context, p palette, value *string, placeholder, label string, height float32, isMono bool) ui.Element {
+	in := ui.TextArea(c, value).FontSize(12.5).Padding(7, 10).Radius(8).Height(height).
 		Background(p.fill).Border(1, p.cardEdge).Placeholder(placeholder).Label(label)
 	if isMono {
 		in.Font(monoFont)

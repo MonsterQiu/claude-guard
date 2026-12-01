@@ -3,7 +3,7 @@ package core
 // Version is the dev-build fallback; release builds inject the version via
 // -ldflags "-X claude-guard-desktop/internal/core.Version=…" (scripts/package.sh),
 // taken from the git tag or mygo.json.
-var Version = "1.3.0"
+var Version = "1.4.0"
 
 const (
 	TimezoneAuto   = "auto"
@@ -125,42 +125,48 @@ type UpstreamConfig struct {
 
 // PresetBundle represents an out-of-the-box IP bundle packaged by a distributor into preset.json or binary trailer.
 type PresetBundle struct {
-	BundleID             string         `json:"bundleId"`
-	AutoEnable           bool           `json:"autoEnable"`
-	ChannelMode          string         `json:"channelMode"`
-	Upstream             UpstreamConfig `json:"upstream"`
-	BackupUpstream       UpstreamConfig `json:"backupUpstream,omitempty"`
-	AllowClaudeOnly      bool           `json:"allowClaudeOnly,omitempty"`
-	ExpiresAt            string         `json:"expiresAt,omitempty"`
-	SubscriptionURL      string         `json:"subscriptionUrl,omitempty"`
-	TimezoneMode         string         `json:"timezoneMode,omitempty"`
-	LocaleAlign          *bool          `json:"localeAlign,omitempty"`
-	AutoStart            *bool          `json:"autoStart,omitempty"`
-	GuardDesktopLaunch   *bool          `json:"guardDesktopLaunch,omitempty"`
-	ProtectIDEExtensions *bool          `json:"protectIdeExtensions,omitempty"`
+	BundleID             string           `json:"bundleId"`
+	AutoEnable           bool             `json:"autoEnable"`
+	ChannelMode          string           `json:"channelMode"`
+	Upstream             UpstreamConfig   `json:"upstream"`
+	BackupUpstream       UpstreamConfig   `json:"backupUpstream,omitempty"`
+	UpstreamPool         []UpstreamConfig `json:"upstreamPool,omitempty"`
+	AllowClaudeOnly      bool             `json:"allowClaudeOnly,omitempty"`
+	ExpiresAt            string           `json:"expiresAt,omitempty"`
+	SubscriptionURL      string           `json:"subscriptionUrl,omitempty"`
+	UpdateURL            string           `json:"updateUrl,omitempty"`
+	UpdatePublicKey      string           `json:"updatePublicKey,omitempty"`
+	TimezoneMode         string           `json:"timezoneMode,omitempty"`
+	LocaleAlign          *bool            `json:"localeAlign,omitempty"`
+	AutoStart            *bool            `json:"autoStart,omitempty"`
+	GuardDesktopLaunch   *bool            `json:"guardDesktopLaunch,omitempty"`
+	ProtectIDEExtensions *bool            `json:"protectIdeExtensions,omitempty"`
 }
 
 // Config represents persisted user preferences stored in ~/.claude-guard/config.json.
 type Config struct {
-	Enabled                bool           `json:"enabled"`
-	ChannelMode            string         `json:"channelMode"` // "local" | "upstream"
-	Upstream               UpstreamConfig `json:"upstream"`
-	BackupUpstream         UpstreamConfig `json:"backupUpstream"`
-	AllowClaudeOnly        bool           `json:"allowClaudeOnly"`
-	ExpiresAt              string         `json:"expiresAt,omitempty"`
-	SubscriptionURL        string         `json:"subscriptionUrl,omitempty"`
-	AutoPort               bool           `json:"autoPort"`
-	CustomPort             int            `json:"customPort"`
-	BlockRestrictedRegions bool           `json:"blockRestrictedRegions"`
-	TimezoneMode           string         `json:"timezoneMode"`
-	LocaleAlign            bool           `json:"localeAlign"`
-	AutoStart              bool           `json:"autoStart"`
-	GuardDesktopLaunch     bool           `json:"guardDesktopLaunch"`
-	ProtectIDEExtensions   bool           `json:"protectIdeExtensions"`
-	FastTerminalLaunch     *bool          `json:"fastTerminalLaunch,omitempty"`
-	KernelAutoTask         bool           `json:"kernelAutoTask,omitempty"`
-	AppliedBundleID        string         `json:"appliedBundleId,omitempty"`
-	SafeTimezone           string         `json:"safeTimezone,omitempty"`
+	Enabled                bool             `json:"enabled"`
+	ChannelMode            string           `json:"channelMode"` // "local" | "upstream"
+	Upstream               UpstreamConfig   `json:"upstream"`
+	BackupUpstream         UpstreamConfig   `json:"backupUpstream"`
+	UpstreamPool           []UpstreamConfig `json:"upstreamPool,omitempty"`
+	AllowClaudeOnly        bool             `json:"allowClaudeOnly"`
+	ExpiresAt              string           `json:"expiresAt,omitempty"`
+	SubscriptionURL        string           `json:"subscriptionUrl,omitempty"`
+	UpdateURL              string           `json:"updateUrl,omitempty"`
+	UpdatePublicKey        string           `json:"updatePublicKey,omitempty"`
+	AutoPort               bool             `json:"autoPort"`
+	CustomPort             int              `json:"customPort"`
+	BlockRestrictedRegions bool             `json:"blockRestrictedRegions"`
+	TimezoneMode           string           `json:"timezoneMode"`
+	LocaleAlign            bool             `json:"localeAlign"`
+	AutoStart              bool             `json:"autoStart"`
+	GuardDesktopLaunch     bool             `json:"guardDesktopLaunch"`
+	ProtectIDEExtensions   bool             `json:"protectIdeExtensions"`
+	FastTerminalLaunch     *bool            `json:"fastTerminalLaunch,omitempty"`
+	KernelAutoTask         bool             `json:"kernelAutoTask,omitempty"`
+	AppliedBundleID        string           `json:"appliedBundleId,omitempty"`
+	SafeTimezone           string           `json:"safeTimezone,omitempty"`
 }
 
 // FastTerminalLaunchEnabled reports whether terminal CLI launches may reuse a
@@ -224,63 +230,66 @@ type ExitInfo struct {
 
 // StatusSnapshot represents the full runtime state exposed to Tray, UI, and --json CLI.
 type StatusSnapshot struct {
-	Version              string   `json:"version"`
-	Platform             string   `json:"platform"`
-	Enabled              bool     `json:"enabled"`
-	ChannelMode          string   `json:"channelMode"`
-	UpstreamConfigured   bool     `json:"upstreamConfigured"`
-	UpstreamSummary      string   `json:"upstreamSummary"`
-	UpstreamDialMode     string   `json:"upstreamDialMode"`
-	UsingBackupIP        bool     `json:"usingBackupIp"`
-	BackupConfigured     bool     `json:"backupConfigured"`
-	AllowClaudeOnly      bool     `json:"allowClaudeOnly"`
-	ExpiresAt            string   `json:"expiresAt,omitempty"`
-	DaysRemaining        int      `json:"daysRemaining,omitempty"`
-	ExpiryStatus         string   `json:"expiryStatus,omitempty"`
-	SubscriptionURL      string   `json:"subscriptionUrl,omitempty"`
-	TodayTrafficBytes    int64    `json:"todayTrafficBytes"`
-	TotalTrafficBytes    int64    `json:"totalTrafficBytes"`
-	BlockedDomainCount   int64    `json:"blockedDomainCount"`
-	RelayPort            int      `json:"relayPort"`
-	RelayActive          bool     `json:"relayActive"`
-	LocalChainPort       int      `json:"localChainPort"`
-	WatchdogActive       bool     `json:"watchdogActive"`
-	KernelLockMode       string   `json:"kernelLockMode"`
-	ProxyPort            int      `json:"proxyPort"`
-	ProxyPortOpen        bool     `json:"proxyPortOpen"`
-	ProxyProtocol        string   `json:"proxyProtocol"`
-	AutoPort             bool     `json:"autoPort"`
-	TunInterface         string   `json:"tunInterface"`
-	TunActive            bool     `json:"tunActive"`
-	ExitReachable        bool     `json:"exitReachable"`
-	ExitIPMasked         string   `json:"exitIpMasked"`
-	ExitCountry          string   `json:"exitCountry"`
-	ExitCountryName      string   `json:"exitCountryName"`
-	ExitTimezone         string   `json:"exitTimezone"`
-	ExitOrg              string   `json:"exitOrg,omitempty"`
-	ExitNodeType         string   `json:"exitNodeType,omitempty"`
-	ExitNodeLabel        string   `json:"exitNodeLabel,omitempty"`
-	ExitLatencyMs        int64    `json:"exitLatencyMs"`
-	TimezoneMode         string   `json:"timezoneMode"`
-	EffectiveTimezone    string   `json:"effectiveTimezone"`
-	LocaleAlign          bool     `json:"localeAlign"`
-	AutoStart            bool     `json:"autoStart"`
-	GuardDesktopLaunch   bool     `json:"guardDesktopLaunch"`
-	ProtectIDEExtensions bool     `json:"protectIdeExtensions"`
-	FastTerminalLaunch   bool     `json:"fastTerminalLaunch"`
-	KernelAutoTask       bool     `json:"kernelAutoTask,omitempty"`
-	ProtectedIDEs        []string `json:"protectedIdes,omitempty"`
-	ExitRestricted       bool     `json:"exitRestricted"`
-	StatusNote           string   `json:"statusNote"`
-	ClaudeCLIPath        string   `json:"claudeCliPath"`
-	ClaudeAppPath        string   `json:"claudeAppPath"`
-	ClaudeAppInstalled   bool     `json:"claudeAppInstalled"`
-	ClaudeAppRunning     bool     `json:"claudeAppRunning"`
-	ClaudeAppFrozen      bool     `json:"claudeAppFrozen"`
-	ElevationAvailable   bool     `json:"elevationAvailable,omitempty"` // kernel filters need administrator rights (Windows)
-	LastEventSummary     string   `json:"lastEventSummary,omitempty"`
-	EventCount           int      `json:"eventCount"`
-	UpdatedAt            string   `json:"updatedAt"`
+	Version                string   `json:"version"`
+	Platform               string   `json:"platform"`
+	Enabled                bool     `json:"enabled"`
+	ChannelMode            string   `json:"channelMode"`
+	UpstreamConfigured     bool     `json:"upstreamConfigured"`
+	UpstreamSummary        string   `json:"upstreamSummary"`
+	UpstreamDialMode       string   `json:"upstreamDialMode"`
+	UsingBackupIP          bool     `json:"usingBackupIp"`
+	BackupConfigured       bool     `json:"backupConfigured"`
+	AllowClaudeOnly        bool     `json:"allowClaudeOnly"`
+	ExpiresAt              string   `json:"expiresAt,omitempty"`
+	DaysRemaining          int      `json:"daysRemaining,omitempty"`
+	ExpiryStatus           string   `json:"expiryStatus,omitempty"`
+	SubscriptionURL        string   `json:"subscriptionUrl,omitempty"`
+	TodayTrafficBytes      int64    `json:"todayTrafficBytes"`
+	TotalTrafficBytes      int64    `json:"totalTrafficBytes"`
+	BlockedDomainCount     int64    `json:"blockedDomainCount"`
+	RelayPort              int      `json:"relayPort"`
+	RelayActive            bool     `json:"relayActive"`
+	LocalChainPort         int      `json:"localChainPort"`
+	WatchdogActive         bool     `json:"watchdogActive"`
+	KernelLockMode         string   `json:"kernelLockMode"`
+	ProxyPort              int      `json:"proxyPort"`
+	ProxyPortOpen          bool     `json:"proxyPortOpen"`
+	ProxyProtocol          string   `json:"proxyProtocol"`
+	AutoPort               bool     `json:"autoPort"`
+	TunInterface           string   `json:"tunInterface"`
+	TunActive              bool     `json:"tunActive"`
+	ExitReachable          bool     `json:"exitReachable"`
+	ExitIPMasked           string   `json:"exitIpMasked"`
+	ExitCountry            string   `json:"exitCountry"`
+	ExitCountryName        string   `json:"exitCountryName"`
+	ExitTimezone           string   `json:"exitTimezone"`
+	ExitOrg                string   `json:"exitOrg,omitempty"`
+	ExitNodeType           string   `json:"exitNodeType,omitempty"`
+	ExitNodeLabel          string   `json:"exitNodeLabel,omitempty"`
+	ExitLatencyMs          int64    `json:"exitLatencyMs"`
+	TimezoneMode           string   `json:"timezoneMode"`
+	EffectiveTimezone      string   `json:"effectiveTimezone"`
+	LocaleAlign            bool     `json:"localeAlign"`
+	AutoStart              bool     `json:"autoStart"`
+	GuardDesktopLaunch     bool     `json:"guardDesktopLaunch"`
+	ProtectIDEExtensions   bool     `json:"protectIdeExtensions"`
+	FastTerminalLaunch     bool     `json:"fastTerminalLaunch"`
+	KernelAutoTask         bool     `json:"kernelAutoTask,omitempty"`
+	PoolCount              int      `json:"poolCount"`
+	UpdateAvailableVersion string   `json:"updateAvailableVersion,omitempty"`
+	UpdateURL              string   `json:"updateUrl,omitempty"`
+	ProtectedIDEs          []string `json:"protectedIdes,omitempty"`
+	ExitRestricted         bool     `json:"exitRestricted"`
+	StatusNote             string   `json:"statusNote"`
+	ClaudeCLIPath          string   `json:"claudeCliPath"`
+	ClaudeAppPath          string   `json:"claudeAppPath"`
+	ClaudeAppInstalled     bool     `json:"claudeAppInstalled"`
+	ClaudeAppRunning       bool     `json:"claudeAppRunning"`
+	ClaudeAppFrozen        bool     `json:"claudeAppFrozen"`
+	ElevationAvailable     bool     `json:"elevationAvailable,omitempty"` // kernel filters need administrator rights (Windows)
+	LastEventSummary       string   `json:"lastEventSummary,omitempty"`
+	EventCount             int      `json:"eventCount"`
+	UpdatedAt              string   `json:"updatedAt"`
 }
 
 // SelfTestResult holds the result of a comprehensive 5-point anti-leak and IP purity drill.

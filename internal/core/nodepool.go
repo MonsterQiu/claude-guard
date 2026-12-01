@@ -335,6 +335,12 @@ func ParsePoolLines(text string) ([]UpstreamConfig, error) {
 					bak.Bundled = true
 					addUnique(bak)
 				}
+				for _, pNode := range payload.UpstreamPool {
+					if pNode.IsValid() {
+						pNode.Bundled = true
+						addUnique(pNode)
+					}
+				}
 				continue
 			}
 

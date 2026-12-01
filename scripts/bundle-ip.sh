@@ -10,8 +10,8 @@ emulate -L zsh
 setopt ERR_EXIT PIPE_FAIL
 
 usage() {
-  print -u2 "用法: ./scripts/bundle-ip.sh <代理串> [--backup-proxy 备用代理串] [--label 备注名] [--dial auto|chain|direct] [--tz auto|America/Los_Angeles|...] [--expires YYYY-MM-DD] [--sub-url HTTPS_URL] [--out-dir 输出目录]"
-  print -u2 "示例: ./scripts/bundle-ip.sh \"gate.isp.example:10002:<账号>:<密码>\" --label \"美西原生ISP\" --expires 2026-12-31"
+  print -u2 "用法: ./scripts/bundle-ip.sh <代理串> [--backup-proxy 备用代理串] [--pool-proxy 候选代理串]... [--label 备注名] [--dial auto|chain|direct] [--tz auto|America/Los_Angeles|...] [--expires YYYY-MM-DD] [--sub-url HTTPS_URL] [--update-url HTTPS_URL] [--update-pubkey ED25519_PUBKEY] [--out-dir 输出目录]"
+  print -u2 "示例: ./scripts/bundle-ip.sh \"gate.isp.example:10002:<账号>:<密码>\" --pool-proxy \"198.51.100.10:10002:<账号>:<密码>\" --label \"美西原生ISP\" --expires 2026-12-31"
 }
 
 if (( $# < 1 )); then
@@ -40,8 +40,12 @@ LABEL="专属静态 IP"
 DIAL_MODE="auto"
 TZ_MODE="auto"
 BACKUP_PROXY=""
+typeset -a POOL_PROXIES
+POOL_PROXIES=()
 EXPIRES_AT=""
 SUB_URL=""
+UPDATE_URL=""
+UPDATE_PUBKEY=""
 OUT_DIR=""
 
 while (( $# > 0 )); do
@@ -54,6 +58,11 @@ while (( $# > 0 )); do
     --backup-proxy)
       need_val "$1" $#
       BACKUP_PROXY="$2"
+      shift 2
+      ;;
+    --pool-proxy)
+      need_val "$1" $#
+      POOL_PROXIES+=("$2")
       shift 2
       ;;
     --label)
@@ -81,6 +90,16 @@ while (( $# > 0 )); do
       SUB_URL="$2"
       shift 2
       ;;
+    --update-url)
+      need_val "$1" $#
+      UPDATE_URL="$2"
+      shift 2
+      ;;
+    --update-pubkey)
+      need_val "$1" $#
+      UPDATE_PUBKEY="$2"
+      shift 2
+      ;;
     --out-dir)
       need_val "$1" $#
       OUT_DIR="$2"
@@ -97,8 +116,11 @@ while (( $# > 0 )); do
   esac
 done
 
+if [[ -z "$PROXY_LINE" ]] && (( ${#POOL_PROXIES[@]} > 0 )); then
+  PROXY_LINE="${POOL_PROXIES[1]}"
+fi
 if [[ -z "$PROXY_LINE" ]]; then
-  print -u2 "错误: 必须提供主用代理串（<代理串> 或 --proxy <代理串>）"
+  print -u2 "错误: 必须提供主用代理串（<代理串>、--proxy <代理串> 或 --pool-proxy <代理串>）"
   usage
   exit 1
 fi
@@ -141,6 +163,15 @@ if [[ -n "$EXPIRES_AT" ]]; then
 fi
 if [[ -n "$SUB_URL" ]]; then
   GEN_PRESET_ARGS+=(--sub-url "$SUB_URL")
+fi
+for p in "${POOL_PROXIES[@]}"; do
+  GEN_PRESET_ARGS+=(--pool-proxy "$p")
+done
+if [[ -n "$UPDATE_URL" ]]; then
+  GEN_PRESET_ARGS+=(--update-url "$UPDATE_URL")
+fi
+if [[ -n "$UPDATE_PUBKEY" ]]; then
+  GEN_PRESET_ARGS+=(--update-pubkey "$UPDATE_PUBKEY")
 fi
 
 CLAUDE_GUARD_SKIP_RC=1 ./dist/claude-guard-darwin-arm64 gen-preset "${GEN_PRESET_ARGS[@]}"
@@ -199,6 +230,9 @@ fi
 if [[ -n "$SUB_URL" ]]; then
   GEN_TOKEN_ARGS+=(--sub-url "$SUB_URL")
 fi
+for p in "${POOL_PROXIES[@]}"; do
+  GEN_TOKEN_ARGS+=(--pool-proxy "$p")
+done
 
 ACTIVATION_TOKEN=""
 if [[ "$DIAL_MODE" != "auto" ]]; then

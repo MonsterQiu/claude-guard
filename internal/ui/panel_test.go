@@ -18,7 +18,7 @@ func sampleSnapshot() core.StatusSnapshot {
 		TunInterface: "utun5", TunActive: true, ExitReachable: true, ExitIPMasked: "198.51.*.*",
 		ExitCountry: "US", ExitCountryName: "美国", ExitNodeType: "isp", ExitNodeLabel: "ISP 住宅",
 		ExitLatencyMs: 128, TimezoneMode: core.TimezoneAuto, EffectiveTimezone: "America/Los_Angeles",
-		LocaleAlign: true, GuardDesktopLaunch: true, ProtectIDEExtensions: true, AllowClaudeOnly: true,
+		LocaleAlign: true, GuardDesktopLaunch: true, ProtectIDEExtensions: true, FastTerminalLaunch: true, AllowClaudeOnly: true,
 		TodayTrafficBytes: 12_400_000, TotalTrafficBytes: 420_000_000, BlockedDomainCount: 5,
 		ProtectedIDEs: []string{"Cursor", "VS Code"}, StatusNote: "出口地区受支持",
 		ClaudeCLIPath: "/usr/local/bin/claude", ClaudeAppPath: "/Applications/Claude.app",
@@ -38,12 +38,17 @@ func TestRenderEveryPage(t *testing.T) {
 	frozen.ClaudeAppFrozen = true
 	socks := on
 	socks.ProxyProtocol = "socks5"
-	socks.ElevationAvailable = true // the Windows elevation row
+	socks.Platform = "windows"
+	socks.ElevationAvailable = true // the Windows elevation + task rows
+	socks.KernelAutoTask = true
 	upstream := on
 	upstream.ChannelMode = core.ChannelUpstream
 	upstream.UpstreamConfigured = true
 	upstream.UpstreamSummary = "美西原生独享 · 预置加密节点"
 	upstream.BackupConfigured = true
+	upstream.PoolCount = 3
+	upstream.UpdateURL = "https://updates.claude-guard.example/latest.json"
+	upstream.UpdateAvailableVersion = "1.5.0"
 	upstream.ExpiresAt = "2026-12-01"
 	upstream.DaysRemaining = 2
 	upstream.ExpiryStatus = core.ExpiryStatusSoon
@@ -136,7 +141,7 @@ func TestRenderEveryPage(t *testing.T) {
 		render(Preview{Snap: upstream, Page: pageProfiles, Dark: dark, Profiles: nil})
 		render(Preview{Snap: upstream, Page: pageProfiles, Dark: dark, Profiles: sampleProfiles, OpenProfileModal: true})
 		render(Preview{Snap: upstream, Page: pageNetwork, Dark: dark, OpenUpstreamModal: true, BundledUpstream: false})
-		render(Preview{Snap: upstream, Page: pageNetwork, Dark: dark, OpenUpstreamModal: true, BundledUpstream: true})
+		render(Preview{Snap: upstream, Page: pageNetwork, Dark: dark, OpenUpstreamModal: true, BundledUpstream: true, AdvancedOpen: true})
 	}
 	for _, test := range tests {
 		for _, dark := range []bool{false, true} {
@@ -148,6 +153,32 @@ func TestRenderEveryPage(t *testing.T) {
 	}
 	for _, snap := range []core.StatusSnapshot{on, off, socks} {
 		render(Preview{Snap: snap, Page: pageNetwork, PortMode: 1})
+	}
+
+	// Verify minimum window bounds (720x520) across all pages, dark/light themes, and expanded modals.
+	renderMin := func(pv Preview) {
+		t.Helper()
+		pv.Width, pv.Height = minPanelWidth, minPanelHeight
+		pv.Feedback, pv.Tone, pv.Events = "节点池择优完成", 1, events
+		if b := RenderPreview(pv).Bounds(); b.Dx() != minPanelWidth*2 || b.Dy() != minPanelHeight*2 {
+			t.Fatalf("%s min-window: unexpected size %v", pv.Page, b)
+		}
+	}
+	for _, dark := range []bool{false, true} {
+		for _, page := range []string{pageOverview, pageNetwork, pageProfiles, pageGuard, pageDiag, pageSystem} {
+			renderMin(Preview{Snap: upstream, Page: page, Dark: dark, Profiles: sampleProfiles})
+			renderMin(Preview{Snap: socks, Page: page, Dark: dark, Profiles: sampleProfiles})
+		}
+		renderMin(Preview{
+			Snap:              upstream,
+			Page:              pageNetwork,
+			Dark:              dark,
+			OpenUpstreamModal: true,
+			BundledUpstream:   true,
+			AdvancedOpen:      true,
+			PoolDraftLines:    "us-west-1.isp.example:10002 # 美西1\nus-west-2.isp.example:10002 # 美西2",
+		})
+		renderMin(Preview{Snap: upstream, Page: pageProfiles, Dark: dark, Profiles: sampleProfiles, OpenProfileModal: true})
 	}
 }
 
@@ -166,14 +197,29 @@ func TestBundledUpstreamDraftNeverExposesCredentials(t *testing.T) {
 		Label:    "美西原生独享",
 		Bundled:  true,
 	}
+	cfg.UpstreamPool = []core.UpstreamConfig{
+		cfg.Upstream,
+		{
+			Protocol: core.UpstreamProtoSOCKS5,
+			Host:     "us-west-bak.isp.example",
+			Port:     10003,
+			Username: "u2-" + dynCred[:6],
+			Password: "pw-" + dynCred,
+			Label:    "美西原生备选",
+			Bundled:  true,
+		},
+	}
 	d := &DesktopUI{}
 	d.loadUpstreamDraft(cfg)
 	if !d.upBundled {
 		t.Fatal("expected upBundled=true")
 	}
-	if d.upHost != "" || d.upPort != "" || d.upUser != "" || d.upPass != "" {
-		t.Fatalf("bundled upstream must never pre-fill raw host/port/user/pass, got host=%q port=%q user=%q pass=%q",
-			d.upHost, d.upPort, d.upUser, d.upPass)
+	if d.upHost != "" || d.upPort != "" || d.upUser != "" || d.upPass != "" || d.upPoolLines != "" {
+		t.Fatalf("bundled upstream/pool must never pre-fill raw host/port/user/pass, got host=%q port=%q user=%q pass=%q pool=%q",
+			d.upHost, d.upPort, d.upUser, d.upPass, d.upPoolLines)
+	}
+	if !d.upPoolConfigured || d.upPoolCount != 2 {
+		t.Fatalf("expected upPoolConfigured=true upPoolCount=2, got %v / %d", d.upPoolConfigured, d.upPoolCount)
 	}
 	if d.upLabel != "美西原生独享" {
 		t.Fatalf("expected label preserved, got %q", d.upLabel)

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -55,8 +56,30 @@ func normalizeConfig(cfg *Config) {
 	if strings.TrimSpace(cfg.BackupUpstream.DialMode) == "" {
 		cfg.BackupUpstream.DialMode = DialAuto
 	}
+	if len(cfg.UpstreamPool) > 0 {
+		cleaned := make([]UpstreamConfig, 0, len(cfg.UpstreamPool))
+		for _, item := range cfg.UpstreamPool {
+			unsealUpstreamInPlace(&item)
+			if strings.TrimSpace(item.Protocol) == "" {
+				item.Protocol = UpstreamProtoAuto
+			}
+			if strings.TrimSpace(item.DialMode) == "" {
+				item.DialMode = DialAuto
+			}
+			if item.IsValid() || strings.TrimSpace(item.SealedSecret) != "" {
+				cleaned = append(cleaned, item)
+			}
+		}
+		if len(cleaned) > 0 {
+			cfg.UpstreamPool = cleaned
+		} else {
+			cfg.UpstreamPool = nil
+		}
+	}
 	cfg.ExpiresAt = strings.TrimSpace(cfg.ExpiresAt)
 	cfg.SubscriptionURL = strings.TrimSpace(cfg.SubscriptionURL)
+	cfg.UpdateURL = strings.TrimSpace(cfg.UpdateURL)
+	cfg.UpdatePublicKey = strings.TrimSpace(cfg.UpdatePublicKey)
 	if strings.TrimSpace(cfg.TimezoneMode) == "" {
 		cfg.TimezoneMode = TimezoneAuto
 	}
@@ -85,12 +108,18 @@ func SaveConfig(cfg Config) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	cfg.UpstreamPool = slices.Clone(cfg.UpstreamPool)
 	normalizeConfig(&cfg)
 	if err := sealUpstreamForDisk(&cfg.Upstream); err != nil {
 		return err
 	}
 	if err := sealUpstreamForDisk(&cfg.BackupUpstream); err != nil {
 		return err
+	}
+	for i := range cfg.UpstreamPool {
+		if err := sealUpstreamForDisk(&cfg.UpstreamPool[i]); err != nil {
+			return err
+		}
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

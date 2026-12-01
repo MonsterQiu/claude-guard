@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -37,12 +38,14 @@ func main() {
 			os.Exit(ctrl.RunIDEWrapper(rest))
 		case "__wfp-hold":
 			os.Exit(platform.RunWFPHolder(rest))
+		case "__wfp-daemon":
+			os.Exit(platform.RunWFPDaemon(rest))
 		case "__leakprobe":
 			if len(rest) > 0 && rest[0] == "-6" {
 				os.Exit(core.RunLeakProbeV6())
 			}
 			os.Exit(core.RunLeakProbe())
-		case "on", "off", "status", "test", "uninstall", "gen-preset", "gen-token", "import-token", "--help", "-h", "help":
+		case "on", "off", "status", "test", "uninstall", "gen-preset", "gen-token", "import-token", "gen-update-key", "sign-release", "--help", "-h", "help":
 			os.Exit(runCLI(selfExe, sub, rest))
 		case "--render-preview":
 			outDir := "."
@@ -109,13 +112,21 @@ func runCLI(selfExe, sub string, args []string) int {
 	tzMode := ""
 	upstreamRaw := ""
 	backupRaw := ""
+	var poolRawLines []string
 	upstreamLabel := ""
 	dialMode := ""
 	expiresAt := ""
 	subURL := ""
+	updateURL := ""
+	updatePubKey := ""
 	tokenArg := ""
 	allowClaudeOnly := true
 	outFile := ""
+	relVersion := ""
+	distDir := "dist"
+	baseURL := ""
+	relNotes := ""
+	privKey := ""
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -142,6 +153,13 @@ func runCLI(selfExe, sub string, args []string) int {
 				i++
 				backupRaw = args[i]
 			}
+		case "--pool-proxy":
+			if i+1 < len(args) {
+				i++
+				if line := strings.TrimSpace(args[i]); line != "" {
+					poolRawLines = append(poolRawLines, line)
+				}
+			}
 		case "--label":
 			if i+1 < len(args) {
 				i++
@@ -162,6 +180,16 @@ func runCLI(selfExe, sub string, args []string) int {
 				i++
 				subURL = args[i]
 			}
+		case "--update-url":
+			if i+1 < len(args) {
+				i++
+				updateURL = args[i]
+			}
+		case "--update-pubkey":
+			if i+1 < len(args) {
+				i++
+				updatePubKey = args[i]
+			}
 		case "--token":
 			if i+1 < len(args) {
 				i++
@@ -174,6 +202,31 @@ func runCLI(selfExe, sub string, args []string) int {
 				i++
 				outFile = args[i]
 			}
+		case "--version":
+			if i+1 < len(args) {
+				i++
+				relVersion = args[i]
+			}
+		case "--dist":
+			if i+1 < len(args) {
+				i++
+				distDir = args[i]
+			}
+		case "--base-url":
+			if i+1 < len(args) {
+				i++
+				baseURL = args[i]
+			}
+		case "--notes":
+			if i+1 < len(args) {
+				i++
+				relNotes = args[i]
+			}
+		case "--privkey":
+			if i+1 < len(args) {
+				i++
+				privKey = args[i]
+			}
 		default:
 			if sub == "import-token" && tokenArg == "" && !strings.HasPrefix(args[i], "-") {
 				tokenArg = args[i]
@@ -181,11 +234,15 @@ func runCLI(selfExe, sub string, args []string) int {
 		}
 	}
 
-	if sub == "gen-preset" {
-		return generatePresetBundle(upstreamRaw, backupRaw, upstreamLabel, dialMode, tzMode, expiresAt, subURL, allowClaudeOnly, outFile)
-	}
-	if sub == "gen-token" {
-		return generateActivationTokenCLI(upstreamRaw, backupRaw, upstreamLabel, dialMode, expiresAt, subURL, allowClaudeOnly)
+	switch sub {
+	case "gen-preset":
+		return generatePresetBundle(upstreamRaw, backupRaw, poolRawLines, upstreamLabel, dialMode, tzMode, expiresAt, subURL, updateURL, updatePubKey, allowClaudeOnly, outFile)
+	case "gen-token":
+		return generateActivationTokenCLI(upstreamRaw, backupRaw, poolRawLines, upstreamLabel, dialMode, expiresAt, subURL, allowClaudeOnly)
+	case "gen-update-key":
+		return generateUpdateKeyCLI(jsonMode, outFile)
+	case "sign-release":
+		return signReleaseCLI(relVersion, distDir, baseURL, relNotes, privKey, outFile, jsonMode)
 	}
 
 	ctrl := platform.NewController(selfExe, nil)
@@ -322,12 +379,105 @@ func runCLI(selfExe, sub string, args []string) int {
 		}
 		fmt.Println("已彻底还原并清理 Claude Guard 配置。")
 	default:
-		fmt.Println("用法: claude-guard [on|off|status|test|uninstall|gen-preset|gen-token|import-token] [--proxy LINE] [--backup-proxy LINE] [--expires YYYY-MM-DD] [--sub-url URL] [--port PORT] [--tz MODE] [--json]")
+		fmt.Println("用法: claude-guard [on|off|status|test|uninstall|gen-preset|gen-token|import-token|gen-update-key|sign-release] [--proxy LINE] [--backup-proxy LINE] [--pool-proxy LINE]... [--expires YYYY-MM-DD] [--sub-url URL] [--update-url URL] [--update-pubkey KEY] [--port PORT] [--tz MODE] [--json]")
 	}
 	return 0
 }
 
-func generateActivationTokenCLI(proxyLine, backupLine, label, dialMode, expiresAt, subURL string, allowClaudeOnly bool) int {
+func parseBundledPoolArgs(primary core.UpstreamConfig, backup *core.UpstreamConfig, poolLines []string, dialMode string) ([]core.UpstreamConfig, error) {
+	if len(poolLines) == 0 {
+		return nil, nil
+	}
+	parsed, err := core.ParsePoolLines(strings.Join(poolLines, "\n"))
+	if err != nil {
+		return nil, err
+	}
+	var out []core.UpstreamConfig
+	seen := make(map[string]bool, len(parsed)+2)
+	add := func(u core.UpstreamConfig) {
+		if !u.IsValid() {
+			return
+		}
+		if dialMode != "" {
+			u.DialMode = dialMode
+		}
+		u.Bundled = true
+		k := u.Key()
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		out = append(out, u)
+	}
+	add(primary)
+	if backup != nil {
+		add(*backup)
+	}
+	for _, item := range parsed {
+		add(item)
+	}
+	return out, nil
+}
+
+func generateActivationTokenCLI(proxyLine, backupLine string, poolLines []string, label, dialMode, expiresAt, subURL string, allowClaudeOnly bool) int {
+	if strings.TrimSpace(proxyLine) == "" && len(poolLines) > 0 {
+		parsedPool, pErr := core.ParsePoolLines(strings.Join(poolLines, "\n"))
+		if pErr != nil || len(parsedPool) == 0 {
+			fmt.Fprintln(os.Stderr, "节点池代理格式校验失败:", pErr)
+			return 1
+		}
+		u := parsedPool[0]
+		if label != "" {
+			u.Label = label
+		} else if u.Label == "" {
+			u.Label = "专属静态 IP"
+		}
+		if dialMode != "" {
+			u.DialMode = dialMode
+		}
+		u.Bundled = true
+		var backupPtr *core.UpstreamConfig
+		if strings.TrimSpace(backupLine) != "" {
+			bu, bErr := core.ParseProxyLine(backupLine)
+			if bErr != nil {
+				fmt.Fprintln(os.Stderr, "备用代理格式校验失败:", bErr)
+				return 1
+			}
+			if dialMode != "" {
+				bu.DialMode = dialMode
+			}
+			bu.Bundled = true
+			backupPtr = &bu
+		} else if len(parsedPool) > 1 {
+			bu := parsedPool[1]
+			if dialMode != "" {
+				bu.DialMode = dialMode
+			}
+			bu.Bundled = true
+			backupPtr = &bu
+		}
+		pool, err := parseBundledPoolArgs(u, backupPtr, poolLines, dialMode)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "节点池校验失败:", err)
+			return 1
+		}
+		token, err := core.EncodeActivationToken(core.TokenPayload{
+			Upstream:        u,
+			BackupUpstream:  backupPtr,
+			UpstreamPool:    pool,
+			Label:           u.Label,
+			ExpiresAt:       strings.TrimSpace(expiresAt),
+			SubscriptionURL: strings.TrimSpace(subURL),
+			AllowClaudeOnly: allowClaudeOnly,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "生成激活码失败:", err)
+			return 1
+		}
+		fmt.Println(token)
+		return 0
+	}
+
 	u, err := core.ParseProxyLine(proxyLine)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "主代理格式校验失败:", err)
@@ -357,9 +507,16 @@ func generateActivationTokenCLI(proxyLine, backupLine, label, dialMode, expiresA
 		backupPtr = &bu
 	}
 
+	pool, err := parseBundledPoolArgs(u, backupPtr, poolLines, dialMode)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "节点池代理格式校验失败:", err)
+		return 1
+	}
+
 	token, err := core.EncodeActivationToken(core.TokenPayload{
 		Upstream:        u,
 		BackupUpstream:  backupPtr,
+		UpstreamPool:    pool,
 		Label:           u.Label,
 		ExpiresAt:       strings.TrimSpace(expiresAt),
 		SubscriptionURL: strings.TrimSpace(subURL),
@@ -373,12 +530,44 @@ func generateActivationTokenCLI(proxyLine, backupLine, label, dialMode, expiresA
 	return 0
 }
 
-func generatePresetBundle(proxyLine, backupLine, label, dialMode, tzMode, expiresAt, subURL string, allowClaudeOnly bool, outFile string) int {
-	u, err := core.ParseProxyLine(proxyLine)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "代理格式校验失败:", err)
-		return 1
+func generatePresetBundle(proxyLine, backupLine string, poolLines []string, label, dialMode, tzMode, expiresAt, subURL, updateURL, updatePubKey string, allowClaudeOnly bool, outFile string) int {
+	var u core.UpstreamConfig
+	var err error
+	if strings.TrimSpace(proxyLine) == "" && len(poolLines) > 0 {
+		parsedPool, pErr := core.ParsePoolLines(strings.Join(poolLines, "\n"))
+		if pErr != nil || len(parsedPool) == 0 {
+			fmt.Fprintln(os.Stderr, "节点池格式校验失败:", pErr)
+			return 1
+		}
+		u = parsedPool[0]
+		if strings.TrimSpace(backupLine) == "" && len(parsedPool) > 1 {
+			bu := parsedPool[1]
+			if dialMode != "" {
+				bu.DialMode = dialMode
+			}
+			return finishPresetBundle(u, &bu, poolLines, label, dialMode, tzMode, expiresAt, subURL, updateURL, updatePubKey, allowClaudeOnly, outFile)
+		}
+	} else {
+		u, err = core.ParseProxyLine(proxyLine)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "代理格式校验失败:", err)
+			return 1
+		}
 	}
+
+	var backupPtr *core.UpstreamConfig
+	if strings.TrimSpace(backupLine) != "" {
+		bu, bErr := core.ParseProxyLine(backupLine)
+		if bErr != nil {
+			fmt.Fprintln(os.Stderr, "备用代理格式校验失败:", bErr)
+			return 1
+		}
+		backupPtr = &bu
+	}
+	return finishPresetBundle(u, backupPtr, poolLines, label, dialMode, tzMode, expiresAt, subURL, updateURL, updatePubKey, allowClaudeOnly, outFile)
+}
+
+func finishPresetBundle(u core.UpstreamConfig, backupPtr *core.UpstreamConfig, poolLines []string, label, dialMode, tzMode, expiresAt, subURL, updateURL, updatePubKey string, allowClaudeOnly bool, outFile string) int {
 	if label != "" {
 		u.Label = label
 	} else if u.Label == "" {
@@ -394,18 +583,36 @@ func generatePresetBundle(proxyLine, backupLine, label, dialMode, tzMode, expire
 	}
 
 	var sealedBackup core.UpstreamConfig
-	if strings.TrimSpace(backupLine) != "" {
-		bu, bErr := core.ParseProxyLine(backupLine)
-		if bErr != nil {
-			fmt.Fprintln(os.Stderr, "备用代理格式校验失败:", bErr)
-			return 1
-		}
+	if backupPtr != nil && backupPtr.IsValid() {
+		bu := *backupPtr
 		if dialMode != "" {
 			bu.DialMode = dialMode
 		}
 		sealedBackup, err = core.SealBundledUpstream(bu)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "加密备用节点凭证失败:", err)
+			return 1
+		}
+	}
+
+	var sealedPool []core.UpstreamConfig
+	if len(poolLines) > 0 {
+		rawPool, pErr := parseBundledPoolArgs(u, backupPtr, poolLines, dialMode)
+		if pErr != nil {
+			fmt.Fprintln(os.Stderr, "节点池代理格式校验失败:", pErr)
+			return 1
+		}
+		sealedPool, err = core.SealBundledUpstreamPool(rawPool)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "加密节点池凭证失败:", err)
+			return 1
+		}
+	}
+
+	trimmedPub := strings.TrimSpace(updatePubKey)
+	if trimmedPub != "" {
+		if _, kErr := core.ParseUpdatePublicKey(trimmedPub); kErr != nil {
+			fmt.Fprintln(os.Stderr, kErr)
 			return 1
 		}
 	}
@@ -423,9 +630,12 @@ func generatePresetBundle(proxyLine, backupLine, label, dialMode, tzMode, expire
 		ChannelMode:          core.ChannelUpstream,
 		Upstream:             sealedPrimary,
 		BackupUpstream:       sealedBackup,
+		UpstreamPool:         sealedPool,
 		AllowClaudeOnly:      allowClaudeOnly,
 		ExpiresAt:            strings.TrimSpace(expiresAt),
 		SubscriptionURL:      strings.TrimSpace(subURL),
+		UpdateURL:            core.NormalizeManifestURL(strings.TrimSpace(updateURL)),
+		UpdatePublicKey:      trimmedPub,
 		TimezoneMode:         tzMode,
 		LocaleAlign:          &tr,
 		AutoStart:            &tr,
@@ -448,6 +658,65 @@ func generatePresetBundle(proxyLine, backupLine, label, dialMode, tzMode, expire
 	return 0
 }
 
+func generateUpdateKeyCLI(asJSON bool, outFile string) int {
+	pubKey, privKey, err := core.GenerateUpdateKeypair()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	var out string
+	if asJSON {
+		payload := struct {
+			PublicKey  string `json:"publicKey"`
+			PrivateKey string `json:"privateKey"`
+		}{PublicKey: pubKey, PrivateKey: privKey}
+		enc, _ := json.MarshalIndent(payload, "", "  ")
+		out = string(enc) + "\n"
+	} else {
+		out = fmt.Sprintf("CLAUDE_GUARD_UPDATE_PUBKEY=%s\nCLAUDE_GUARD_UPDATE_PRIVKEY=%s\n", pubKey, privKey)
+	}
+	if strings.TrimSpace(outFile) != "" {
+		if err := os.WriteFile(outFile, []byte(out), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
+	fmt.Print(out)
+	return 0
+}
+
+func signReleaseCLI(version, distDir, baseURL, notes, privKey, outFile string, asJSON bool) int {
+	if strings.TrimSpace(privKey) == "" {
+		privKey = strings.TrimSpace(os.Getenv(core.EnvUpdatePrivKey))
+	}
+	if strings.TrimSpace(distDir) == "" {
+		distDir = "dist"
+	}
+	manifest, err := core.BuildSignedManifest(version, distDir, baseURL, notes, privKey)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "生成签名更新清单失败:", err)
+		return 1
+	}
+	if strings.TrimSpace(outFile) == "-" {
+		enc, _ := json.MarshalIndent(manifest, "", "  ")
+		fmt.Println(string(enc))
+		return 0
+	}
+	if strings.TrimSpace(outFile) == "" {
+		outFile = filepath.Join(distDir, "latest.json")
+	}
+	if err := core.WriteSignedManifestFile(outFile, manifest); err != nil {
+		fmt.Fprintln(os.Stderr, "写入签名更新清单失败:", err)
+		return 1
+	}
+	if asJSON {
+		enc, _ := json.MarshalIndent(manifest, "", "  ")
+		fmt.Println(string(enc))
+	}
+	return 0
+}
+
 func printOutput(snap core.StatusSnapshot, asJSON bool) {
 	if asJSON {
 		enc, _ := json.MarshalIndent(snap, "", "  ")
@@ -465,6 +734,7 @@ func printOutput(snap core.StatusSnapshot, asJSON bool) {
 
 func renderPreviewFiles(outDir string) int {
 	_ = os.MkdirAll(outDir, 0o755)
+	_ = os.Setenv("CLAUDE_GUARD_HOME", "/Users/user/.claude-guard")
 	snapOn := core.StatusSnapshot{
 		Version:              core.Version,
 		Platform:             "darwin",
@@ -505,6 +775,9 @@ func renderPreviewFiles(outDir string) int {
 		AutoStart:            true,
 		GuardDesktopLaunch:   true,
 		ProtectIDEExtensions: true,
+		FastTerminalLaunch:   true,
+		PoolCount:            3,
+		UpdateURL:            "https://updates.claude-guard.example/latest.json",
 		ProtectedIDEs:        []string{"Cursor", "VS Code"},
 		ExitRestricted:       false,
 		ExitLatencyMs:        118,
@@ -537,6 +810,10 @@ func renderPreviewFiles(outDir string) int {
 	snapElevate := snapOn
 	snapElevate.Platform = "windows"
 	snapElevate.ElevationAvailable = true
+	snapElevate.KernelAutoTask = true
+
+	snapUpdateAvail := snapOn
+	snapUpdateAvail.UpdateAvailableVersion = "1.4.1"
 
 	snapBlocked := snapLocal
 	snapBlocked.ProxyPortOpen = false
@@ -628,8 +905,8 @@ func renderPreviewFiles(outDir string) int {
 		{"overview_dark", uiapp.Preview{Snap: snapOn, Page: "overview", Feedback: okMsg, Tone: 1, Events: events, Dark: true}},
 		{"overview_blocked", uiapp.Preview{Snap: snapBlocked, Page: "overview", Feedback: "已阻止启动：未检测到运行中的代理软件", Tone: 3, Events: events}},
 		{"network", uiapp.Preview{Snap: snapLocal, Page: "network", Events: events}},
-		{"network_upstream", uiapp.Preview{Snap: snapOn, Page: "network", Events: events}},
-		{"network_modal", uiapp.Preview{Snap: snapOn, Page: "network", OpenUpstreamModal: true, BundledUpstream: true, Events: events}},
+		{"network_upstream", uiapp.Preview{Snap: snapOn, Page: "network", Feedback: "择优完成：主用 美西原生独享 · 预置加密节点（US · 原生住宅 · 96分 · 118ms） · 同国备用 美西备选 · 预置加密节点", Tone: 1, Events: events}},
+		{"network_modal", uiapp.Preview{Snap: snapOn, Page: "network", OpenUpstreamModal: true, BundledUpstream: true, AdvancedOpen: true, Events: events}},
 		{"network_manual_dark", uiapp.Preview{Snap: snapOff, Page: "network", PortMode: 1, Dark: true}},
 		{"profiles", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, Feedback: "已保存分身「工作账号」", Tone: 1, Events: events}},
 		{"profiles_modal", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, OpenProfileModal: true, Events: events}},
@@ -641,6 +918,7 @@ func renderPreviewFiles(outDir string) int {
 		{"diagnostics_unverified", uiapp.Preview{Snap: snapLocal, Page: "diagnostics", Test: unverified, Events: events,
 			Feedback: "裸连阻断未验证 · " + unverified.DirectDetail, Tone: 2}},
 		{"system", uiapp.Preview{Snap: snapOn, Page: "system"}},
+		{"system_update", uiapp.Preview{Snap: snapUpdateAvail, Page: "system", Feedback: "发现新版本 v1.4.1（签名校验通过）", Tone: 1}},
 	}
 	for _, p := range previews {
 		if err := savePNG(outDir+"/"+p.name+".png", uiapp.RenderPreview(p.pv)); err != nil {

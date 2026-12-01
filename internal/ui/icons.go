@@ -43,21 +43,22 @@ var (
 	KillSVG   = glyph(`<path d="M12 3v8"/><path d="M6.6 6.6a7.6 7.6 0 1 0 10.8 0"/>`)
 
 	// Actions & feedback
-	RefreshSVG = glyph(`<path d="M19.5 10A8 8 0 0 0 5.2 7.5"/><path d="M4.5 3.5v4.5H9"/><path d="M4.5 14a8 8 0 0 0 14.3 2.5"/><path d="M19.5 20.5V16H15"/>`)
-	PlusSVG    = glyph(`<path d="M12 5v14M5 12h14"/>`)
-	CopySVG    = glyph(`<rect x="8.5" y="8.5" width="11.5" height="11.5"/><path d="M15.5 8.5V4H4v11.5h4.5"/>`)
-	PlaySVG    = glyph(`<path d="M7 4.5v15L19 12z"/>`)
-	LaunchSVG  = glyph(`<path d="M13.5 3.5h7v7"/><path d="M20.5 3.5 11 13"/><path d="M18 14v6.5H3.5V6H10"/>`)
-	TrashSVG   = glyph(`<path d="M4 6.5h16"/><path d="M9.5 6.5v-3h5v3"/><path d="M6 6.5l1 14h10l1-14"/><path d="M10 10.5v6M14 10.5v6"/>`)
-	PowerSVG   = KillSVG
-	CheckSVG   = glyph(`<rect x="3.5" y="3.5" width="17" height="17"/><path d="m8 12.5 3 3 5-6"/>`)
-	WarnSVG    = glyph(`<path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/>`)
-	InfoSVG    = glyph(`<rect x="3.5" y="3.5" width="17" height="17"/><path d="M12 11v5.5"/><path d="M12 7.75h.01"/>`)
-	EditSVG    = glyph(`<path d="M4 20h4L19.5 8.5l-4-4L4 16z"/><path d="m13 7 4 4"/>`)
-	CloseSVG   = glyph(`<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>`)
-	ChevronSVG = glyph(`<path d="m9.5 5.5 6.5 6.5-6.5 6.5"/>`)
-	PassSVG    = glyph(`<circle cx="12" cy="12" r="9"/><path d="m8 12.5 3 3 5-6"/>`)
-	FailSVG    = glyph(`<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/>`)
+	RefreshSVG  = glyph(`<path d="M19.5 10A8 8 0 0 0 5.2 7.5"/><path d="M4.5 3.5v4.5H9"/><path d="M4.5 14a8 8 0 0 0 14.3 2.5"/><path d="M19.5 20.5V16H15"/>`)
+	PlusSVG     = glyph(`<path d="M12 5v14M5 12h14"/>`)
+	CopySVG     = glyph(`<rect x="8.5" y="8.5" width="11.5" height="11.5"/><path d="M15.5 8.5V4H4v11.5h4.5"/>`)
+	PlaySVG     = glyph(`<path d="M7 4.5v15L19 12z"/>`)
+	DownloadSVG = glyph(`<path d="M12 3.5v11.5"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4 17.5v3h16v-3"/>`)
+	LaunchSVG   = glyph(`<path d="M13.5 3.5h7v7"/><path d="M20.5 3.5 11 13"/><path d="M18 14v6.5H3.5V6H10"/>`)
+	TrashSVG    = glyph(`<path d="M4 6.5h16"/><path d="M9.5 6.5v-3h5v3"/><path d="M6 6.5l1 14h10l1-14"/><path d="M10 10.5v6M14 10.5v6"/>`)
+	PowerSVG    = KillSVG
+	CheckSVG    = glyph(`<rect x="3.5" y="3.5" width="17" height="17"/><path d="m8 12.5 3 3 5-6"/>`)
+	WarnSVG     = glyph(`<path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/>`)
+	InfoSVG     = glyph(`<rect x="3.5" y="3.5" width="17" height="17"/><path d="M12 11v5.5"/><path d="M12 7.75h.01"/>`)
+	EditSVG     = glyph(`<path d="M4 20h4L19.5 8.5l-4-4L4 16z"/><path d="m13 7 4 4"/>`)
+	CloseSVG    = glyph(`<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>`)
+	ChevronSVG  = glyph(`<path d="m9.5 5.5 6.5 6.5-6.5 6.5"/>`)
+	PassSVG     = glyph(`<circle cx="12" cy="12" r="9"/><path d="m8 12.5 3 3 5-6"/>`)
+	FailSVG     = glyph(`<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/>`)
 )
 
 var shieldPolygon = [][2]float64{{12, 2.5}, {20, 5.5}, {20, 12.5}, {12, 21.5}, {4, 12.5}, {4, 5.5}}

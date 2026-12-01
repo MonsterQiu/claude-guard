@@ -98,7 +98,12 @@ type DesktopUI struct {
 	autoStartOn       bool
 	guardDeskOn       bool
 	ideProtectOn      bool
+	fastLaunchOn      bool
+	kernelAutoTaskOn  bool
 	allowClaudeOnlyOn bool
+	updateURLInput    string
+	savedUpdateURL    string
+	savedUpdatePubKey string
 	profiles          []core.AccountProfile
 	busy              bool
 	testing           bool
@@ -128,6 +133,10 @@ type DesktopUI struct {
 	upBackupLine       string
 	upBackupConfigured bool
 	upClearBackup      bool
+	upPoolLines        string
+	upPoolConfigured   bool
+	upPoolCount        int
+	upClearPool        bool
 	upAllowClaudeOnly  bool
 	upProtoSeg         int // 0=自动, 1=HTTP, 2=SOCKS5, 3=HTTPS
 	upDialSeg          int // 0=智能兼容, 1=借道梯子, 2=强制直连
@@ -165,6 +174,7 @@ func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
 	} else {
 		profs = core.LoadProfiles()
 	}
+	effUpdateURL, _ := core.ResolveEffectiveUpdateSettings(cfg.UpdateURL, cfg.UpdatePublicKey)
 	d := &DesktopUI{
 		ctrl:              ctrl,
 		startShown:        showOnLaunch,
@@ -179,7 +189,12 @@ func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
 		autoStartOn:       cfg.AutoStart,
 		guardDeskOn:       cfg.GuardDesktopLaunch,
 		ideProtectOn:      cfg.ProtectIDEExtensions,
+		fastLaunchOn:      cfg.FastTerminalLaunchEnabled(),
+		kernelAutoTaskOn:  cfg.KernelAutoTask,
 		allowClaudeOnlyOn: cfg.AllowClaudeOnly,
+		updateURLInput:    effUpdateURL,
+		savedUpdateURL:    effUpdateURL,
+		savedUpdatePubKey: cfg.UpdatePublicKey,
 		profiles:          profs,
 		events:            loadEventLog(),
 		history:           core.LoadSelfTestRecords(),
@@ -198,11 +213,15 @@ type Preview struct {
 	Dark              bool
 	OpenUpstreamModal bool
 	BundledUpstream   bool
+	AdvancedOpen      bool
+	PoolDraftLines    string
 	OpenProfileModal  bool
 	Profiles          []core.AccountProfile
 	Test              *core.SelfTestResult
 	Events            [][3]string // time, tone ("ok"/"warn"/"err"/""), text
 	History           []core.SelfTestRecord
+	Width             int
+	Height            int
 }
 
 // RenderPreview generates an offscreen @2x Retina image of the control window for visual verification.
@@ -233,7 +252,11 @@ func RenderPreview(pv Preview) *image.RGBA {
 		autoStartOn:        pv.Snap.AutoStart,
 		guardDeskOn:        pv.Snap.GuardDesktopLaunch,
 		ideProtectOn:       pv.Snap.ProtectIDEExtensions,
+		fastLaunchOn:       pv.Snap.FastTerminalLaunch,
+		kernelAutoTaskOn:   pv.Snap.KernelAutoTask,
 		allowClaudeOnlyOn:  pv.Snap.AllowClaudeOnly,
+		updateURLInput:     pv.Snap.UpdateURL,
+		savedUpdateURL:     pv.Snap.UpdateURL,
 		profiles:           pv.Profiles,
 		feedback:           pv.Feedback,
 		feedbackTone:       tone(pv.Tone),
@@ -241,7 +264,11 @@ func RenderPreview(pv Preview) *image.RGBA {
 		history:            pv.History,
 		showUpstreamModal:  pv.OpenUpstreamModal,
 		upBundled:          pv.BundledUpstream,
+		upAdvanced:         pv.AdvancedOpen,
 		upBackupConfigured: pv.Snap.BackupConfigured,
+		upPoolLines:        pv.PoolDraftLines,
+		upPoolConfigured:   pv.Snap.PoolCount > 0,
+		upPoolCount:        pv.Snap.PoolCount,
 		upAllowClaudeOnly:  pv.Snap.AllowClaudeOnly,
 		upLabel:            "美西原生独享",
 		upHost:             "us-west.isp.example",
@@ -283,7 +310,14 @@ func RenderPreview(pv Preview) *image.RGBA {
 			d.View(c)
 		}
 	}
-	return ui.Render(view, PanelWidth, PanelHeight, 2.0)
+	w, h := pv.Width, pv.Height
+	if w <= 0 {
+		w = PanelWidth
+	}
+	if h <= 0 {
+		h = PanelHeight
+	}
+	return ui.Render(view, w, h, 2.0)
 }
 
 func (d *DesktopUI) loadUpstreamDraft(cfg core.Config) {
@@ -292,6 +326,10 @@ func (d *DesktopUI) loadUpstreamDraft(cfg core.Config) {
 	d.upBackupLine = ""
 	d.upBackupConfigured = cfg.BackupUpstream.IsValid()
 	d.upClearBackup = false
+	d.upPoolLines = ""
+	d.upPoolCount = len(cfg.UpstreamPool)
+	d.upPoolConfigured = d.upPoolCount > 0
+	d.upClearPool = false
 	d.upLabel = u.Label
 	if u.Bundled && (u.IsValid() || strings.TrimSpace(u.SealedSecret) != "") {
 		d.upBundled = true
@@ -686,7 +724,18 @@ func (d *DesktopUI) applySnapshot(snap core.StatusSnapshot) {
 	d.autoStartOn = snap.AutoStart
 	d.guardDeskOn = snap.GuardDesktopLaunch
 	d.ideProtectOn = snap.ProtectIDEExtensions
+	d.fastLaunchOn = snap.FastTerminalLaunch
+	d.kernelAutoTaskOn = snap.KernelAutoTask
 	d.allowClaudeOnlyOn = snap.AllowClaudeOnly
+	effURL, _ := core.ResolveEffectiveUpdateSettings(d.cfg.UpdateURL, d.cfg.UpdatePublicKey)
+	if snap.UpdateURL != "" && effURL == "" {
+		effURL = snap.UpdateURL
+	}
+	if d.updateURLInput == d.savedUpdateURL {
+		d.updateURLInput = effURL
+	}
+	d.savedUpdateURL = effURL
+	d.savedUpdatePubKey = d.cfg.UpdatePublicKey
 
 	if had {
 		switch {
@@ -1115,6 +1164,10 @@ func (d *DesktopUI) navAlert(id string) tone {
 		case !d.lastTest.DirectVerified:
 			return toneWarn
 		}
+	case pageSystem:
+		if d.snap.UpdateAvailableVersion != "" {
+			return toneGood
+		}
 	}
 	return toneNeutral
 }
@@ -1329,6 +1382,24 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 		hasCustomBackup = true
 	}
 
+	var parsedPool []core.UpstreamConfig
+	hasCustomPool := false
+	if pRaw := strings.TrimSpace(d.upPoolLines); pRaw != "" {
+		poolList, pErr := core.ParsePoolLines(pRaw)
+		if pErr != nil {
+			d.modalFeedback = "候选节点池格式错误：" + pErr.Error()
+			d.modalLevel = 2
+			return
+		}
+		for i := range poolList {
+			if !poolList[i].Bundled {
+				poolList[i].DialMode = d.selectedDialMode()
+			}
+		}
+		parsedPool = poolList
+		hasCustomPool = true
+	}
+
 	qline := strings.TrimSpace(d.upQuickLine)
 	isActivationToken := strings.TrimSpace(d.upHost) == "" && strings.HasPrefix(strings.ToLower(qline), core.ActivationTokenPrefix)
 
@@ -1337,14 +1408,23 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 		var err error
 		primary, err = d.buildUpstreamFromDraft()
 		if err != nil {
-			d.modalFeedback = err.Error()
-			d.modalLevel = 2
-			return
+			if hasCustomPool && len(parsedPool) > 0 {
+				primary = parsedPool[0]
+				if !hasCustomBackup && len(parsedPool) > 1 {
+					customBackup = parsedPool[1]
+					hasCustomBackup = true
+				}
+			} else {
+				d.modalFeedback = err.Error()
+				d.modalLevel = 2
+				return
+			}
 		}
 	}
 
 	allowClaudeOnly := d.upAllowClaudeOnly
 	clearBackup := d.upClearBackup
+	clearPool := d.upClearPool
 	customLabel := strings.TrimSpace(d.upLabel)
 	selectedDial := d.selectedDialMode()
 
@@ -1396,8 +1476,20 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 			snap, err = d.ctrl.SaveUpstreamWithBackup(ctx, primary, backup, allowClaudeOnly, true)
 		}
 
+		if err == nil {
+			if hasCustomPool {
+				err = d.ctrl.SaveUpstreamPool(parsedPool)
+				snap = d.ctrl.RefreshStatus(ctx)
+			} else if clearPool {
+				err = d.ctrl.SaveUpstreamPool(nil)
+				snap = d.ctrl.RefreshStatus(ctx)
+			}
+		}
+		latestCfg := core.LoadConfig()
+
 		d.dispatchUI(func() {
 			d.modalBusy = false
+			d.loadUpstreamDraft(latestCfg)
 			d.applySnapshot(snap)
 			if err != nil {
 				d.modalFeedback = "保存失败：" + err.Error()
@@ -1784,6 +1876,199 @@ func (d *DesktopUI) triggerUninstall() {
 			d.profiles = nil
 			d.applySnapshot(snap)
 			d.report(toneNeutral, "已还原全部设置")
+		})
+	}()
+}
+
+func formatPoolSelectionToast(sel core.PoolSelection) string {
+	pri, ok := sel.Primary()
+	if !ok {
+		return "节点池测速完成"
+	}
+	msg := fmt.Sprintf("择优完成：主用 %s（%s）", pri.Label, pri.Summary)
+	if bak, bOk := sel.Backup(); bOk {
+		if pri.Exit.CountryCode != "" && strings.EqualFold(pri.Exit.CountryCode, bak.Exit.CountryCode) {
+			msg += fmt.Sprintf(" · 同国备用 %s", bak.Label)
+		} else {
+			msg += fmt.Sprintf(" · 备用 %s", bak.Label)
+		}
+	}
+	return msg
+}
+
+func (d *DesktopUI) triggerSelectBestPool(fromModal bool) {
+	if d.busy || d.modalBusy || d.ctrl == nil {
+		return
+	}
+	var parsedPool []core.UpstreamConfig
+	if fromModal && strings.TrimSpace(d.upPoolLines) != "" {
+		list, err := core.ParsePoolLines(d.upPoolLines)
+		if err != nil {
+			d.modalFeedback = "节点池格式错误：" + err.Error()
+			d.modalLevel = 2
+			return
+		}
+		for i := range list {
+			if !list[i].Bundled {
+				list[i].DialMode = d.selectedDialMode()
+			}
+		}
+		parsedPool = list
+	} else if fromModal && (!d.upPoolConfigured || d.upClearPool) {
+		d.modalFeedback = "请先在候选节点池中填写至少一个静态 IP 或 cg1:// 激活码"
+		d.modalLevel = 2
+		return
+	}
+
+	d.busy = true
+	if fromModal {
+		d.modalBusy = true
+		d.modalFeedback = "正在并发探测各节点延迟与纯净度…"
+		d.modalLevel = 0
+	}
+	d.progress("正在测速择优候选节点…")
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+		defer cancel()
+		if len(parsedPool) > 0 {
+			if err := d.ctrl.SaveUpstreamPool(parsedPool); err != nil {
+				d.dispatchUI(func() {
+					d.busy = false
+					d.modalBusy = false
+					if fromModal {
+						d.modalFeedback = "保存节点池失败：" + err.Error()
+						d.modalLevel = 2
+					}
+					d.report(toneBad, "保存节点池失败："+err.Error())
+				})
+				return
+			}
+		}
+		sel, err := d.ctrl.SelectBestFromPool(ctx)
+		snap := d.ctrl.RefreshStatus(ctx)
+		cfg := core.LoadConfig()
+		d.dispatchUI(func() {
+			d.busy = false
+			d.modalBusy = false
+			d.loadUpstreamDraft(cfg)
+			d.applySnapshot(snap)
+			if err != nil {
+				if fromModal {
+					d.modalFeedback = "择优失败：" + err.Error()
+					d.modalLevel = 2
+				}
+				d.report(toneBad, "节点池择优失败："+err.Error())
+				return
+			}
+			msg := formatPoolSelectionToast(sel)
+			if fromModal {
+				d.modalFeedback = msg
+				d.modalLevel = 1
+				d.showUpstreamModal = false
+			}
+			d.report(toneGood, msg)
+		})
+	}()
+}
+
+func (d *DesktopUI) triggerSaveUpdateURL() {
+	if d.busy || d.ctrl == nil {
+		return
+	}
+	rawURL := strings.TrimSpace(d.updateURLInput)
+	pubKey := d.savedUpdatePubKey
+	d.busy = true
+	d.progress("正在保存更新源…")
+	go func() {
+		err := d.ctrl.SaveUpdateSettings(rawURL, pubKey)
+		snap := d.ctrl.RefreshStatus(context.Background())
+		d.dispatchUI(func() {
+			d.busy = false
+			if err != nil {
+				d.report(toneBad, "更新源保存失败："+err.Error())
+				return
+			}
+			d.savedUpdateURL = snap.UpdateURL
+			d.updateURLInput = snap.UpdateURL
+			d.applySnapshot(snap)
+			d.report(toneGood, "更新源已保存")
+		})
+	}()
+}
+
+func (d *DesktopUI) triggerCheckUpdate() {
+	if d.busy || d.ctrl == nil {
+		return
+	}
+	rawURL := strings.TrimSpace(d.updateURLInput)
+	needSave := rawURL != strings.TrimSpace(d.savedUpdateURL)
+	pubKey := d.savedUpdatePubKey
+	d.busy = true
+	d.progress("正在检查更新…")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		if needSave {
+			if err := d.ctrl.SaveUpdateSettings(rawURL, pubKey); err != nil {
+				d.dispatchUI(func() {
+					d.busy = false
+					d.report(toneBad, "更新源无效："+err.Error())
+				})
+				return
+			}
+		}
+		res, err := d.ctrl.CheckAppUpdate(ctx)
+		snap := d.ctrl.RefreshStatus(ctx)
+		d.dispatchUI(func() {
+			d.busy = false
+			d.savedUpdateURL = snap.UpdateURL
+			d.updateURLInput = snap.UpdateURL
+			d.applySnapshot(snap)
+			if err != nil {
+				d.report(toneBad, "检查更新失败："+err.Error())
+				return
+			}
+			if res.Available {
+				d.report(toneGood, fmt.Sprintf("发现新版本 v%s（签名校验通过）", res.LatestVersion))
+			} else {
+				d.report(toneGood, fmt.Sprintf("当前已是最新版本 v%s", core.Version))
+			}
+		})
+	}()
+}
+
+func (d *DesktopUI) triggerApplyUpdate() {
+	if d.busy || d.ctrl == nil {
+		return
+	}
+	rawURL := strings.TrimSpace(d.updateURLInput)
+	needSave := rawURL != strings.TrimSpace(d.savedUpdateURL)
+	pubKey := d.savedUpdatePubKey
+	d.busy = true
+	d.progress("正在下载并校验更新包…")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if needSave {
+			if err := d.ctrl.SaveUpdateSettings(rawURL, pubKey); err != nil {
+				d.dispatchUI(func() {
+					d.busy = false
+					d.report(toneBad, "更新源无效："+err.Error())
+				})
+				return
+			}
+		}
+		summary, err := d.ctrl.ApplyAppUpdate(ctx)
+		snap := d.ctrl.RefreshStatus(context.Background())
+		d.dispatchUI(func() {
+			d.busy = false
+			d.applySnapshot(snap)
+			if err != nil {
+				d.report(toneBad, "更新下载失败："+err.Error())
+				return
+			}
+			d.report(toneGood, summary)
 		})
 	}()
 }

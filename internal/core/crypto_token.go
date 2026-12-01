@@ -24,12 +24,13 @@ const (
 
 // TokenPayload represents the decrypted payload of a cg1:// commercial activation token.
 type TokenPayload struct {
-	Upstream        UpstreamConfig  `json:"upstream"`
-	BackupUpstream  *UpstreamConfig `json:"backupUpstream,omitempty"`
-	Label           string          `json:"label,omitempty"`
-	ExpiresAt       string          `json:"expiresAt,omitempty"`
-	SubscriptionURL string          `json:"subscriptionUrl,omitempty"`
-	AllowClaudeOnly bool            `json:"allowClaudeOnly"`
+	Upstream        UpstreamConfig   `json:"upstream"`
+	BackupUpstream  *UpstreamConfig  `json:"backupUpstream,omitempty"`
+	UpstreamPool    []UpstreamConfig `json:"upstreamPool,omitempty"`
+	Label           string           `json:"label,omitempty"`
+	ExpiresAt       string           `json:"expiresAt,omitempty"`
+	SubscriptionURL string           `json:"subscriptionUrl,omitempty"`
+	AllowClaudeOnly bool             `json:"allowClaudeOnly"`
 }
 
 type sealedUpstreamPayload struct {
@@ -154,6 +155,26 @@ func EncodeActivationToken(p TokenPayload) (string, error) {
 		}
 	}
 
+	if len(p.UpstreamPool) > 0 {
+		pool := make([]UpstreamConfig, 0, len(p.UpstreamPool))
+		for _, item := range p.UpstreamPool {
+			unsealUpstreamInPlace(&item)
+			item.SealedSecret = ""
+			if !item.IsValid() {
+				continue
+			}
+			if strings.TrimSpace(item.Protocol) == "" {
+				item.Protocol = UpstreamProtoAuto
+			}
+			if strings.TrimSpace(item.DialMode) == "" {
+				item.DialMode = DialAuto
+			}
+			item.Bundled = true
+			pool = append(pool, item)
+		}
+		p.UpstreamPool = pool
+	}
+
 	p.ExpiresAt = strings.TrimSpace(p.ExpiresAt)
 	p.SubscriptionURL = strings.TrimSpace(p.SubscriptionURL)
 
@@ -223,6 +244,26 @@ func DecodeActivationToken(token string) (TokenPayload, error) {
 		} else {
 			p.BackupUpstream = nil
 		}
+	}
+
+	if len(p.UpstreamPool) > 0 {
+		pool := make([]UpstreamConfig, 0, len(p.UpstreamPool))
+		for _, item := range p.UpstreamPool {
+			unsealUpstreamInPlace(&item)
+			item.SealedSecret = ""
+			if !item.IsValid() {
+				continue
+			}
+			if strings.TrimSpace(item.Protocol) == "" {
+				item.Protocol = UpstreamProtoAuto
+			}
+			if strings.TrimSpace(item.DialMode) == "" {
+				item.DialMode = DialAuto
+			}
+			item.Bundled = true
+			pool = append(pool, item)
+		}
+		p.UpstreamPool = pool
 	}
 
 	p.ExpiresAt = strings.TrimSpace(p.ExpiresAt)
@@ -319,6 +360,22 @@ func SealBundledUpstream(u UpstreamConfig) (UpstreamConfig, error) {
 	u.Username = ""
 	u.Password = ""
 	return u, nil
+}
+
+// SealBundledUpstreamPool returns disk-safe copies of all valid pool entries with SealedSecret populated and plaintext fields cleared.
+func SealBundledUpstreamPool(pool []UpstreamConfig) ([]UpstreamConfig, error) {
+	if len(pool) == 0 {
+		return nil, nil
+	}
+	out := make([]UpstreamConfig, 0, len(pool))
+	for _, u := range pool {
+		sealed, err := SealBundledUpstream(u)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sealed)
+	}
+	return out, nil
 }
 
 func sealUpstreamForDisk(u *UpstreamConfig) error {

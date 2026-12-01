@@ -53,6 +53,33 @@ func withActivationPayload(cfg core.Config, payload core.TokenPayload, refresh b
 		cfg.BackupUpstream = core.UpstreamConfig{Protocol: core.UpstreamProtoAuto, DialMode: core.DialAuto}
 	}
 
+	if len(payload.UpstreamPool) > 0 {
+		pool := make([]core.UpstreamConfig, 0, len(payload.UpstreamPool))
+		for _, item := range payload.UpstreamPool {
+			if !item.IsValid() {
+				continue
+			}
+			item.Bundled = true
+			if refresh {
+				for _, prev := range cfg.UpstreamPool {
+					if sameEndpoint(prev, item) {
+						if dm := strings.TrimSpace(prev.DialMode); dm != "" {
+							item.DialMode = dm
+						}
+						if lbl := strings.TrimSpace(prev.Label); lbl != "" {
+							item.Label = lbl
+						}
+						break
+					}
+				}
+			}
+			pool = append(pool, item)
+		}
+		cfg.UpstreamPool = pool
+	} else if !refresh {
+		cfg.UpstreamPool = nil
+	}
+
 	cfg.ExpiresAt = strings.TrimSpace(payload.ExpiresAt)
 	if sub := strings.TrimSpace(payload.SubscriptionURL); sub != "" || !refresh {
 		cfg.SubscriptionURL = sub
@@ -80,8 +107,21 @@ func nodesChanged(prev, next core.Config) bool {
 		prev.ChannelMode != next.ChannelMode
 }
 
+func sameUpstreamPool(a, b []core.UpstreamConfig) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Key() != b[i].Key() || a[i].Label != b[i].Label {
+			return false
+		}
+	}
+	return true
+}
+
 func subscriptionUnchanged(prev, next core.Config) bool {
 	return !nodesChanged(prev, next) &&
+		sameUpstreamPool(prev.UpstreamPool, next.UpstreamPool) &&
 		prev.Upstream.Label == next.Upstream.Label &&
 		prev.ExpiresAt == next.ExpiresAt &&
 		prev.SubscriptionURL == next.SubscriptionURL &&

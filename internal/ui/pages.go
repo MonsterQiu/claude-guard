@@ -354,6 +354,15 @@ func (d *DesktopUI) upstreamRows(c *ui.Context, p palette) {
 			b.Tooltip(fmt.Sprintf("本地中转 127.0.0.1:%d", d.snap.RelayPort))
 		}
 	})
+	if d.snap.PoolCount > 0 {
+		rowSeparator(c, p)
+		row(c, p, "候选节点池", func() {
+			valueText(c, p, fmt.Sprintf("共 %d 个节点", d.snap.PoolCount), false, p.secondary)
+			if button(c, p, buttonPlain, ScanSVG, "测速择优", d.busy).Clicked() {
+				d.triggerSelectBestPool(false)
+			}
+		})
+	}
 	rowSeparator(c, p)
 	row(c, p, "只放行 Claude 域名", func() {
 		if toggleSwitch(c, p, &d.allowClaudeOnlyOn, "只放行 Claude 域名", d.busy).Changed() {
@@ -513,6 +522,20 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 					d.triggerElevate()
 				}
 			})
+		} else if d.snap.Platform == "windows" && d.snap.Enabled {
+			rowSeparator(c, p)
+			row(c, p, "内核级拦截", func() {
+				badge(c, p, toneGood, "已启用")
+			})
+		}
+		if d.snap.Platform == "windows" || runtime.GOOS == "windows" || d.snap.ElevationAvailable || d.snap.KernelAutoTask {
+			rowSeparator(c, p)
+			row(c, p, "开机免弹窗自动挂载（计划任务）", func() {
+				if toggleSwitch(c, p, &d.kernelAutoTaskOn, "开机免弹窗自动挂载（计划任务）", d.busy).
+					Tooltip("登录 Windows 时静默启动内核守护助手，免重复弹出 UAC").Changed() {
+					d.triggerPolicyToggle("kernelAutoTask", d.kernelAutoTaskOn)
+				}
+			})
 		}
 		rowSeparator(c, p)
 		row(c, p, "开机自动启动", func() {
@@ -534,6 +557,12 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 				badge(c, p, toneGood, "已保护")
 			default:
 				badge(c, p, toneNeutral, "直连")
+			}
+		})
+		rowSeparator(c, p)
+		descRow(c, p, "终端快速启动", "复用 60 秒内合规出口缓存，网络变化自动重检", func() {
+			if toggleSwitch(c, p, &d.fastLaunchOn, "终端快速启动", d.busy).Changed() {
+				d.triggerPolicyToggle("fastTerminalLaunch", d.fastLaunchOn)
 			}
 		})
 		rowSeparator(c, p)
@@ -804,6 +833,33 @@ func checkRow(c *ui.Context, p palette, it checkItem) {
 // ── 系统 System ──────────────────────────────────────────────────────────────
 
 func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
+	section(c, p, "软件更新", nil, func() {
+		row(c, p, "当前版本 v"+core.Version, func() {
+			if d.snap.UpdateAvailableVersion != "" {
+				badge(c, p, toneGood, "可更新 v"+d.snap.UpdateAvailableVersion)
+				if button(c, p, buttonPrimary, DownloadSVG, "下载更新", d.busy).Clicked() {
+					d.triggerApplyUpdate()
+				}
+			}
+			if button(c, p, buttonPlain, RefreshSVG, "检查更新", d.busy).Clicked() {
+				d.triggerCheckUpdate()
+			}
+		})
+		rowSeparator(c, p)
+		ui.Row(c).MinHeight(48).Padding(8, rowPadX).AlignItems(ui.Center).Gap(16).Children(func() {
+			ui.Text(c, "更新源地址").FontSize(textBody).TextColor(p.label).SingleLine().Shrink(0)
+			in := field(c, p, &d.updateURLInput, "选填，HTTPS 签名清单地址 (latest.json)", "更新源地址", true).Grow(1).Shrink(1)
+			urlDirty := strings.TrimSpace(d.updateURLInput) != strings.TrimSpace(d.savedUpdateURL)
+			if urlDirty {
+				if button(c, p, buttonPlain, nil, "保存", d.busy).Clicked() || in.Submitted() {
+					d.triggerSaveUpdateURL()
+				}
+			} else if in.Submitted() && strings.TrimSpace(d.updateURLInput) != "" {
+				d.triggerCheckUpdate()
+			}
+		})
+	})
+
 	section(c, p, "关于", nil, func() {
 		kvRow(c, p, "版本", "v"+core.Version, false)
 		rowSeparator(c, p)
@@ -875,6 +931,11 @@ func (d *DesktopUI) handleQuickPasteInput() {
 		d.upAllowClaudeOnly = payload.AllowClaudeOnly
 		d.upBackupConfigured = payload.BackupUpstream != nil && payload.BackupUpstream.IsValid()
 		d.upClearBackup = false
+		if len(payload.UpstreamPool) > 0 {
+			d.upPoolCount = len(payload.UpstreamPool)
+			d.upPoolConfigured = true
+			d.upClearPool = false
+		}
 		expNote := ""
 		if payload.ExpiresAt != "" {
 			expNote = " · 到期 " + payload.ExpiresAt
@@ -896,13 +957,13 @@ func (d *DesktopUI) handleQuickPasteInput() {
 
 // dialogPanel styles a modal panel and builds its title row with a close button.
 func dialogPanel(c *ui.Context, p palette, backdrop, pnl ui.Element, width float32, title string, open *bool) {
-	backdrop.Background(ui.RGBA(0, 0, 0, 0.42))
-	pnl.Width(width).Padding(18, 20, 20, 20).Gap(14).Radius(14).Background(p.card).Border(1, p.cardEdge)
+	backdrop.Padding(14).Background(ui.RGBA(0, 0, 0, 0.42))
+	pnl.Width(width).Shrink(1).MinHeight(0).Clip().Padding(16, 20, 16, 20).Gap(10).Radius(14).Background(p.card).Border(1, p.cardEdge)
 	if !p.dark {
 		pnl.Shadow(0, 18, 44, 0, ui.RGBA(0, 0, 0, 0.2))
 	}
 	pnl.Transition(ui.ElementTransition{Animation: &ui.Snappy, Enter: &ui.Motion{Scale: 0.96, Y: 8}, Exit: &ui.Motion{Scale: 0.98}})
-	ui.Row(c).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).AlignItems(ui.Center).Shrink(0).Children(func() {
 		ui.Text(c, title).FontSize(16).FontWeight(bold).TextColor(p.label).SingleLine().Grow(1)
 		if iconButton(c, p, CloseSVG, "关闭", false, false).Clicked() {
 			*open = false
@@ -933,13 +994,13 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 		dialogPanel(c, p, backdrop, pnl, 500, "专属静态 IP", &d.showUpstreamModal)
 
 		if d.upBundled {
-			ui.Row(c).Padding(9, 12).Gap(8).Radius(9).Background(p.accent.Alpha(0.09)).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Padding(8, 12).Gap(8).Radius(9).Background(p.accent.Alpha(0.09)).AlignItems(ui.Center).Shrink(0).Children(func() {
 				ui.Icon(c, LockSVG).FontSize(15).TextColor(p.accent).Shrink(0)
 				ui.Text(c, "正在使用加密预置节点，凭证不会显示").FontSize(13).TextColor(p.label).SingleLine().Shrink(1)
 			})
 		}
 
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 			in := field(c, p, &d.upQuickLine, "粘贴 cg1:// 激活码或 host:port:账号:密码", "激活码或代理串", true).Grow(1)
 			if button(c, p, buttonPlain, CopySVG, "粘贴", d.modalBusy).Clicked() {
 				if clip := strings.TrimSpace(mygo.Clipboard.ReadText()); clip != "" {
@@ -955,57 +1016,82 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 		if d.upBundled {
 			hostPH, passPH = "已加密（填写可覆盖）", "已加密"
 		}
-		ui.Column(c).Gap(10).Children(func() {
-			fieldRow(c, p, "备注", func() {
-				field(c, p, &d.upLabel, "选填，如 美西原生", "节点备注", false).Grow(1)
+		ui.Scroll(c.Key("up-modal-scroll")).Shrink(1).MinHeight(0).Gap(8).Children(func() {
+			ui.Column(c).Gap(8).Children(func() {
+				fieldRow(c, p, "备注", func() {
+					field(c, p, &d.upLabel, "选填，如 美西原生", "节点备注", false).Grow(1)
+				})
+				fieldRow(c, p, "地址", func() {
+					field(c, p, &d.upHost, hostPH, "代理主机", true).Grow(1)
+					field(c, p, &d.upPort, portPH, "代理端口", true).Width(84)
+				})
+				fieldRow(c, p, "账号", func() {
+					field(c, p, &d.upUser, "选填", "代理账号", true).Grow(1)
+					field(c, p, &d.upPass, passPH, "代理密码", false).Password().Grow(1)
+				})
 			})
-			fieldRow(c, p, "地址", func() {
-				field(c, p, &d.upHost, hostPH, "代理主机", true).Grow(1)
-				field(c, p, &d.upPort, portPH, "代理端口", true).Width(84)
-			})
-			fieldRow(c, p, "账号", func() {
-				field(c, p, &d.upUser, "选填", "代理账号", true).Grow(1)
-				field(c, p, &d.upPass, passPH, "代理密码", false).Password().Grow(1)
-			})
-		})
 
-		adv := ui.CollapsibleBase(c, &d.upAdvanced)
-		adv.Trigger.Gap(6).Padding(2, 0).AlignItems(ui.Center).Cursor(ui.CursorPointer).Children(func() {
-			ui.Icon(c, ChevronSVG).FontSize(13).TextColor(p.secondary).Rotate(90 * adv.Progress())
-			ui.Text(c, "高级设置").FontSize(13).TextColor(p.secondary).SingleLine()
-		})
-		adv.Panel(func() {
-			ui.Column(c).Gap(10).Padding(4, 0, 2, 0).Children(func() {
-				backupPH := "选填，主节点异常时自动切换"
-				if d.upBackupConfigured && !d.upClearBackup {
-					backupPH = "已配置（留空保持不变）"
-				}
-				fieldRow(c, p, "备用节点", func() {
-					field(c, p, &d.upBackupLine, backupPH, "备用静态 IP", true).Grow(1)
-					if d.upBackupConfigured && !d.upClearBackup && strings.TrimSpace(d.upBackupLine) == "" {
-						if button(c, p, buttonGhost, nil, "清除", d.modalBusy).Clicked() {
-							d.upClearBackup = true
-							d.upBackupConfigured = false
-						}
+			adv := ui.CollapsibleBase(c, &d.upAdvanced)
+			adv.Trigger.Gap(6).Padding(2, 0).AlignItems(ui.Center).Cursor(ui.CursorPointer).Children(func() {
+				ui.Icon(c, ChevronSVG).FontSize(13).TextColor(p.secondary).Rotate(90 * adv.Progress())
+				ui.Text(c, "高级设置").FontSize(13).TextColor(p.secondary).SingleLine()
+			})
+			adv.Panel(func() {
+				ui.Column(c).Gap(8).Padding(2, 0, 2, 0).Children(func() {
+					backupPH := "选填，主节点异常时自动切换"
+					if d.upBackupConfigured && !d.upClearBackup {
+						backupPH = "已配置（留空保持不变）"
 					}
-				})
-				fieldRow(c, p, "协议", func() {
-					segmented(c, p, &d.upProtoSeg, "代理协议", "自动", "HTTP", "SOCKS5", "HTTPS")
-				})
-				fieldRow(c, p, "拨号方式", func() {
-					segmented(c, p, &d.upDialSeg, "本地梯子兼容方式", "智能", "借道梯子", "直连")
+					fieldRow(c, p, "备用节点", func() {
+						field(c, p, &d.upBackupLine, backupPH, "备用静态 IP", true).Grow(1)
+						if d.upBackupConfigured && !d.upClearBackup && strings.TrimSpace(d.upBackupLine) == "" {
+							if button(c, p, buttonGhost, nil, "清除", d.modalBusy).Clicked() {
+								d.upClearBackup = true
+								d.upBackupConfigured = false
+							}
+						}
+					})
+
+					poolPH := "gate.isp.example:10002:user:pass 或 cg1://…（一行一个）"
+					if d.upPoolConfigured && !d.upClearPool {
+						poolPH = fmt.Sprintf("已配置 %d 个候选节点（留空保持不变，填写可覆盖）", d.upPoolCount)
+					}
+					ui.Column(c).Gap(5).Children(func() {
+						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, "候选节点池（一行一个静态 IP 或 cg1://）").FontSize(13).TextColor(p.secondary).SingleLine().Grow(1).Shrink(1)
+							if d.upPoolConfigured && !d.upClearPool && strings.TrimSpace(d.upPoolLines) == "" {
+								if button(c, p, buttonGhost, nil, "清除", d.modalBusy).Clicked() {
+									d.upClearPool = true
+									d.upPoolConfigured = false
+									d.upPoolCount = 0
+								}
+							}
+							canProbePool := strings.TrimSpace(d.upPoolLines) != "" || (d.upPoolConfigured && !d.upClearPool)
+							if button(c, p, buttonPlain, ScanSVG, "测速择优", d.modalBusy || d.busy || !canProbePool).Clicked() {
+								d.triggerSelectBestPool(true)
+							}
+						})
+						textArea(c, p, &d.upPoolLines, poolPH, "候选节点池（一行一个静态 IP 或 cg1://）", 50, true)
+					})
+
+					fieldRow(c, p, "协议", func() {
+						segmented(c, p, &d.upProtoSeg, "代理协议", "自动", "HTTP", "SOCKS5", "HTTPS")
+					})
+					fieldRow(c, p, "拨号方式", func() {
+						segmented(c, p, &d.upDialSeg, "本地梯子兼容方式", "智能", "借道梯子", "直连")
+					})
 				})
 			})
 		})
 
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
 			ui.Text(c, "只放行 Claude 域名").FontSize(textBody).TextColor(p.label).SingleLine().Grow(1)
 			toggleSwitch(c, p, &d.upAllowClaudeOnly, "只放行 Claude 域名", d.modalBusy)
 		})
 
 		dialogFeedback(c, p, d.modalFeedback, d.modalLevel)
 
-		ui.Row(c).Gap(8).Padding(4, 0, 0, 0).Children(func() {
+		ui.Row(c).Gap(8).Padding(2, 0, 0, 0).Shrink(0).Children(func() {
 			if button(c, p, buttonPlain, PlaySVG, "测试", d.modalBusy).Clicked() {
 				d.triggerTestUpstreamModal()
 			}

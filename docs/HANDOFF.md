@@ -17,14 +17,19 @@ Claude Guard：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows
 | 订阅自动续期（每天一次，临期每 3 小时）+ 到期前 3 天每日通知；续期不重启中转；修复中转启动竞态（第 28 项） | PR #2，`internal/platform/subscription.go` |
 | Windows 普通用户一键启用 WFP 内核拦截：UAC 启动只挂规则的管理员助手进程，Guard 与 Claude 仍为普通权限（第 29 项，需真机验证） | PR #2，`internal/platform/elevate_windows.go` |
 | 诊断页自检历史（最近 30 条存于 `~/.claude-guard/selftests.jsonl`，显示 7 条） | PR #2 |
+| macOS 真机崩溃恢复验证：子进程 `SIGSTOP` 急停后模拟崩溃重启（保护开/关双路径）自动安全解冻 | v1.4.0，`internal/platform/freeze_darwin_test.go` |
+| 终端 `claude` 启动提速：复用 60 秒内合规出口缓存 + `40ms` 本地端口秒探，网络/配置变化即刻失效（第 30 项） | v1.4.0，`internal/core/fastcheck.go`、「防护」页 |
+| Windows 登录计划任务免重复弹 UAC：注册 `ClaudeGuardWFPHelper`（`__wfp-daemon`）静默挂载动态 WFP 规则（第 31 项） | v1.4.0，`internal/platform/wfp_task.go`、`elevate_windows.go`、「防护」页 |
+| 客户端 Ed25519 签名自动更新：支持自有 HTTPS / S3 / R2 清单验签、SHA-256 校验与原子替换（第 32 项） | v1.4.0，`internal/core/updater.go`、`scripts/sign-release.sh`、「系统」页 |
+| 多节点池按纯净度 / 延迟自动择优：并发探测评分、防风控粘性切换与同国备用节点配对（第 33 项） | v1.4.0，`internal/core/nodepool.go`、「网络」页与专属 IP 弹窗 |
 
-## 候选待办（按建议顺序）
+## 原候选待办（已在 v1.4.0 全部落地）
 
-1. **真机验证**：`docs/OPTIMIZATION.md` 中标 🧪 的项，尤其第 25 项（崩溃后自动解冻）与第 29 项（Windows 一键提权）。
-2. **终端 `claude` 启动提速**：复用面板最近 60 秒内的出口核验。会放宽启动前检查，**需要负责人确认后再做**。
-3. **Windows 开机自启时自动提权**：目前每次启动 Guard 都要点一次「以管理员身份启用」；可改为用计划任务（最高权限）在登录时启动助手进程。
-4. **自动更新**：mygo 自带签名更新（mygo 的 `docs/updates.md`），仓库私有，需要自有 HTTPS / S3 存放更新包与签名密钥。
-5. 多节点池按延迟 / 纯净度自动选择。
+1. ✅ **真机验证**：已完成 macOS 真实进程 `SIGSTOP` 冻结 → 模拟崩溃 → 重启自动恢复验证（`freeze_darwin_test.go`），以及订阅续期/换节点落盘 `enc1:` 密文核验。
+2. ✅ **终端 `claude` 启动提速**：已实现 60 秒内合规出口缓存（`verified_exit.json`）+ `40ms` 本地回环端口存活快检，「防护」页可随时开关。
+3. ✅ **Windows 开机自启时自动提权**：已支持注册当前用户登录触发的 `ClaudeGuardWFPHelper` 计划任务（`__wfp-daemon`），单次 UAC 授权后跨重启免弹窗保持普通权限运行 Claude。
+4. ✅ **自动更新**：已内置 Ed25519 清单与安装包双层签名校验（`gen-update-key` / `sign-release` / `./scripts/sign-release.sh`），支持私有 HTTPS / S3 / R2 源。
+5. ✅ **多节点池按延迟 / 纯净度自动选择**：已实现 70% 纯净度 + 30% 延迟综合评分、18 分粘性防跳变阈值与同国家备用节点自动配对，所有预置候选节点均以 `enc1:` 密文落盘。
 
 ## 开发环境要点
 

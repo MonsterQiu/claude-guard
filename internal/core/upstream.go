@@ -302,12 +302,36 @@ func ApplyPresetIfNeeded(selfExe string) (applied bool, preset PresetBundle) {
 			cfg.BackupUpstream.DialMode = DialAuto
 		}
 	}
+	if len(preset.UpstreamPool) > 0 {
+		pool := make([]UpstreamConfig, 0, len(preset.UpstreamPool))
+		for _, item := range preset.UpstreamPool {
+			unsealUpstreamInPlace(&item)
+			if !item.IsValid() {
+				continue
+			}
+			item.Bundled = true
+			if item.Protocol == "" {
+				item.Protocol = UpstreamProtoAuto
+			}
+			if item.DialMode == "" {
+				item.DialMode = DialAuto
+			}
+			pool = append(pool, item)
+		}
+		cfg.UpstreamPool = pool
+	}
 	cfg.AllowClaudeOnly = preset.AllowClaudeOnly
 	if preset.ExpiresAt != "" {
 		cfg.ExpiresAt = strings.TrimSpace(preset.ExpiresAt)
 	}
 	if preset.SubscriptionURL != "" {
 		cfg.SubscriptionURL = strings.TrimSpace(preset.SubscriptionURL)
+	}
+	if preset.UpdateURL != "" {
+		cfg.UpdateURL = strings.TrimSpace(preset.UpdateURL)
+	}
+	if preset.UpdatePublicKey != "" {
+		cfg.UpdatePublicKey = strings.TrimSpace(preset.UpdatePublicKey)
 	}
 	if preset.AutoEnable {
 		cfg.Enabled = true
@@ -372,6 +396,12 @@ func unmarshalPresetBundle(data []byte) (PresetBundle, bool) {
 	}
 	unsealUpstreamInPlace(&b.Upstream)
 	unsealUpstreamInPlace(&b.BackupUpstream)
+	for i := range b.UpstreamPool {
+		unsealUpstreamInPlace(&b.UpstreamPool[i])
+	}
+	if !b.Upstream.IsValid() && len(b.UpstreamPool) > 0 && b.UpstreamPool[0].IsValid() {
+		b.Upstream = b.UpstreamPool[0]
+	}
 	if !b.Upstream.IsValid() {
 		return PresetBundle{}, false
 	}
