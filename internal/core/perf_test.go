@@ -123,3 +123,56 @@ func BenchmarkUnsealUpstreamSecret(b *testing.B) {
 		}
 	}
 }
+
+// TestTrafficMetersInTwoProcessesAddUp checks that two meters saving to one
+// traffic.json, as the panel's relay and a terminal claude's own relay do,
+// add their counts instead of overwriting each other's.
+func TestTrafficMetersInTwoProcessesAddUp(t *testing.T) {
+	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	panel, terminal := NewTrafficMeter(), NewTrafficMeter()
+	panel.Stats() // both read the empty file before either saves
+	terminal.Stats()
+
+	panel.AddBytes(100)
+	panel.Flush()
+	terminal.AddBytes(5000)
+	terminal.RecordBlocked()
+	terminal.Flush()
+
+	if st := readTrafficFile(t); st.TotalBytes != 5100 || st.TodayBytes != 5100 || st.BlockedReqs != 1 {
+		t.Fatalf("traffic.json lost a process's counts: %+v, want 5100 bytes", st)
+	}
+	if st := panel.Stats(); st.TotalBytes != 5100 {
+		t.Fatalf("the panel must see the terminal's saved counts, got %d", st.TotalBytes)
+	}
+
+	panel.AddBytes(7)
+	panel.Flush()
+	if st := readTrafficFile(t); st.TotalBytes != 5107 {
+		t.Fatalf("a later save must build on the other process's, disk has %d", st.TotalBytes)
+	}
+}
+
+func TestClaudeFrozenMarkRoundTrip(t *testing.T) {
+	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	if _, ok := ClaudeFrozenMark(); ok {
+		t.Fatal("no freeze is on record at first")
+	}
+	MarkClaudeFrozen("代理断开急停")
+	if reason, ok := ClaudeFrozenMark(); !ok || reason != "代理断开急停" {
+		t.Fatalf("freeze not recorded: %q %v", reason, ok)
+	}
+	ClearClaudeFrozen()
+	if _, ok := ClaudeFrozenMark(); ok {
+		t.Fatal("thaw must clear the record")
+	}
+}
+
+func TestClaudeFrozenMarkDoesNotRecreateHome(t *testing.T) {
+	home := t.TempDir() + "/gone"
+	t.Setenv("CLAUDE_GUARD_HOME", home)
+	MarkClaudeFrozen("x")
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatal("recording a freeze after uninstall must not recreate ~/.claude-guard")
+	}
+}

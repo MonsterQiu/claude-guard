@@ -158,3 +158,33 @@ func LoadRelayState() (RelayState, bool) {
 func ClearRelayState() {
 	_ = os.Remove(RelayStatePath())
 }
+
+// FrozenStatePath is where the guard notes that it froze Claude Desktop, so
+// that a guard starting again after a crash or a forced quit knows Claude may
+// still be stopped: no one else would ever resume it.
+func FrozenStatePath() string {
+	return filepath.Join(HomeDir(), "frozen")
+}
+
+// MarkClaudeFrozen records why the guard froze Claude Desktop. It never
+// recreates ~/.claude-guard after "还原并卸载" removed it.
+func MarkClaudeFrozen(reason string) {
+	if st, err := os.Stat(HomeDir()); err != nil || !st.IsDir() {
+		return
+	}
+	_ = os.WriteFile(FrozenStatePath(), []byte(reason), 0o600)
+}
+
+// ClearClaudeFrozen records that Claude Desktop runs again.
+func ClearClaudeFrozen() {
+	_ = os.Remove(FrozenStatePath())
+}
+
+// ClaudeFrozenMark reports whether a freeze is on record, and its reason.
+func ClaudeFrozenMark() (reason string, ok bool) {
+	data, err := os.ReadFile(FrozenStatePath())
+	if err != nil {
+		return "", false
+	}
+	return string(data), true
+}

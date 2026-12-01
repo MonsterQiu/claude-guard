@@ -113,23 +113,34 @@ const trafficSaveInterval = 10 * time.Second
 // TrafficMeter provides thread-safe accounting and persistence for TrafficStats.
 //
 // Every read and write of every relayed connection counts into it, so the
-// counting is lock-free: atomics hold what was counted since the last
-// fold, and folding them into the stats (and writing the file) happens on
-// Stats, Flush and at most every trafficSaveInterval, never under a lock
-// the connections wait on.
+// counting is lock-free: atomics hold what was counted since the last fold,
+// and folding them in (and writing the file) happens on Stats, Flush and at
+// most every trafficSaveInterval, never under a lock connections wait on.
+//
+// Several processes may count into one traffic.json: the panel's relay, and
+// the relay a terminal claude starts for itself when the panel is not
+// running. So a meter keeps what it counted apart from what the file held
+// (delta and base), and saving adds its delta to the file as it is then
+// rather than overwriting the file with its own totals.
 type TrafficMeter struct {
 	pendingBytes   atomic.Int64
 	pendingAllowed atomic.Int64
 	pendingBlocked atomic.Int64
 	nextSave       atomic.Int64 // UnixNano when counting next saves
 
-	saveMu sync.Mutex // one writer of the file at a time
+	saveMu sync.Mutex // one writer of the file at a time in this process
 
 	mu         sync.Mutex // guards the fields below
 	customPath string
-	loadedPath string
-	stats      TrafficStats
-	dirty      bool
+	loadedPath string       // the file base was read from
+	base       TrafficStats // the file as last read or written
+	baseMod    time.Time    // its modification time and size then, to notice
+	baseSize   int64        // another process's save
+	delta      trafficDelta // counted here and not yet saved
+}
+
+type trafficDelta struct {
+	bytes, allowed, blocked int64
 }
 
 var defaultTrafficMeter = NewTrafficMeter()
@@ -155,39 +166,47 @@ func todayDateString() string {
 	return time.Now().Format("2006-01-02")
 }
 
-func (m *TrafficMeter) ensureLoadedLocked(today string) {
-	p := m.targetPath()
-	if m.loadedPath != p {
-		m.stats = TrafficStats{}
-		m.dirty = false
-		if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
-			_ = json.Unmarshal(data, &m.stats)
-		}
-		m.loadedPath = p
-	}
-	if m.stats.Date != today {
-		m.stats.Date = today
-		m.stats.TodayBytes = 0
-		m.dirty = true
-	}
+// foldLocked moves what was counted since the last fold into m.delta.
+func (m *TrafficMeter) foldLocked() {
+	m.delta.bytes += m.pendingBytes.Swap(0)
+	m.delta.allowed += m.pendingAllowed.Swap(0)
+	m.delta.blocked += m.pendingBlocked.Swap(0)
 }
 
-// foldLocked moves what was counted since the last fold into m.stats.
-func (m *TrafficMeter) foldLocked() {
-	m.ensureLoadedLocked(todayDateString())
-	if n := m.pendingBytes.Swap(0); n != 0 {
-		m.stats.TodayBytes += n
-		m.stats.TotalBytes += n
-		m.dirty = true
+// syncBaseLocked reads traffic.json again when it changed since this meter
+// last read or wrote it, as when another process saved its counts. A missing
+// file counts as empty, as after "还原并卸载".
+func (m *TrafficMeter) syncBaseLocked() {
+	p := m.targetPath()
+	st, err := os.Stat(p)
+	if err != nil {
+		m.base, m.loadedPath, m.baseMod, m.baseSize = TrafficStats{}, p, time.Time{}, 0
+		return
 	}
-	if n := m.pendingAllowed.Swap(0); n != 0 {
-		m.stats.AllowedReqs += n
-		m.dirty = true
+	if m.loadedPath == p && st.ModTime().Equal(m.baseMod) && st.Size() == m.baseSize {
+		return
 	}
-	if n := m.pendingBlocked.Swap(0); n != 0 {
-		m.stats.BlockedReqs += n
-		m.dirty = true
+	var base TrafficStats
+	if data, err := os.ReadFile(p); err == nil && len(data) > 0 && json.Unmarshal(data, &base) == nil {
+		m.base = base
+	} else if m.loadedPath != p {
+		m.base = TrafficStats{}
 	}
+	m.loadedPath, m.baseMod, m.baseSize = p, st.ModTime(), st.Size()
+}
+
+// viewLocked returns the file's counts with this meter's unsaved ones added,
+// starting today's count afresh on a new day.
+func (m *TrafficMeter) viewLocked() TrafficStats {
+	s := m.base
+	if today := todayDateString(); s.Date != today {
+		s.Date, s.TodayBytes = today, 0
+	}
+	s.TodayBytes += m.delta.bytes
+	s.TotalBytes += m.delta.bytes
+	s.AllowedReqs += m.delta.allowed
+	s.BlockedReqs += m.delta.blocked
+	return s
 }
 
 // writeTrafficFile saves stats to path atomically, and reports whether it did.
@@ -200,11 +219,15 @@ func writeTrafficFile(path string, stats TrafficStats) bool {
 	if err != nil {
 		return false
 	}
-	tmp := path + ".tmp"
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
 	if os.WriteFile(tmp, data, 0o600) != nil {
 		return false
 	}
-	return os.Rename(tmp, path) == nil
+	if os.Rename(tmp, path) != nil {
+		_ = os.Remove(tmp)
+		return false
+	}
+	return true
 }
 
 // maybeSave flushes when trafficSaveInterval has passed since counting last did.
@@ -238,32 +261,45 @@ func (m *TrafficMeter) RecordBlocked() {
 	m.maybeSave()
 }
 
-// Flush persists any pending traffic counters to disk if HomeDir() exists.
+// Flush adds this meter's unsaved counts to traffic.json as it is now, if
+// HomeDir() exists. Another process saving in the same few milliseconds can
+// still lose its latest counts to this write; nothing is lost otherwise.
 func (m *TrafficMeter) Flush() {
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
+
 	m.mu.Lock()
 	m.foldLocked()
-	if !m.dirty {
+	m.syncBaseLocked()
+	merged, saving, path := m.viewLocked(), m.delta, m.targetPath()
+	if saving == (trafficDelta{}) && merged.Date == m.base.Date {
 		m.mu.Unlock()
 		return
 	}
-	stats, path := m.stats, m.targetPath()
-	m.dirty = false
 	m.mu.Unlock()
-	if !writeTrafficFile(path, stats) {
-		m.mu.Lock()
-		m.dirty = true
-		m.mu.Unlock()
+
+	if !writeTrafficFile(path, merged) {
+		return
 	}
+	m.mu.Lock()
+	m.delta.bytes -= saving.bytes
+	m.delta.allowed -= saving.allowed
+	m.delta.blocked -= saving.blocked
+	m.base, m.loadedPath = merged, path
+	if st, err := os.Stat(path); err == nil {
+		m.baseMod, m.baseSize = st.ModTime(), st.Size()
+	}
+	m.mu.Unlock()
 }
 
-// Stats returns a snapshot of current traffic counters with automatic daily rollover.
+// Stats returns the counts of every process sharing traffic.json, this
+// meter's unsaved ones included, with automatic daily rollover.
 func (m *TrafficMeter) Stats() TrafficStats {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.foldLocked()
-	return m.stats
+	m.syncBaseLocked()
+	return m.viewLocked()
 }
 
 // LoadTrafficStats returns the latest TrafficStats from DefaultTrafficMeter().

@@ -229,12 +229,29 @@ func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 	}
 
 	proto := DetectProxyProtocol(port)
-	info := probeExit(ctx, port, proto)
+	info := probeExit(ctx, port, proto, true)
 	info.Protocol = proto
 	return info
 }
 
-func probeExit(ctx context.Context, port int, proto ProxyProtocol) ExitInfo {
+// ProbeExitCountryViaProxy is ProbeExitViaProxy without the ipinfo.io lookup:
+// it reads the exit IP and country from Cloudflare's trace alone, which has
+// no rate limit, for the watchdog's frequent checks of where Claude exits.
+// Its timezone is the country's default and it carries no ASN.
+func ProbeExitCountryViaProxy(ctx context.Context, port int) ExitInfo {
+	if !IsLocalPortOpen(port, 300*time.Millisecond) {
+		return ExitInfo{
+			Reachable: false,
+			Message:   "未检测到本地代理监听端口",
+		}
+	}
+	proto := DetectProxyProtocol(port)
+	info := probeExit(ctx, port, proto, false)
+	info.Protocol = proto
+	return info
+}
+
+func probeExit(ctx context.Context, port int, proto ProxyProtocol, details bool) ExitInfo {
 	proxyURL, err := url.Parse(ProxyURL(port, proto))
 	if err != nil {
 		return ExitInfo{Reachable: false, Message: "代理端口格式无效"}
@@ -257,7 +274,7 @@ func probeExit(ctx context.Context, port int, proto ProxyProtocol) ExitInfo {
 	// 1. Try ipinfo.io/json first to capture exact city-level IANA timezone and ASN org
 	ipinfoCtx, cancelIpinfo := context.WithTimeout(ctx, 2800*time.Millisecond)
 	req, err := http.NewRequestWithContext(ipinfoCtx, http.MethodGet, "https://ipinfo.io/json", nil)
-	if err == nil {
+	if err == nil && details {
 		req.Header.Set("User-Agent", "curl/8.7.1")
 		if resp, err := client.Do(req); err == nil {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
