@@ -48,3 +48,7 @@ func (linuxStub) TestDirectLeakBlocked(context.Context, int) (core.LeakCheck, st
 func (linuxStub) TestIPv6LeakBlocked(context.Context) (core.LeakCheck, string) {
 	return core.LeakCheck(0), ""
 }
+func (linuxStub) ElevationAvailable() bool                     { return false }
+func (linuxStub) StartElevatedFirewall(string, []string) error { return nil }
+
+func RunWFPHolder([]string) int { return 1 }

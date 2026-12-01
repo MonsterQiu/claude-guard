@@ -36,6 +36,12 @@ type Adapter interface {
 	WatchNetworkChanges(ctx context.Context, ch chan<- struct{})
 	TestDirectLeakBlocked(ctx context.Context, proxyPort int) (check core.LeakCheck, detail string)
 	TestIPv6LeakBlocked(ctx context.Context) (check core.LeakCheck, detail string)
+	// ElevationAvailable reports whether the kernel filters need
+	// administrator rights the guard lacks (Windows without elevation), and
+	// StartElevatedFirewall asks for them once for a helper that holds the
+	// filters while the guard runs.
+	ElevationAvailable() bool
+	StartElevatedFirewall(selfExe string, claudePaths []string) error
 }
 
 // NotifyFunc delivers OS desktop notifications when emergency freeze/resume or bare-launch takeover triggers.
@@ -680,6 +686,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		ClaudeAppInstalled:   appPath != "",
 		ClaudeAppRunning:     appRunning,
 		ClaudeAppFrozen:      frozen,
+		ElevationAvailable:   cfg.Enabled && c.adapter.ElevationAvailable(),
 		LastEventSummary:     lastEvSummary,
 		EventCount:           len(events),
 		UpdatedAt:            time.Now().Format("15:04:05"),
@@ -1107,7 +1114,8 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 	return c.adapter.ExecProtectedClaudeCLI(targetBin, args, port, effectiveTZ, cfg.LocaleAlign, keepAliveRelay)
 }
 
-func (c *Controller) applyKernelFirewall(port int) {
+// claudePaths lists the Claude executables the kernel filters cover.
+func (c *Controller) claudePaths() []string {
 	var paths []string
 	if cli := c.adapter.FindRealClaudeCLI(core.BinDir()); cli != "" {
 		paths = append(paths, cli)
@@ -1115,7 +1123,28 @@ func (c *Controller) applyKernelFirewall(port int) {
 	if app := c.adapter.FindClaudeDesktopApp(); app != "" {
 		paths = append(paths, app)
 	}
-	locked := c.adapter.EnableKernelFirewall(paths, port)
+	return paths
+}
+
+// EnableElevatedFirewall asks Windows once for administrator rights, for a
+// helper that holds the WFP kernel filters while the guard runs; the guard
+// and Claude keep running without them. Protection must be on.
+func (c *Controller) EnableElevatedFirewall(ctx context.Context) (core.StatusSnapshot, error) {
+	cfg := core.LoadConfig()
+	if !cfg.Enabled {
+		return c.RefreshStatus(ctx), fmt.Errorf("请先开启防直连保护")
+	}
+	if err := c.adapter.StartElevatedFirewall(c.selfExe, c.claudePaths()); err != nil {
+		return c.RefreshStatus(ctx), err
+	}
+	port, _ := c.resolveActiveChannelPort(cfg)
+	c.applyKernelFirewall(port)
+	core.AppendEvent("info", "已启用内核级拦截", "管理员助手进程已挂载 WFP 规则，Claude 仍以普通权限运行")
+	return c.RefreshStatus(ctx), nil
+}
+
+func (c *Controller) applyKernelFirewall(port int) {
+	locked := c.adapter.EnableKernelFirewall(c.claudePaths(), port)
 	c.mu.Lock()
 	c.wfpLocked = locked
 	c.mu.Unlock()

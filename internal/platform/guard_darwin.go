@@ -327,6 +327,16 @@ func (d *darwinAdapter) EnableKernelFirewall(_ []string, _ int) bool {
 
 func (d *darwinAdapter) DisableKernelFirewall() {}
 
+// ElevationAvailable is false: the Seatbelt sandbox needs no administrator rights.
+func (d *darwinAdapter) ElevationAvailable() bool { return false }
+
+func (d *darwinAdapter) StartElevatedFirewall(string, []string) error {
+	return errors.New("macOS 不需要管理员权限")
+}
+
+// RunWFPHolder is Windows' elevated filter helper; macOS has none.
+func RunWFPHolder([]string) int { return 1 }
+
 func (d *darwinAdapter) IDEWrapperPath() string {
 	return filepath.Join(core.BinDir(), "claude-ide-wrapper")
 }

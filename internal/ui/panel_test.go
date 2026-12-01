@@ -38,6 +38,7 @@ func TestRenderEveryPage(t *testing.T) {
 	frozen.ClaudeAppFrozen = true
 	socks := on
 	socks.ProxyProtocol = "socks5"
+	socks.ElevationAvailable = true // the Windows elevation row
 	upstream := on
 	upstream.ChannelMode = core.ChannelUpstream
 	upstream.UpstreamConfigured = true

@@ -505,6 +505,15 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 				b.Tooltip(d.snap.KernelLockMode)
 			}
 		})
+		if d.snap.ElevationAvailable {
+			rowSeparator(c, p)
+			row(c, p, "内核级拦截", func() {
+				if button(c, p, buttonPlain, LockSVG, "以管理员身份启用", d.busy).
+					Tooltip("Windows 会请求一次管理员授权，Claude 仍以普通权限运行").Clicked() {
+					d.triggerElevate()
+				}
+			})
+		}
 		rowSeparator(c, p)
 		row(c, p, "开机自动启动", func() {
 			if toggleSwitch(c, p, &d.autoStartOn, "开机自动启动", d.busy).Changed() {

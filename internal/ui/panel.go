@@ -1641,6 +1641,30 @@ func (d *DesktopUI) triggerPolicyToggle(key string, enabled bool) {
 	}()
 }
 
+// triggerElevate asks Windows for administrator rights once, for the helper
+// that holds the WFP kernel filters; the UAC prompt waits for the user.
+func (d *DesktopUI) triggerElevate() {
+	if d.busy {
+		return
+	}
+	d.busy = true
+	d.progress("正在请求管理员授权…")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute) // includes the UAC prompt
+		defer cancel()
+		snap, err := d.ctrl.EnableElevatedFirewall(ctx)
+		d.dispatchUI(func() {
+			d.busy = false
+			d.applySnapshot(snap)
+			if err != nil {
+				d.report(toneBad, "内核级拦截未启用："+err.Error())
+			} else {
+				d.report(toneGood, "已启用内核级拦截")
+			}
+		})
+	}()
+}
+
 func (d *DesktopUI) triggerRefresh() {
 	if d.busy {
 		return

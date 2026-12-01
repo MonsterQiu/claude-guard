@@ -35,6 +35,8 @@ func main() {
 		case "__wrap":
 			ctrl := platform.NewController(selfExe, nil)
 			os.Exit(ctrl.RunIDEWrapper(rest))
+		case "__wfp-hold":
+			os.Exit(platform.RunWFPHolder(rest))
 		case "__leakprobe":
 			if len(rest) > 0 && rest[0] == "-6" {
 				os.Exit(core.RunLeakProbeV6())
@@ -532,6 +534,10 @@ func renderPreviewFiles(outDir string) int {
 	snapOff.Enabled = false
 	snapOff.AutoPort = false
 
+	snapElevate := snapOn
+	snapElevate.Platform = "windows"
+	snapElevate.ElevationAvailable = true
+
 	snapBlocked := snapLocal
 	snapBlocked.ProxyPortOpen = false
 	snapBlocked.ExitReachable = false
@@ -624,6 +630,7 @@ func renderPreviewFiles(outDir string) int {
 		{"profiles_modal", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, OpenProfileModal: true, Events: events}},
 		{"profiles_dark", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, Dark: true, Events: events}},
 		{"guard", uiapp.Preview{Snap: snapOn, Page: "guard", Events: events}},
+		{"guard_windows_elevate", uiapp.Preview{Snap: snapElevate, Page: "guard", Events: events}},
 		{"diagnostics", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Feedback: okMsg, Tone: 1, Test: test, Events: events}},
 		{"diagnostics_dark", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Test: test, Events: events, Dark: true}},
 		{"diagnostics_unverified", uiapp.Preview{Snap: snapLocal, Page: "diagnostics", Test: unverified, Events: events,

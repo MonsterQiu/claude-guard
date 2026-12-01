@@ -257,6 +257,7 @@ type StatusSnapshot struct {
 	ClaudeAppInstalled   bool     `json:"claudeAppInstalled"`
 	ClaudeAppRunning     bool     `json:"claudeAppRunning"`
 	ClaudeAppFrozen      bool     `json:"claudeAppFrozen"`
+	ElevationAvailable   bool     `json:"elevationAvailable,omitempty"` // kernel filters need administrator rights (Windows)
 	LastEventSummary     string   `json:"lastEventSummary,omitempty"`
 	EventCount           int      `json:"eventCount"`
 	UpdatedAt            string   `json:"updatedAt"`
