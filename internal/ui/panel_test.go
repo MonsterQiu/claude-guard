@@ -61,6 +61,14 @@ func TestRenderEveryPage(t *testing.T) {
 	expired.ExpiryStatus = core.ExpiryStatusExpired
 	expired.UsingBackupIP = true
 
+	// The page header's update button: downloading, then ready.
+	downloading := upstream
+	downloading.UpdateBusy, downloading.UpdateStatus = true, "正在下载 v1.5.0…"
+	ready := upstream
+	ready.UpdateAvailableVersion, ready.UpdateReadyVersion = "", "1.5.0"
+	ready.UpdateNotes = "· 修复：FlClash 连不上节点时自动改走直连"
+	ready.UpdateStatus = "已下载并通过签名校验，重启后生效"
+
 	sampleProfiles := []core.AccountProfile{
 		{
 			ID:           "prof-main01",
@@ -131,7 +139,7 @@ func TestRenderEveryPage(t *testing.T) {
 		}
 	}
 	for _, page := range []string{pageOverview, pageNetwork, pageProfiles, pageGuard, pageDiag, pageSystem} {
-		for _, snap := range []core.StatusSnapshot{on, off, blocked, frozen, socks, upstream, expired} {
+		for _, snap := range []core.StatusSnapshot{on, off, blocked, frozen, socks, upstream, expired, downloading, ready} {
 			for _, dark := range []bool{false, true} {
 				render(Preview{Snap: snap, Page: page, Dark: dark, Profiles: sampleProfiles})
 			}
@@ -168,6 +176,7 @@ func TestRenderEveryPage(t *testing.T) {
 		for _, page := range []string{pageOverview, pageNetwork, pageProfiles, pageGuard, pageDiag, pageSystem} {
 			renderMin(Preview{Snap: upstream, Page: page, Dark: dark, Profiles: sampleProfiles})
 			renderMin(Preview{Snap: socks, Page: page, Dark: dark, Profiles: sampleProfiles})
+			renderMin(Preview{Snap: ready, Page: page, Dark: dark, Profiles: sampleProfiles})
 		}
 		renderMin(Preview{
 			Snap:              upstream,
@@ -179,6 +188,40 @@ func TestRenderEveryPage(t *testing.T) {
 			PoolDraftLines:    "us-west-1.isp.example:10002 # 美西1\nus-west-2.isp.example:10002 # 美西2",
 		})
 		renderMin(Preview{Snap: upstream, Page: pageProfiles, Dark: dark, Profiles: sampleProfiles, OpenProfileModal: true})
+	}
+}
+
+// A newer release shows in the page header (headerUpdateButton); the System
+// page's line names it, since the header acts on it.
+func TestUpdateButtonAndSummary(t *testing.T) {
+	cases := []struct {
+		name       string
+		snap       core.StatusSnapshot
+		label      string
+		actionable bool
+		summary    string
+	}{
+		{"none", core.StatusSnapshot{UpdateStatus: "已是最新版本（12-02 09:30 检查）"},
+			"", false, "已是最新版本（12-02 09:30 检查）"},
+		{"available", core.StatusSnapshot{UpdateAvailableVersion: "1.5.0", UpdateStatus: "已通过签名校验（12-02 09:30 检查）"},
+			"更新到 v1.5.0", true, "新版本 v1.5.0 · 已通过签名校验（12-02 09:30 检查）"},
+		{"downloading", core.StatusSnapshot{UpdateAvailableVersion: "1.5.0", UpdateBusy: true, UpdateStatus: "正在下载 v1.5.0…"},
+			"正在下载 v1.5.0…", false, "正在下载 v1.5.0…"},
+		{"checking", core.StatusSnapshot{UpdateAvailableVersion: "1.5.0", UpdateBusy: true, UpdateStatus: "正在检查更新…"},
+			"正在检查更新…", false, "新版本 v1.5.0 · 正在检查更新…"},
+		{"download failed", core.StatusSnapshot{UpdateAvailableVersion: "1.5.0", UpdateStatus: "更新下载失败：timeout"},
+			"更新到 v1.5.0", true, "新版本 v1.5.0 · 更新下载失败：timeout"},
+		{"ready", core.StatusSnapshot{UpdateReadyVersion: "1.5.0", UpdateStatus: "已下载并通过签名校验，重启后生效"},
+			"重启并更新 v1.5.0", true, "新版本 v1.5.0 · 已下载并通过签名校验，重启后生效"},
+	}
+	for _, tc := range cases {
+		d := &DesktopUI{snap: tc.snap}
+		if label, actionable := d.updateButtonLabel(); label != tc.label || actionable != tc.actionable {
+			t.Errorf("%s: button %q actionable=%v, want %q actionable=%v", tc.name, label, actionable, tc.label, tc.actionable)
+		}
+		if got := d.updateSummary(); got != tc.summary {
+			t.Errorf("%s: summary %q, want %q", tc.name, got, tc.summary)
+		}
 	}
 }
 

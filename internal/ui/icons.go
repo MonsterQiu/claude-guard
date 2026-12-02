@@ -48,6 +48,7 @@ var (
 	CopySVG     = glyph(`<rect x="8.5" y="8.5" width="11.5" height="11.5"/><path d="M15.5 8.5V4H4v11.5h4.5"/>`)
 	PlaySVG     = glyph(`<path d="M7 4.5v15L19 12z"/>`)
 	DownloadSVG = glyph(`<path d="M12 3.5v11.5"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4 17.5v3h16v-3"/>`)
+	UpgradeSVG  = glyph(`<circle cx="12" cy="12" r="9"/><path d="M12 16.5V8"/><path d="m8.5 11.5 3.5-3.5 3.5 3.5"/>`)
 	LaunchSVG   = glyph(`<path d="M13.5 3.5h7v7"/><path d="M20.5 3.5 11 13"/><path d="M18 14v6.5H3.5V6H10"/>`)
 	TrashSVG    = glyph(`<path d="M4 6.5h16"/><path d="M9.5 6.5v-3h5v3"/><path d="M6 6.5l1 14h10l1-14"/><path d="M10 10.5v6M14 10.5v6"/>`)
 	PowerSVG    = KillSVG
