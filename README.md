@@ -1,16 +1,16 @@
 # Claude Guard Desktop (`Go + MyGo`)
 
-仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude` 及 VS Code / Cursor / Windsurf 内置 Claude Code 插件）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.4.3`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
+仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude` 及 VS Code / Cursor / Windsurf 内置 Claude Code 插件）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.4.5`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
 基于 `Go 1.27 + egoist/mygo` 原生 GPU 视图与系统托盘构建（`CGO_ENABLED=0`，无 WebView 进程；后台守护由系统网络事件驱动，不修改系统全局代理或路由，与本机代理工具零冲突）。
 
 ---
 
-## 一、核心能力（v1.4.3）
+## 一、核心能力（v1.4.5）
 
 1. **双通道零冲突架构 + 多节点池测速择优与同国容灾**
    - **专属静态 IP 模式**：支持粘贴 `gate.isp.example:10002:<账号>:<密码>` 等格式静态住宅/ISP 节点或 `cg1://` 加密激活码，由本地隔离回环中转（`127.0.0.1:17890+`）单独供给 Claude，不改系统代理、不开虚拟网卡。
    - **多节点池自动择优与主备故障切换**：支持导入多个候选静态 IP 或 `cg1://` 激活码，按 **70% IP 纯净度 + 30% 延迟** 并发测速评分，采用防关联粘性切换策略（当前节点健康时仅当候选节点高出 18 分以上才切换），并自动配对同国家合规节点作为备用容灾。
-   - **智能防冲突拨号**：本机运行 Clash / Shadowrocket / v2rayN 时可自动借道前置穿墙并从专属美/日纯净静态 IP 落地；无本地代理时自动直连上游专线；亦支持直接复用本地代理端口（识别 HTTP / SOCKS5 / Mixed 协议与默认路由 TUN）。
+   - **智能防冲突拨号**：本机运行 Clash / Shadowrocket / v2rayN 时可自动借道前置穿墙并从专属美/日纯净静态 IP 落地；借道连不上节点时（如 FlClash / Clash 当前线路到不了该节点）自动改走直连，5 分钟后再优先试借道；无本地代理时自动直连上游专线；亦支持直接复用本地代理端口（识别 HTTP / SOCKS5 / Mixed 协议与默认路由 TUN）。
 2. **Claude 专属域名锁、凭证密文保护与 Ed25519 签名更新**
    - **Claude 域名白名单锁（防跑流量）**：启用后本地中转仅放行 `claude.ai`、`anthropic.com`、登录鉴权与连通探测等 Claude 生态必需域名，拦截无关流量，并持久化统计今日流量、累计流量与拦截请求数。
    - **`cg1://` 加密激活码与全量落盘密文**：支持 `AES-256-GCM` 加密的 `cg1://` 激活码（含主备与候选节点池）签发与导入；所有预置节点在 `config.json` 与 `preset.json` 中均以 `enc1:` 密文存储（`sealedSecret`），界面不回显真实上游主机与密码。
@@ -25,7 +25,7 @@
 
 ## 二、界面结构
 
-控制面板采用「侧边导航 + 页面」结构，操作进度与结果以底部浮动提示显示，几秒后自动消失（`⌘1`–`⌘6` / `Ctrl+1`–`Ctrl+6` 切换页面，`⌘R` 刷新，快捷键在导航项的悬停提示里）：
+控制面板采用「侧边导航 + 页面」结构，操作进度与结果以底部浮动提示显示，几秒后自动消失（`⌘1`–`⌘6` / `Ctrl+1`–`Ctrl+6` 切换页面，`⌘R` 刷新，快捷键在导航项的悬停提示里；有新版本时，页面右上角刷新按钮旁会出现「更新到 vX」，下载好后变为「重启并更新 vX」）：
 
 | 页面 | 内容 |
 | --- | --- |
@@ -34,7 +34,7 @@
 | 分身 (`⌘3`) | 多账号独立 Claude 桌面端分身列表、新建 / 编辑 / 删除（删除前确认）、一键启动 |
 | 防护 (`⌘4`) | 防护总开关、急停守护与开机自启、Windows 管理员启用 WFP 内核拦截与开机免弹窗计划任务、终端 claude 快速启动与编辑器插件、桌面端直接打开接管 |
 | 诊断 (`⌘5`) | 五项自检清单（通过项只显示结论，异常项附原因）、自检历史（最近 7 次的通过项、延迟与纯净度）、复制脱敏诊断单、事件日志 |
-| 系统 (`⌘6`) | 软件更新（当前版本、最近一次检查结果、更新内容、自动更新开关、重启并更新、更新源地址）、关于、受限地区清单、还原卸载与退出 |
+| 系统 (`⌘6`) | 软件更新（当前版本与最近一次检查结果、检查更新、自动更新开关；开发版另有更新源地址）、关于、受限地区清单、还原卸载与退出 |
 
 界面中文使用系统自带的界面字体（macOS 苹方 PingFang SC、Windows 微软雅黑 Microsoft YaHei UI），与主流软件一致、不占安装包体积；英文、数字与西文标点使用内置的圆体 **Guard Rounded**（有爱圆体 CN 的西文子集，三档字重合计约 75 KB，SIL OFL 1.1，许可见 `internal/ui/fonts/OFL.txt`），端口、IP 与时间为等宽数字。字体仅在打开控制面板时注册，终端 `claude` 包装器不受影响；重新生成见 `scripts/build-ui-font.py`（需 `pip install fonttools`）。
 
@@ -72,9 +72,10 @@ chmod +x ./scripts/bundle-ip.sh
   --expires 2026-12-31
 ./dist/claude-guard-darwin-arm64 import-token "cg1://..."
 
-# 5. 自动更新：生成 Ed25519 更新密钥（一次性），之后推送 v* tag 由 GitHub Actions 自动构建、签名并发布
+# 5. 自动更新：生成 Ed25519 更新密钥（一次性）；之后把版本号改动合并到 main，CI 通过后自动打 tag、构建、签名并发布
+#    （改 mygo.json 与 internal/core/types.go 的版本号，更新内容写在 docs/releases/v<版本号>.md）
 go run ./cmd/claude-guard gen-update-key
-git tag -a v1.4.3 -m "更新说明" && git push origin v1.4.3
+git tag -a v1.4.6 -F docs/releases/v1.4.6.md && git push origin v1.4.6   # 也可手动打 tag 发版
 # 本地构建时内置更新源：UPDATE_MANIFEST_URL=... UPDATE_PUBLIC_KEY=... ./scripts/package.sh
 # 完整步骤（发布位置、仓库变量与密钥、老版本过渡）见 docs/UPDATES.md
 ```

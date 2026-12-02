@@ -1182,10 +1182,6 @@ func (d *DesktopUI) navAlert(id string) tone {
 		case !d.lastTest.DirectVerified:
 			return toneWarn
 		}
-	case pageSystem:
-		if d.snap.UpdateAvailableVersion != "" || d.snap.UpdateReadyVersion != "" {
-			return toneGood
-		}
 	}
 	return toneNeutral
 }
@@ -1215,6 +1211,50 @@ func (d *DesktopUI) sidebarStatus(c *ui.Context, p palette) {
 	}
 }
 
+// updateButtonLabel is what the header's update button says, and whether a
+// click acts: restart into a release that is ready, or download one that is
+// available. The label is "" while there is no newer release.
+func (d *DesktopUI) updateButtonLabel() (label string, actionable bool) {
+	s := d.snap
+	ver := s.UpdateAvailableVersion
+	switch {
+	case s.UpdateReadyVersion != "":
+		return "重启并更新 v" + s.UpdateReadyVersion, true
+	case ver == "":
+		return "", false
+	case s.UpdateBusy && strings.HasPrefix(s.UpdateStatus, "正在下载"):
+		return "正在下载 v" + ver + "…", false
+	case s.UpdateBusy:
+		return "正在检查更新…", false
+	default:
+		return "更新到 v" + ver, true
+	}
+}
+
+// headerUpdateButton shows a newer release in the page header, beside the
+// refresh button, and acts on it. Nothing shows while there is none.
+func (d *DesktopUI) headerUpdateButton(c *ui.Context, p palette) {
+	label, actionable := d.updateButtonLabel()
+	if label == "" {
+		return
+	}
+	tip := d.snap.UpdateStatus
+	if notes := strings.TrimSpace(d.snap.UpdateNotes); notes != "" {
+		tip = "更新内容\n" + notes
+	}
+	b := pillButton(c, p, toneGood, UpgradeSVG, label, !actionable || d.busy)
+	if tip != "" {
+		b.Tooltip(tip)
+	}
+	if actionable && b.Clicked() {
+		if d.snap.UpdateReadyVersion != "" {
+			d.triggerRestartToUpdate()
+		} else {
+			d.triggerApplyUpdate()
+		}
+	}
+}
+
 func (d *DesktopUI) pageHeader(c *ui.Context, p palette) {
 	e := d.currentEntry()
 	h := ui.Row(c).MinHeight(68).Padding(20, 28, 12, 28).AlignItems(ui.Center).Gap(10)
@@ -1223,6 +1263,7 @@ func (d *DesktopUI) pageHeader(c *ui.Context, p palette) {
 	}
 	h.Children(func() {
 		ui.Text(c, e.title).FontSize(textTitle).FontWeight(bold).TextColor(p.label).SingleLine().Grow(1)
+		d.headerUpdateButton(c, p)
 		switch d.page {
 		case pageOverview, pageNetwork:
 			if iconButton(c, p, RefreshSVG, "刷新 ("+modKey()+"R)", false, d.busy).Clicked() {

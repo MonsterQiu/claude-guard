@@ -102,6 +102,27 @@ func badge(c *ui.Context, p palette, tn tone, text string) ui.Element {
 	return b
 }
 
+// pillButton is a badge that can be clicked: a notice that is also its own
+// action, such as an update ready to install.
+func pillButton(c *ui.Context, p palette, tn tone, icon *ui.SVG, label string, disabled bool) ui.Element {
+	base, fg := p.tint(tn)
+	b := ui.ButtonBase(c).Label(label).MinHeight(32).Padding(5, 12, 5, 10).Gap(6).Radius(999).
+		AlignItems(ui.Center).Disabled(disabled).Cursor(ui.CursorPointer).Shrink(0)
+	alpha := float32(0.12)
+	if !disabled && b.Pressed() {
+		alpha = 0.24
+	} else if !disabled && b.Hovered() {
+		alpha = 0.18
+	}
+	b.Background(base.Alpha(alpha)).Transition(ui.ElementTransition{Colors: true, Duration: 120 * time.Millisecond})
+	pressPose(b, disabled)
+	b.Children(func() {
+		ui.Icon(c, icon).FontSize(15).TextColor(fg)
+		ui.Text(c, label).FontSize(13).FontWeight(medium).TextColor(fg).SingleLine()
+	})
+	return b
+}
+
 // glyphTile is a square tile holding a glyph. With a tint it is lit with a
 // gradient (the hero state); otherwise neutral.
 func glyphTile(c *ui.Context, p palette, key string, icon *ui.SVG, tint *ui.Color, size, radius, glyphSize float32) {

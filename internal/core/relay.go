@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -33,6 +34,27 @@ const (
 	// trusted for less, so a proxy app the user just started is soon used.
 	chainPortTTL   = 10 * time.Second
 	noChainPortTTL = 3 * time.Second
+
+	// DialAuto with a local proxy open has two routes to a node: through the
+	// proxy, then direct. Clash / mihomo (FlClash, Clash Verge) answers the
+	// tunnel request before it has reached the node, so a route that cannot
+	// get there shows up only as a handshake that fails or hangs. The route
+	// through the proxy gets this long before the direct route is tried. It
+	// runs detached from the caller, so it still finds out whether the route
+	// works when the caller gives up first: the exit probes give each request
+	// 2.5–3.5 s.
+	autoChainAttemptTimeout = 5 * time.Second
+
+	// After the route through the local proxy fails to reach a node, DialAuto
+	// tries the direct route first for this long, then the proxy first again.
+	autoChainRetryInterval = 5 * time.Minute
+)
+
+// The proxy turned the account down: HTTP 407, or a SOCKS5 username/password
+// reject (RFC 1929).
+var (
+	errHTTPProxyAuth   = errors.New("专属 IP 账号或密码认证失败 (407)")
+	errSOCKS5ProxyAuth = errors.New("专属 IP SOCKS5 账号或密码验证失败")
 )
 
 // RelayOption configures optional policies on RelayServer.
@@ -81,8 +103,17 @@ type RelayServer struct {
 	lastChainPort        atomic.Int32
 	activeTunnels        atomic.Int32 // requests and tunnels in flight; lets tests wait for teardown
 
+	// DialAuto: when the route through the local proxy last failed to reach the
+	// primary / backup node; zero once it works again.
+	chainFailedAt       time.Time
+	backupChainFailedAt time.Time
+
 	lookupIPFn   func(ctx context.Context, host string) ([]net.IPAddr, error)
 	dialDirectFn func(ctx context.Context, addr string) (net.Conn, error)
+
+	// Tests shorten these; zero means autoChainAttemptTimeout / autoChainRetryInterval.
+	chainAttemptTimeout time.Duration
+	chainRetryInterval  time.Duration
 
 	chainMu   sync.Mutex // held while looking, so concurrent dials share one look
 	chainPort int
@@ -157,6 +188,7 @@ func (r *RelayServer) UpdateUpstream(u UpstreamConfig) {
 	r.mu.Lock()
 	if r.upstream.Key() != u.Key() {
 		r.detectedProto = ""
+		r.chainFailedAt = time.Time{}
 		r.primaryFailures = 0
 		r.usingBackup = false
 		r.backupSince = time.Time{}
@@ -171,6 +203,7 @@ func (r *RelayServer) SetBackupUpstream(u UpstreamConfig) {
 	r.mu.Lock()
 	if r.backup.Key() != u.Key() {
 		r.backupDetectedProto = ""
+		r.backupChainFailedAt = time.Time{}
 	}
 	r.backup = u
 	if !u.IsValid() {
@@ -509,7 +542,164 @@ func (r *RelayServer) DialUpstream(ctx context.Context, _ string, addr string) (
 	return r.dialUpstreamTarget(ctx, addr)
 }
 
+// dialSingleNode connects to node u, trying each of its routes in turn (see nodeRoutes).
 func (r *RelayServer) dialSingleNode(ctx context.Context, u UpstreamConfig, isBackup bool, selfPort int, targetAddr string) (net.Conn, error) {
+	routes, err := r.nodeRoutes(u, isBackup, selfPort)
+	if err != nil {
+		r.lastChainPort.Store(0)
+		return nil, err
+	}
+	chainPort := 0
+	for _, route := range routes {
+		chainPort = max(chainPort, route)
+	}
+
+	var chainErr, directErr error
+	for i, route := range routes {
+		if ctx.Err() != nil {
+			break
+		}
+		var conn net.Conn
+		var err error
+		if route > 0 && i < len(routes)-1 {
+			conn, err = r.dialChainFirst(ctx, u, isBackup, route, targetAddr)
+		} else {
+			conn, err = r.dialNodeVia(ctx, u, isBackup, route, targetAddr)
+			if route > 0 && len(routes) > 1 && (err == nil || ctx.Err() == nil) {
+				r.noteChainRoute(isBackup, err == nil)
+			}
+		}
+		if err == nil {
+			r.lastChainPort.Store(int32(route))
+			if ctx.Err() != nil {
+				_ = conn.Close()
+				return nil, ctx.Err()
+			}
+			return conn, nil
+		}
+		if route > 0 {
+			chainErr = err
+		} else {
+			directErr = err
+		}
+	}
+
+	r.lastChainPort.Store(int32(chainPort))
+	switch {
+	case chainErr != nil && directErr != nil:
+		return nil, fmt.Errorf("借道本地代理 :%d 与直连均无法连接专属 IP（借道：%w；直连：%w）", chainPort, chainErr, directErr)
+	case chainErr != nil:
+		return nil, chainErr
+	case directErr != nil:
+		return nil, directErr
+	default:
+		return nil, ctx.Err()
+	}
+}
+
+// dialChainFirst tries the route through the local proxy on chainPort while
+// the direct route is still to try. The attempt is bounded and detached from
+// ctx: if ctx ends first this returns at once, and the attempt carries on in
+// the background only to learn whether the route reaches the node.
+func (r *RelayServer) dialChainFirst(ctx context.Context, u UpstreamConfig, isBackup bool, chainPort int, targetAddr string) (net.Conn, error) {
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		attemptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.autoChainAttemptTimeout())
+		defer cancel()
+		conn, err := r.dialNodeVia(attemptCtx, u, isBackup, chainPort, targetAddr)
+		r.noteChainRoute(isBackup, err == nil)
+		done <- result{conn, err}
+	}()
+	select {
+	case res := <-done:
+		return res.conn, res.err
+	case <-ctx.Done():
+		go func() {
+			if res := <-done; res.conn != nil {
+				_ = res.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
+}
+
+// nodeRoutes lists the routes to node u in the order to try them: the port of
+// a local proxy to tunnel through, or 0 for direct.
+func (r *RelayServer) nodeRoutes(u UpstreamConfig, isBackup bool, selfPort int) ([]int, error) {
+	dialMode := strings.ToLower(strings.TrimSpace(u.DialMode))
+	if dialMode == "" {
+		dialMode = DialAuto
+	}
+
+	// Never chain if the upstream itself is already on loopback
+	isLoopbackUpstream := u.Host == "127.0.0.1" || strings.EqualFold(u.Host, "localhost") || u.Host == "::1"
+	if isLoopbackUpstream || dialMode == DialDirect {
+		return []int{0}, nil
+	}
+
+	chainPort := r.localChainPort(selfPort)
+	if dialMode == DialChain {
+		if chainPort <= 0 {
+			return nil, fmt.Errorf("未检测到运行中的本地代理软件，无法借道连接专属 IP")
+		}
+		return []int{chainPort}, nil
+	}
+
+	// DialAuto: if a local proxy (e.g. Shadowrocket / Clash / v2rayN) is open, tunnel through it
+	// first so overseas static residential IPs connect reliably without fighting TUN, and dial
+	// directly when it cannot reach the node. Without a local proxy, dial directly.
+	if chainPort <= 0 {
+		return []int{0}, nil
+	}
+	r.mu.RLock()
+	failedAt := r.chainFailedAt
+	if isBackup {
+		failedAt = r.backupChainFailedAt
+	}
+	r.mu.RUnlock()
+	if !failedAt.IsZero() && time.Since(failedAt) < r.autoChainRetryInterval() {
+		return []int{0, chainPort}, nil
+	}
+	return []int{chainPort, 0}, nil
+}
+
+// noteChainRoute records whether the route through the local proxy reached the
+// node, which sets the order DialAuto tries the routes in.
+func (r *RelayServer) noteChainRoute(isBackup, ok bool) {
+	var failedAt time.Time
+	if !ok {
+		failedAt = time.Now()
+	}
+	r.mu.Lock()
+	if isBackup {
+		r.backupChainFailedAt = failedAt
+	} else {
+		r.chainFailedAt = failedAt
+	}
+	r.mu.Unlock()
+}
+
+func (r *RelayServer) autoChainAttemptTimeout() time.Duration {
+	if r.chainAttemptTimeout > 0 {
+		return r.chainAttemptTimeout
+	}
+	return autoChainAttemptTimeout
+}
+
+func (r *RelayServer) autoChainRetryInterval() time.Duration {
+	if r.chainRetryInterval > 0 {
+		return r.chainRetryInterval
+	}
+	return autoChainRetryInterval
+}
+
+// dialNodeVia connects to node u over one route: through the local proxy on
+// chainPort, or directly when chainPort is 0.
+func (r *RelayServer) dialNodeVia(ctx context.Context, u UpstreamConfig, isBackup bool, chainPort int, targetAddr string) (net.Conn, error) {
 	r.mu.RLock()
 	cachedProto := r.detectedProto
 	if isBackup {
@@ -522,10 +712,10 @@ func (r *RelayServer) dialSingleNode(ctx context.Context, u UpstreamConfig, isBa
 		if cachedProto != "" {
 			proto = cachedProto
 		} else {
-			return r.dialAutoNegotiate(ctx, u, isBackup, selfPort, targetAddr)
+			return r.dialAutoNegotiate(ctx, u, isBackup, chainPort, targetAddr)
 		}
 	}
-	return r.dialWithProtocol(ctx, u, selfPort, proto, targetAddr)
+	return r.dialWithProtocol(ctx, u, chainPort, proto, targetAddr)
 }
 
 // isFakeIPAddr reports whether ip falls inside RFC 2544 / Clash & Shadowrocket
@@ -585,19 +775,19 @@ func (r *RelayServer) cacheDetectedProto(isBackup bool, proto string) {
 	r.mu.Unlock()
 }
 
-func (r *RelayServer) dialAutoNegotiate(ctx context.Context, u UpstreamConfig, isBackup bool, selfPort int, targetAddr string) (net.Conn, error) {
+func (r *RelayServer) dialAutoNegotiate(ctx context.Context, u UpstreamConfig, isBackup bool, chainPort int, targetAddr string) (net.Conn, error) {
 	tryCtx, cancel := context.WithTimeout(ctx, 6500*time.Millisecond)
-	carrier, dialErr := r.dialCarrier(tryCtx, u, selfPort)
+	carrier, dialErr := r.dialCarrier(tryCtx, u, chainPort)
 	if dialErr != nil {
 		cancel()
 		return nil, dialErr
 	}
 
-	// When dialing directly/under TUN (lastChainPort == 0) and u.Host resolves to Clash/Shadowrocket
+	// When dialing directly/under TUN (chainPort == 0) and u.Host resolves to Clash/Shadowrocket
 	// Fake-IP 198.18.0.0/15, Fake-IP TUN hijacks plaintext HTTP CONNECT on non-standard ports and
 	// returns HTTP 400 while allowing SOCKS5 — so negotiate SOCKS5 first on Fake-IP TUN.
 	firstProto, secondProto := UpstreamProtoHTTP, UpstreamProtoSOCKS5
-	if r.lastChainPort.Load() == 0 && r.isFakeIPTarget(tryCtx, u.Host, carrier) {
+	if chainPort == 0 && r.isFakeIPTarget(tryCtx, u.Host, carrier) {
 		firstProto, secondProto = UpstreamProtoSOCKS5, UpstreamProtoHTTP
 	}
 
@@ -607,23 +797,24 @@ func (r *RelayServer) dialAutoNegotiate(ctx context.Context, u UpstreamConfig, i
 		r.cacheDetectedProto(isBackup, firstProto)
 		return conn, nil
 	}
-	// Do not fallback if explicit proxy credentials failed (HTTP 407 or SOCKS5 RFC1929 auth reject)
-	if (firstProto == UpstreamProtoHTTP && strings.Contains(err.Error(), "407")) ||
-		(firstProto == UpstreamProtoSOCKS5 && strings.Contains(err.Error(), "账号或密码验证失败")) {
+	// Do not fallback if explicit proxy credentials failed (HTTP 407 or SOCKS5 RFC1929 auth reject).
+	// Matched by identity, not text: a reset reads "read tcp 127.0.0.1:54072->…", and "407"
+	// in a port number must not stop the SOCKS5 attempt.
+	if errors.Is(err, errHTTPProxyAuth) || errors.Is(err, errSOCKS5ProxyAuth) {
 		return nil, err
 	}
 
 	// Fallback to the alternate protocol (also handles Fake-IP TUN quickly returning HTTP 400)
-	sConn, sErr := r.dialWithProtocol(ctx, u, selfPort, secondProto, targetAddr)
+	sConn, sErr := r.dialWithProtocol(ctx, u, chainPort, secondProto, targetAddr)
 	if sErr == nil {
 		r.cacheDetectedProto(isBackup, secondProto)
 		return sConn, nil
 	}
-	return nil, fmt.Errorf("连接专属 IP 失败 (%s: %v; %s: %v)", strings.ToUpper(firstProto), err, strings.ToUpper(secondProto), sErr)
+	return nil, fmt.Errorf("连接专属 IP 失败 (%s: %w; %s: %w)", strings.ToUpper(firstProto), err, strings.ToUpper(secondProto), sErr)
 }
 
-func (r *RelayServer) dialWithProtocol(ctx context.Context, u UpstreamConfig, selfPort int, proto, targetAddr string) (net.Conn, error) {
-	carrier, err := r.dialCarrier(ctx, u, selfPort)
+func (r *RelayServer) dialWithProtocol(ctx context.Context, u UpstreamConfig, chainPort int, proto, targetAddr string) (net.Conn, error) {
+	carrier, err := r.dialCarrier(ctx, u, chainPort)
 	if err != nil {
 		return nil, err
 	}
@@ -669,51 +860,29 @@ func (r *RelayServer) dialDirectTCP(ctx context.Context, addr string) (net.Conn,
 	return d.DialContext(ctx, "tcp", addr)
 }
 
-func (r *RelayServer) dialCarrier(ctx context.Context, u UpstreamConfig, selfPort int) (net.Conn, error) {
+// dialCarrier opens the TCP connection to node u's gateway: through the local
+// proxy on chainPort, or directly when chainPort is 0.
+func (r *RelayServer) dialCarrier(ctx context.Context, u UpstreamConfig, chainPort int) (net.Conn, error) {
 	upstreamAddr := net.JoinHostPort(u.Host, strconv.Itoa(u.Port))
-	dialMode := strings.ToLower(strings.TrimSpace(u.DialMode))
-	if dialMode == "" {
-		dialMode = DialAuto
-	}
-
-	// Never chain if the upstream itself is already on loopback
-	isLoopbackUpstream := u.Host == "127.0.0.1" || strings.EqualFold(u.Host, "localhost") || u.Host == "::1"
-	if isLoopbackUpstream || dialMode == DialDirect {
-		r.lastChainPort.Store(0)
+	if chainPort <= 0 {
 		return r.dialDirectTCP(ctx, upstreamAddr)
 	}
 
-	chainPort := r.localChainPort(selfPort)
-
-	if dialMode == DialChain {
-		if chainPort <= 0 {
-			r.lastChainPort.Store(0)
-			return nil, fmt.Errorf("未检测到运行中的本地代理软件，无法借道连接专属 IP")
-		}
-		conn, err := dialViaLocalHTTPProxy(ctx, chainPort, upstreamAddr)
-		if err != nil {
+	chainCtx := ctx
+	if !strings.EqualFold(strings.TrimSpace(u.DialMode), DialChain) {
+		// DialAuto: the local proxy itself has to take the tunnel promptly.
+		var cancel context.CancelFunc
+		chainCtx, cancel = context.WithTimeout(ctx, 4500*time.Millisecond)
+		defer cancel()
+	}
+	conn, err := dialViaLocalHTTPProxy(chainCtx, chainPort, upstreamAddr)
+	if err != nil {
+		if ctx.Err() == nil { // the proxy failed, not the caller giving up
 			r.ForgetLocalProxy()
-			return nil, err
 		}
-		r.lastChainPort.Store(int32(chainPort))
-		return conn, nil
+		return nil, err
 	}
-
-	// DialAuto: if a local proxy (e.g. Shadowrocket / Clash / v2rayN) is open, try tunneling through it first
-	// so overseas static residential IPs connect reliably without fighting TUN; otherwise dial directly.
-	if chainPort > 0 {
-		chainCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
-		conn, err := dialViaLocalHTTPProxy(chainCtx, chainPort, upstreamAddr)
-		cancel()
-		if err == nil {
-			r.lastChainPort.Store(int32(chainPort))
-			return conn, nil
-		}
-		r.ForgetLocalProxy()
-	}
-
-	r.lastChainPort.Store(0)
-	return r.dialDirectTCP(ctx, upstreamAddr)
+	return conn, nil
 }
 
 // localChainPort returns the local proxy port to tunnel through, or 0 for
@@ -816,7 +985,7 @@ func handshakeHTTPConnect(ctx context.Context, conn net.Conn, user, pass, target
 	_ = resp.Body.Close()
 
 	if resp.StatusCode == http.StatusProxyAuthRequired {
-		return nil, fmt.Errorf("专属 IP 账号或密码认证失败 (407)")
+		return nil, errHTTPProxyAuth
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("代理握手返回状态码 %d", resp.StatusCode)
@@ -872,7 +1041,7 @@ func handshakeSOCKS5(ctx context.Context, conn net.Conn, user, pass, targetAddr 
 			return nil, err
 		}
 		if authResp[1] != 0x00 {
-			return nil, fmt.Errorf("专属 IP SOCKS5 账号或密码验证失败")
+			return nil, errSOCKS5ProxyAuth
 		}
 	default:
 		return nil, fmt.Errorf("专属 IP SOCKS5 不支持的鉴权方式 (0x%02x)", methodResp[1])

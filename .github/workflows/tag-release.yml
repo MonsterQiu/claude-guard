@@ -1,0 +1,72 @@
+name: Tag Release
+
+# Releases a version bump without a hand-made tag (docs/UPDATES.md). When CI passes on main
+# and the version in mygo.json has no v<version> tag yet, this tags the commit CI tested and
+# starts "Build Desktop Releases" for the tag. The tag's message is docs/releases/v<version>.md,
+# which the apps show as the release notes; without that file it is the commit's subject.
+# A tag pushed with the workflow's own token starts no other workflow, hence the dispatch.
+# Pushing a tag by hand still releases as before; this then finds the tag and does nothing.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write # push the tag
+  actions: write  # start Build Desktop Releases
+
+concurrency:
+  group: tag-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+      - name: Tag the new version and start the release build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(jq -r .version mygo.json)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::mygo.json 的版本号无效：'$version'（应形如 1.4.5）"
+            exit 1
+          fi
+          tag="v$version"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "$tag 已存在，不用再打"
+            exit 0
+          fi
+          mapfile -t tags < <(git tag -l 'v*' --sort=-v:refname)
+          latest="${tags[0]:-}"
+          if [[ -n "$latest" && "$(printf '%s\n%s\n' "$latest" "$tag" | sort -V | tail -n 1)" != "$tag" ]]; then
+            echo "::error::$tag 不比已有的 $latest 新，不发布"
+            exit 1
+          fi
+          if ! grep -q "var Version = \"$version\"" internal/core/types.go; then
+            echo "::warning::internal/core/types.go 的 Version 不是 $version（发布构建以 tag 为准，安装包不受影响）"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          notes="docs/releases/$tag.md"
+          if [[ -f "$notes" ]]; then
+            git tag -a "$tag" -F "$notes"
+          else
+            echo "::warning::没有 $notes，应用里显示的更新内容将是提交标题"
+            git tag -a "$tag" -m "$(git log -1 --format=%s)"
+          fi
+          git push origin "refs/tags/$tag"
+          gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+          echo "::notice::已打 tag $tag，并开始 Build Desktop Releases"

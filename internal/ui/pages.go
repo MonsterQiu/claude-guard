@@ -838,37 +838,40 @@ func checkRow(c *ui.Context, p palette, it checkItem) {
 
 // ── 系统 System ──────────────────────────────────────────────────────────────
 
+// updateSummary is the System page's line about updates. Acting on a newer
+// release is the page header's job (headerUpdateButton); this names it.
+func (d *DesktopUI) updateSummary() string {
+	s := d.snap
+	ver := s.UpdateReadyVersion
+	if ver == "" {
+		ver = s.UpdateAvailableVersion
+	}
+	switch {
+	case ver == "" || strings.Contains(s.UpdateStatus, "v"+ver):
+		return s.UpdateStatus
+	case s.UpdateStatus == "":
+		return "新版本 v" + ver
+	default:
+		return "新版本 v" + ver + " · " + s.UpdateStatus
+	}
+}
+
 func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 	section(c, p, "软件更新", nil, func() {
-		descRow(c, p, "当前版本 v"+core.Version, d.snap.UpdateStatus, func() {
-			switch {
-			case d.snap.UpdateReadyVersion != "":
-				badge(c, p, toneGood, "v"+d.snap.UpdateReadyVersion+" 已就绪")
-				if button(c, p, buttonPrimary, RefreshSVG, "重启并更新", d.busy).Clicked() {
-					d.triggerRestartToUpdate()
-				}
-			case d.snap.UpdateAvailableVersion != "":
-				badge(c, p, toneGood, "可更新 v"+d.snap.UpdateAvailableVersion)
-				if !d.snap.UpdateBusy && button(c, p, buttonPrimary, DownloadSVG, "下载更新", d.busy).Clicked() {
-					d.triggerApplyUpdate()
-				}
-			}
+		descRow(c, p, "当前版本 v"+core.Version, d.updateSummary(), func() {
 			if button(c, p, buttonPlain, RefreshSVG, "检查更新", d.busy || d.snap.UpdateBusy).Clicked() {
 				d.triggerCheckUpdate()
 			}
 		})
-		if notes := strings.TrimSpace(d.snap.UpdateNotes); notes != "" && (d.snap.UpdateReadyVersion != "" || d.snap.UpdateAvailableVersion != "") {
-			ui.Column(c).Padding(0, rowPadX, 12, rowPadX).Gap(4).Children(func() {
-				ui.Text(c, "更新内容").FontSize(textSmall).FontWeight(medium).TextColor(p.secondary)
-				ui.Text(c, notes).FontSize(textSmall).LineHeight(1.45).TextColor(p.label).MaxLines(6)
-			})
-		}
 		rowSeparator(c, p)
 		descRow(c, p, "自动更新", "在后台下载并验证新版本，重启 Claude Guard 后生效", func() {
 			if toggleSwitch(c, p, &d.autoUpdateOn, "自动更新", d.busy).Changed() {
 				d.triggerPolicyToggle("autoUpdate", d.autoUpdateOn)
 			}
 		})
+		if core.BuiltinUpdateURL != "" {
+			return // release builds carry their update source
+		}
 		rowSeparator(c, p)
 		ui.Row(c).MinHeight(48).Padding(8, rowPadX).AlignItems(ui.Center).Gap(16).Children(func() {
 			ui.Text(c, "更新源地址").FontSize(textBody).TextColor(p.label).SingleLine().Shrink(0)
@@ -885,8 +888,6 @@ func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 	})
 
 	section(c, p, "关于", nil, func() {
-		kvRow(c, p, "版本", "v"+core.Version, false)
-		rowSeparator(c, p)
 		kvRow(c, p, "平台", runtime.GOOS+" / "+runtime.GOARCH, false)
 		rowSeparator(c, p)
 		kvRow(c, p, "配置目录", core.HomeDir(), true)
