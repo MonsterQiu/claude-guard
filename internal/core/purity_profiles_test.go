@@ -193,8 +193,8 @@ func TestProbeIPPurityOfflineWithMockProxy(t *testing.T) {
 
 func TestAccountProfilesCRUDAndPathSafety(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "cg-home")
-	t.Setenv("CLAUDE_GUARD_HOME", home)
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", home)
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	if got := LoadProfiles(); len(got) != 0 {
 		t.Fatalf("expected empty profiles initially, got %+v", got)

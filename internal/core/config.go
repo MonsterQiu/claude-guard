@@ -10,16 +10,16 @@ import (
 	"time"
 )
 
-// HomeDir resolves the state directory (~/.claude-guard by default, overridable via CLAUDE_GUARD_HOME).
+// HomeDir resolves the state directory (~/.furci by default, overridable via FURCI_HOME).
 func HomeDir() string {
-	if env := os.Getenv("CLAUDE_GUARD_HOME"); env != "" {
+	if env := os.Getenv("FURCI_HOME"); env != "" {
 		return env
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return ".claude-guard"
+		return ".furci"
 	}
-	return filepath.Join(home, ".claude-guard")
+	return filepath.Join(home, ".furci")
 }
 
 func BinDir() string {
@@ -200,7 +200,7 @@ func FrozenStatePath() string {
 }
 
 // MarkClaudeFrozen records why the guard froze Claude Desktop. It never
-// recreates ~/.claude-guard after "还原并卸载" removed it.
+// recreates ~/.furci after "还原并卸载" removed it.
 func MarkClaudeFrozen(reason string) {
 	if st, err := os.Stat(HomeDir()); err != nil || !st.IsDir() {
 		return

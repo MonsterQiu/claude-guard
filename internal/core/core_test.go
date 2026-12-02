@@ -195,9 +195,9 @@ func TestRelayServerHTTPAuthAndSOCKS5AutoNegotiate(t *testing.T) {
 
 func TestPresetTrailerDiscoveryAndApply(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", filepath.Join(tmp, "home"))
+	t.Setenv("FURCI_HOME", filepath.Join(tmp, "home"))
 
-	fakeExe := filepath.Join(tmp, "ClaudeGuard.exe")
+	fakeExe := filepath.Join(tmp, "Furci.exe")
 	samplePreset := PresetBundle{
 		BundleID:    "batch-001",
 		AutoEnable:  true,
@@ -237,7 +237,7 @@ func TestPresetTrailerDiscoveryAndApply(t *testing.T) {
 }
 
 func TestEventsRingBuffer(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	t.Setenv("FURCI_HOME", t.TempDir())
 	for i := 0; i < 35; i++ {
 		AppendEvent("block", fmt.Sprintf("Event-%d", i), "detail")
 	}
@@ -249,7 +249,7 @@ func TestEventsRingBuffer(t *testing.T) {
 
 func TestConfigSaveAndLoad(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", tmp)
+	t.Setenv("FURCI_HOME", tmp)
 
 	cfg := DefaultConfig()
 	cfg.Enabled = true

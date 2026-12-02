@@ -17,9 +17,9 @@ import (
 
 	"github.com/egoist/mygo"
 
-	"claude-guard-desktop/internal/core"
-	"claude-guard-desktop/internal/platform"
-	uiapp "claude-guard-desktop/internal/ui"
+	"furci/internal/core"
+	"furci/internal/platform"
+	uiapp "furci/internal/ui"
 )
 
 func main() {
@@ -257,7 +257,7 @@ func runCLI(selfExe, sub string, args []string) int {
 
 	if sub == "import-token" {
 		if strings.TrimSpace(tokenArg) == "" {
-			fmt.Fprintln(os.Stderr, "用法: claude-guard import-token <cg1://...> [--json]")
+			fmt.Fprintln(os.Stderr, "用法: furci import-token <cg1://...> [--json]")
 			return 1
 		}
 		snap, err := ctrl.ImportActivationToken(ctx, tokenArg)
@@ -385,7 +385,7 @@ func runCLI(selfExe, sub string, args []string) int {
 		}
 		fmt.Println("已彻底还原并清理 Furci 配置。")
 	default:
-		fmt.Println("用法: claude-guard [on|off|status|test|uninstall|gen-preset|gen-token|import-token|gen-update-key|sign-release] [--proxy LINE] [--backup-proxy LINE] [--pool-proxy LINE]... [--expires YYYY-MM-DD] [--sub-url URL] [--update-url URL] [--update-pubkey KEY] [--port PORT] [--tz MODE] [--json]")
+		fmt.Println("用法: furci [on|off|status|test|uninstall|gen-preset|gen-token|import-token|gen-update-key|sign-release] [--proxy LINE] [--backup-proxy LINE] [--pool-proxy LINE]... [--expires YYYY-MM-DD] [--sub-url URL] [--update-url URL] [--update-pubkey KEY] [--port PORT] [--tz MODE] [--json]")
 	}
 	return 0
 }
@@ -679,7 +679,7 @@ func generateUpdateKeyCLI(asJSON bool, outFile string) int {
 		enc, _ := json.MarshalIndent(payload, "", "  ")
 		out = string(enc) + "\n"
 	} else {
-		out = fmt.Sprintf("CLAUDE_GUARD_UPDATE_PUBKEY=%s\nCLAUDE_GUARD_UPDATE_PRIVKEY=%s\n", pubKey, privKey)
+		out = fmt.Sprintf("FURCI_UPDATE_PUBKEY=%s\nFURCI_UPDATE_PRIVKEY=%s\n", pubKey, privKey)
 	}
 	if strings.TrimSpace(outFile) != "" {
 		if err := os.WriteFile(outFile, []byte(out), 0o600); err != nil {
@@ -693,7 +693,7 @@ func generateUpdateKeyCLI(asJSON bool, outFile string) int {
 }
 
 // signReleaseCLI signs the packages in distDir into an update manifest (core.SignRelease). With
-// expectedPub (or CLAUDE_GUARD_UPDATE_PUBKEY), the public key built into the apps, it refuses a
+// expectedPub (or FURCI_UPDATE_PUBKEY), the public key built into the apps, it refuses a
 // private key that does not match it.
 func signReleaseCLI(version, distDir, baseURL, notes, privKey, expectedPub, outFile string, asJSON bool) int {
 	if strings.TrimSpace(privKey) == "" {
@@ -740,7 +740,7 @@ func printOutput(snap core.StatusSnapshot, asJSON bool) {
 
 func renderPreviewFiles(outDir string) int {
 	_ = os.MkdirAll(outDir, 0o755)
-	_ = os.Setenv("CLAUDE_GUARD_HOME", "/Users/user/.claude-guard")
+	_ = os.Setenv("FURCI_HOME", "/Users/user/.furci")
 	snapOn := core.StatusSnapshot{
 		Version:              core.Version,
 		Platform:             "darwin",
@@ -784,7 +784,7 @@ func renderPreviewFiles(outDir string) int {
 		ProtectIDEExtensions: true,
 		FastTerminalLaunch:   true,
 		PoolCount:            3,
-		UpdateURL:            "https://updates.claude-guard.example/latest.json",
+		UpdateURL:            "https://updates.furci.example/latest.json",
 		UpdateConfigured:     true,
 		AutoUpdate:           true,
 		UpdateStatus:         "已是最新版本（12-02 09:30 检查）",

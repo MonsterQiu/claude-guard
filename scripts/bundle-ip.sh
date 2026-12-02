@@ -129,7 +129,7 @@ CALLER_PWD="$PWD"
 ROOT_DIR="${0:A:h:h}"
 cd "$ROOT_DIR"
 
-if [[ ! -x "dist/claude-guard-darwin-arm64" || ! -d "dist/Claude Guard.app" || ! -f "dist/ClaudeGuard-windows-amd64.exe" ]]; then
+if [[ ! -x "dist/furci-darwin-arm64" || ! -d "dist/Furci.app" || ! -f "dist/Furci-windows-amd64.exe" ]]; then
   print "==> 未检测到基础构建产物，先执行双端编译..."
   ./scripts/package.sh
 fi
@@ -174,48 +174,48 @@ if [[ -n "$UPDATE_PUBKEY" ]]; then
   GEN_PRESET_ARGS+=(--update-pubkey "$UPDATE_PUBKEY")
 fi
 
-CLAUDE_GUARD_SKIP_RC=1 ./dist/claude-guard-darwin-arm64 gen-preset "${GEN_PRESET_ARGS[@]}"
+FURCI_SKIP_RC=1 ./dist/furci-darwin-arm64 gen-preset "${GEN_PRESET_ARGS[@]}"
 
 mkdir -p "$BUNDLE_DIR"
 MAC_STAGE="$STAGE_DIR/macos"
 mkdir -p "$MAC_STAGE"
 
-print "==> [1/3] 生成预置专属 IP 的 macOS 通用压缩包 (ClaudeGuard-macOS-Universal.zip)..."
-cp -R "dist/Claude Guard.app" "$MAC_STAGE/Claude Guard.app"
-cp "$PRESET_JSON" "$MAC_STAGE/Claude Guard.app/Contents/Resources/preset.json"
-chmod 644 "$MAC_STAGE/Claude Guard.app/Contents/Resources/preset.json"
+print "==> [1/3] 生成预置专属 IP 的 macOS 通用压缩包 (Furci-macOS-Universal.zip)..."
+cp -R "dist/Furci.app" "$MAC_STAGE/Furci.app"
+cp "$PRESET_JSON" "$MAC_STAGE/Furci.app/Contents/Resources/preset.json"
+chmod 644 "$MAC_STAGE/Furci.app/Contents/Resources/preset.json"
 if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
-  /usr/bin/codesign --force --deep --options runtime --timestamp -s "$CODESIGN_IDENTITY" "$MAC_STAGE/Claude Guard.app"
+  /usr/bin/codesign --force --deep --options runtime --timestamp -s "$CODESIGN_IDENTITY" "$MAC_STAGE/Furci.app"
 else
-  /usr/bin/codesign --force --deep -s - "$MAC_STAGE/Claude Guard.app"
+  /usr/bin/codesign --force --deep -s - "$MAC_STAGE/Furci.app"
 fi
-rm -f "$BUNDLE_DIR/ClaudeGuard-macOS-Universal.zip"
-(cd "$MAC_STAGE" && /usr/bin/ditto -c -k --keepParent "Claude Guard.app" "$BUNDLE_DIR/ClaudeGuard-macOS-Universal.zip")
+rm -f "$BUNDLE_DIR/Furci-macOS-Universal.zip"
+(cd "$MAC_STAGE" && /usr/bin/ditto -c -k --keepParent "Furci.app" "$BUNDLE_DIR/Furci-macOS-Universal.zip")
 
-print "==> [2/3] 生成预置专属 IP 的 macOS 拖拽镜像 (ClaudeGuard-macOS-Universal.dmg)..."
+print "==> [2/3] 生成预置专属 IP 的 macOS 拖拽镜像 (Furci-macOS-Universal.dmg)..."
 ln -s /Applications "$MAC_STAGE/Applications"
-rm -f "$BUNDLE_DIR/ClaudeGuard-macOS-Universal.dmg"
-/usr/bin/hdiutil create -volname "Claude Guard" -srcfolder "$MAC_STAGE" -ov -format UDZO "$BUNDLE_DIR/ClaudeGuard-macOS-Universal.dmg" >/dev/null
+rm -f "$BUNDLE_DIR/Furci-macOS-Universal.dmg"
+/usr/bin/hdiutil create -volname "Furci" -srcfolder "$MAC_STAGE" -ov -format UDZO "$BUNDLE_DIR/Furci-macOS-Universal.dmg" >/dev/null
 if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
-  /usr/bin/codesign --force --timestamp -s "$CODESIGN_IDENTITY" "$BUNDLE_DIR/ClaudeGuard-macOS-Universal.dmg"
+  /usr/bin/codesign --force --timestamp -s "$CODESIGN_IDENTITY" "$BUNDLE_DIR/Furci-macOS-Universal.dmg"
 fi
 
-print "==> [3/3] 生成单文件内嵌专属 IP 的 Windows 64位版 (ClaudeGuard-Windows-x64.zip)..."
-WIN_EXE="$STAGE_DIR/ClaudeGuard.exe"
-cp "dist/ClaudeGuard-windows-amd64.exe" "$WIN_EXE"
+print "==> [3/3] 生成单文件内嵌专属 IP 的 Windows 64位版 (Furci-Windows-x64.zip)..."
+WIN_EXE="$STAGE_DIR/Furci.exe"
+cp "dist/Furci-windows-amd64.exe" "$WIN_EXE"
 {
   printf '\n__CG_PRESET_START__'
   cat "$PRESET_JSON"
   printf '__CG_PRESET_END__'
 } >> "$WIN_EXE"
-rm -f "$BUNDLE_DIR/ClaudeGuard-Windows-x64.zip"
-(cd "$STAGE_DIR" && /usr/bin/zip -q -j "$BUNDLE_DIR/ClaudeGuard-Windows-x64.zip" "ClaudeGuard.exe")
+rm -f "$BUNDLE_DIR/Furci-Windows-x64.zip"
+(cd "$STAGE_DIR" && /usr/bin/zip -q -j "$BUNDLE_DIR/Furci-Windows-x64.zip" "Furci.exe")
 
 print "==> 专属 IP 分发包打包完成（打开即自动开启保护并接入预置节点）："
 ls -lh \
-  "$BUNDLE_DIR/ClaudeGuard-macOS-Universal.dmg" \
-  "$BUNDLE_DIR/ClaudeGuard-macOS-Universal.zip" \
-  "$BUNDLE_DIR/ClaudeGuard-Windows-x64.zip"
+  "$BUNDLE_DIR/Furci-macOS-Universal.dmg" \
+  "$BUNDLE_DIR/Furci-macOS-Universal.zip" \
+  "$BUNDLE_DIR/Furci-Windows-x64.zip"
 
 GEN_TOKEN_ARGS=(
   --proxy "$PROXY_LINE"
@@ -236,10 +236,10 @@ done
 
 ACTIVATION_TOKEN=""
 if [[ "$DIAL_MODE" != "auto" ]]; then
-  ACTIVATION_TOKEN="$(CLAUDE_GUARD_SKIP_RC=1 ./dist/claude-guard-darwin-arm64 gen-token "${GEN_TOKEN_ARGS[@]}" --dial "$DIAL_MODE" 2>/dev/null || true)"
+  ACTIVATION_TOKEN="$(FURCI_SKIP_RC=1 ./dist/furci-darwin-arm64 gen-token "${GEN_TOKEN_ARGS[@]}" --dial "$DIAL_MODE" 2>/dev/null || true)"
 fi
 if [[ "$ACTIVATION_TOKEN" != cg1://* ]]; then
-  ACTIVATION_TOKEN="$(CLAUDE_GUARD_SKIP_RC=1 ./dist/claude-guard-darwin-arm64 gen-token "${GEN_TOKEN_ARGS[@]}" 2>/dev/null || true)"
+  ACTIVATION_TOKEN="$(FURCI_SKIP_RC=1 ./dist/furci-darwin-arm64 gen-token "${GEN_TOKEN_ARGS[@]}" 2>/dev/null || true)"
 fi
 if [[ "$ACTIVATION_TOKEN" == cg1://* ]]; then
   print ""

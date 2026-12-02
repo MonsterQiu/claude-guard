@@ -25,13 +25,13 @@ type SelfTestRecord struct {
 
 var selfTestMu sync.Mutex
 
-// SelfTestHistoryPath is ~/.claude-guard/selftests.jsonl, one record a line, oldest first.
+// SelfTestHistoryPath is ~/.furci/selftests.jsonl, one record a line, oldest first.
 func SelfTestHistoryPath() string {
 	return filepath.Join(HomeDir(), "selftests.jsonl")
 }
 
 // AppendSelfTestRecord adds rec to the history, keeping the newest
-// maxSelfTestRecords. It never recreates ~/.claude-guard after "还原并卸载".
+// maxSelfTestRecords. It never recreates ~/.furci after "还原并卸载".
 func AppendSelfTestRecord(rec SelfTestRecord) {
 	selfTestMu.Lock()
 	defer selfTestMu.Unlock()

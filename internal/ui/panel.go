@@ -15,8 +15,8 @@ import (
 	_ "github.com/egoist/mygo/locales/zh-Hans"
 	"github.com/egoist/mygo/ui"
 
-	"claude-guard-desktop/internal/core"
-	"claude-guard-desktop/internal/platform"
+	"furci/internal/core"
+	"furci/internal/platform"
 )
 
 const (

@@ -21,10 +21,10 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
-const winAutoStartValueName = "ClaudeGuard"
+const winAutoStartValueName = "Furci"
 
 type windowsAdapter struct {
 	mu          sync.Mutex
@@ -463,7 +463,7 @@ func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool 
 		w.mu.Unlock()
 		// When already elevated and AutoStart / KernelAutoTask is enabled, ensure
 		// the logon task is registered with zero extra UAC prompts.
-		if cfg := core.LoadConfig(); (cfg.AutoStart || cfg.KernelAutoTask) && os.Getenv("CLAUDE_GUARD_SKIP_RC") != "1" && !w.IsKernelAutoTaskInstalled() {
+		if cfg := core.LoadConfig(); (cfg.AutoStart || cfg.KernelAutoTask) && os.Getenv("FURCI_SKIP_RC") != "1" && !w.IsKernelAutoTaskInstalled() {
 			if exe := resolveWindowsSelfExe(selfExe); exe != "" {
 				if uid := currentWindowsUserPrincipal(); uid != "" {
 					if installWFPScheduledTask(exe, uid) == nil {
@@ -491,7 +491,7 @@ func openDynamicWFP(claudePaths []string) (uintptr, bool) {
 	if len(claudePaths) == 0 {
 		return 0, false
 	}
-	namePtr, _ := windows.UTF16PtrFromString("Claude Guard Dynamic Anti-Leak")
+	namePtr, _ := windows.UTF16PtrFromString("Furci Dynamic Anti-Leak")
 	sess := fwpmSession0{
 		displayData: fwpmDisplayData0{name: namePtr, description: namePtr},
 		flags:       fwpmSessionFlagDynamic,
@@ -531,7 +531,7 @@ func addDynamicAppFilters(engine uintptr, exePath string) bool {
 	}
 	defer procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(&appBlob)))
 
-	ruleName, _ := windows.UTF16PtrFromString("Claude Guard Rule")
+	ruleName, _ := windows.UTF16PtrFromString("Furci Rule")
 
 	for _, cidr := range []fwpV4AddrAndMask{
 		{addr: 0x7F000000, mask: 0xFF000000}, // 127.0.0.0/8
@@ -619,22 +619,22 @@ func (w *windowsAdapter) InstallCLIShim(selfExe string) error {
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return err
 	}
-	coreExe := filepath.Join(binDir, "claude-guard-core.exe")
+	coreExe := filepath.Join(binDir, "furci-core.exe")
 	if selfExe != "" && !strings.EqualFold(filepath.Clean(selfExe), filepath.Clean(coreExe)) {
 		_ = copyWinFile(selfExe, coreExe)
 	}
 	shimCmd := filepath.Join(binDir, "claude.cmd")
-	content := "@echo off\r\n\"%~dp0claude-guard-core.exe\" __shim %*\r\n"
+	content := "@echo off\r\n\"%~dp0furci-core.exe\" __shim %*\r\n"
 	if err := os.WriteFile(shimCmd, []byte(content), 0o644); err != nil {
 		return err
 	}
 	wrapCmd := w.IDEWrapperPath()
-	wrapContent := "@echo off\r\n\"%~dp0claude-guard-core.exe\" __wrap %*\r\n"
+	wrapContent := "@echo off\r\n\"%~dp0furci-core.exe\" __wrap %*\r\n"
 	if err := os.WriteFile(wrapCmd, []byte(wrapContent), 0o644); err != nil {
 		return err
 	}
 
-	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return nil
 	}
 
@@ -658,7 +658,7 @@ func (w *windowsAdapter) InstallCLIShim(selfExe string) error {
 }
 
 func (w *windowsAdapter) UninstallCLIShim() error {
-	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return nil
 	}
 	binDir := core.BinDir()
@@ -688,7 +688,7 @@ func (w *windowsAdapter) SetAutoStart(enable bool, selfExe string) error {
 	if selfExe != "" {
 		w.setSelfExe(selfExe)
 	}
-	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return nil
 	}
 	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.QUERY_VALUE|registry.SET_VALUE)
@@ -712,7 +712,7 @@ func (w *windowsAdapter) SetAutoStart(enable bool, selfExe string) error {
 }
 
 func (w *windowsAdapter) IsAutoStartEnabled() bool {
-	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return core.LoadConfig().AutoStart
 	}
 	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.QUERY_VALUE)

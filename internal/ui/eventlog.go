@@ -8,12 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
-// The activity log persists to ~/.claude-guard/events.log, one event per line:
+// The activity log persists to ~/.furci/events.log, one event per line:
 // "2006-01-02 15:04:05<TAB>TAG<TAB>text". It is trimmed to its newest half past
-// eventLogMax, and never recreates ~/.claude-guard after "还原并卸载".
+// eventLogMax, and never recreates ~/.furci after "还原并卸载".
 const eventLogMax = 256 << 10
 
 var toneTags = map[tone]string{toneNeutral: "INFO", toneGood: "OK", toneWarn: "WARN", toneBad: "ERR"}

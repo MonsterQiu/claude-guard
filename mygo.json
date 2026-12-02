@@ -1,6 +1,6 @@
 {
-  "name": "Claude Guard",
-  "identifier": "com.claudeguard.desktop",
+  "name": "Furci",
+  "identifier": "com.furci.desktop",
   "version": "1.4.6",
   "out": "dist",
   "macos": {

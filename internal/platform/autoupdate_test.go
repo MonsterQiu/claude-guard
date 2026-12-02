@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
-// updateFeed serves a signed release of version whose packages each hold ClaudeGuard.exe, under
+// updateFeed serves a signed release of version whose packages each hold Furci.exe, under
 // every platform's name, so that the .exe target of these tests updates on every OS. It counts
 // package downloads; fail makes the manifest answer 500.
 type updateFeed struct {
@@ -36,13 +36,13 @@ func newUpdateFeed(t *testing.T, version string) *updateFeed {
 		t.Fatal(err)
 	}
 	dist := t.TempDir()
-	for _, name := range []string{"ClaudeGuard-Windows-x64.zip", "ClaudeGuard-macOS-Universal.zip"} {
+	for _, name := range []string{"Furci-Windows-x64.zip", "Furci-macOS-Universal.zip"} {
 		f, err := os.Create(filepath.Join(dist, name))
 		if err != nil {
 			t.Fatal(err)
 		}
 		zw := zip.NewWriter(f)
-		w, _ := zw.Create("ClaudeGuard.exe")
+		w, _ := zw.Create("Furci.exe")
 		_, _ = w.Write([]byte("exe-" + version))
 		_ = zw.Close()
 		_ = f.Close()
@@ -87,11 +87,11 @@ type updateRig struct {
 
 func newUpdateRig(t *testing.T) *updateRig {
 	t.Helper()
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
 	t.Setenv(core.EnvUpdateURL, "")
 	t.Setenv(core.EnvUpdatePubKey, "")
-	rig := &updateRig{exe: filepath.Join(t.TempDir(), "ClaudeGuard.exe")}
+	rig := &updateRig{exe: filepath.Join(t.TempDir(), "Furci.exe")}
 	if err := os.WriteFile(rig.exe, []byte("exe-old"), 0o755); err != nil {
 		t.Fatal(err)
 	}

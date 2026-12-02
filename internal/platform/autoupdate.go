@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 // Automatic updates: shortly after start and then every few hours the guard reads the signed

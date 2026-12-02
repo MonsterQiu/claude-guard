@@ -121,23 +121,23 @@ func TestBuildAndVerifyUpdateManifest_TamperRejection(t *testing.T) {
 	distDir := t.TempDir()
 	macZipBytes := []byte("fake-macos-universal-bundle-archive-v1.4.0")
 	winZipBytes := []byte("fake-windows-x64-archive-v1.4.0")
-	if err := os.WriteFile(filepath.Join(distDir, "ClaudeGuard-macOS-Universal.zip"), macZipBytes, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(distDir, "Furci-macOS-Universal.zip"), macZipBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(distDir, "ClaudeGuard-macOS-Universal.dmg"), []byte("fake-dmg"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(distDir, "Furci-macOS-Universal.dmg"), []byte("fake-dmg"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(distDir, "claude-guard-darwin-arm64"), []byte("intermediate-raw-bin"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(distDir, "furci-darwin-arm64"), []byte("intermediate-raw-bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(distDir, "ClaudeGuard-Windows-x64.zip"), winZipBytes, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(distDir, "Furci-Windows-x64.zip"), winZipBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(distDir, "SHA256SUMS.txt"), []byte("ignored checksums"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	baseURL := "https://updates.claude-guard.example/releases/v1.4.0/"
+	baseURL := "https://updates.furci.example/releases/v1.4.0/"
 	manifest, err := BuildSignedManifest("v1.4.0", distDir, baseURL, "v1.4.0 签名自动更新与节点池择优", privKey)
 	if err != nil {
 		t.Fatalf("BuildSignedManifest failed: %v", err)
@@ -152,7 +152,7 @@ func TestBuildAndVerifyUpdateManifest_TamperRejection(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing platform %s in manifest", plat)
 		}
-		if a.URL != "https://updates.claude-guard.example/releases/v1.4.0/ClaudeGuard-macOS-Universal.zip" {
+		if a.URL != "https://updates.furci.example/releases/v1.4.0/Furci-macOS-Universal.zip" {
 			t.Fatalf("platform %s URL = %q", plat, a.URL)
 		}
 		if a.Size != int64(len(macZipBytes)) {
@@ -163,7 +163,7 @@ func TestBuildAndVerifyUpdateManifest_TamperRejection(t *testing.T) {
 	if !ok {
 		t.Fatal("missing windows/amd64 in manifest")
 	}
-	if winAsset.URL != "https://updates.claude-guard.example/releases/v1.4.0/ClaudeGuard-Windows-x64.zip" {
+	if winAsset.URL != "https://updates.furci.example/releases/v1.4.0/Furci-Windows-x64.zip" {
 		t.Fatalf("windows/amd64 URL = %q", winAsset.URL)
 	}
 
@@ -199,7 +199,7 @@ func TestBuildAndVerifyUpdateManifest_TamperRejection(t *testing.T) {
 	// 3. Tampered asset URL must be rejected
 	mURL := cloneTestManifest(manifest)
 	aURL := mURL.Platforms["darwin/universal"]
-	aURL.URL = "https://mirror.claude-guard.example/releases/v1.4.0/tampered.zip"
+	aURL.URL = "https://mirror.furci.example/releases/v1.4.0/tampered.zip"
 	mURL.Platforms["darwin/universal"] = aURL
 	if err := VerifyUpdateManifest(mURL, pubKey); err == nil {
 		t.Fatal("expected tampered asset URL to be rejected")
@@ -242,14 +242,14 @@ func TestBuildAndVerifyUpdateManifest_TamperRejection(t *testing.T) {
 	}
 
 	// 8. Insecure plain HTTP remote baseURL must be rejected
-	if _, err := BuildSignedManifest("1.4.0", distDir, "http://updates.claude-guard.example/releases/v1.4.0", "", privKey); err == nil {
+	if _, err := BuildSignedManifest("1.4.0", distDir, "http://updates.furci.example/releases/v1.4.0", "", privKey); err == nil {
 		t.Fatal("expected plain HTTP non-loopback baseURL to be rejected")
 	}
 }
 
 func TestCheckForUpdate_HTTPTestAndProxyRouting(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	pubKey, privKey, err := GenerateUpdateKeypair()
 	if err != nil {
@@ -263,10 +263,10 @@ func TestCheckForUpdate_HTTPTestAndProxyRouting(t *testing.T) {
 	distDir := t.TempDir()
 	macPayload := []byte("verified-macos-bundle-payload-1.4.0")
 	winPayload := []byte("verified-windows-exe-payload-1.4.0")
-	if err := os.WriteFile(filepath.Join(distDir, "ClaudeGuard-macOS-Universal.zip"), macPayload, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(distDir, "Furci-macOS-Universal.zip"), macPayload, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(distDir, "ClaudeGuard-Windows-x64.zip"), winPayload, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(distDir, "Furci-Windows-x64.zip"), winPayload, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -283,10 +283,10 @@ func TestCheckForUpdate_HTTPTestAndProxyRouting(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(m)
 		case "/unsigned.json":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"version":"1.4.0","publishedAt":"2026-12-01T00:00:00Z","platforms":{"darwin/universal":{"url":"https://updates.claude-guard.example/a.zip","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","size":10}}}`))
-		case "/ClaudeGuard-macOS-Universal.zip":
+			_, _ = w.Write([]byte(`{"version":"1.4.0","publishedAt":"2026-12-01T00:00:00Z","platforms":{"darwin/universal":{"url":"https://updates.furci.example/a.zip","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","size":10}}}`))
+		case "/Furci-macOS-Universal.zip":
 			_, _ = w.Write(macPayload)
-		case "/ClaudeGuard-Windows-x64.zip":
+		case "/Furci-Windows-x64.zip":
 			_, _ = w.Write(winPayload)
 		default:
 			http.NotFound(w, r)
@@ -389,7 +389,7 @@ func TestCheckForUpdate_HTTPTestAndProxyRouting(t *testing.T) {
 }
 
 func TestDownloadVerifiedAsset_VerifyAndMismatchCleanup(t *testing.T) {
-	payload := bytes.Repeat([]byte("ClaudeGuard-Signed-Binary-Chunk-"), 512)
+	payload := bytes.Repeat([]byte("Furci-Signed-Binary-Chunk-"), 512)
 	sum := sha256.Sum256(payload)
 	sumHex := hex.EncodeToString(sum[:])
 
@@ -400,9 +400,9 @@ func TestDownloadVerifiedAsset_VerifyAndMismatchCleanup(t *testing.T) {
 	defer srv.Close()
 
 	outDir := t.TempDir()
-	destPath := filepath.Join(outDir, "ClaudeGuard-macOS-Universal.zip")
+	destPath := filepath.Join(outDir, "Furci-macOS-Universal.zip")
 	validAsset := UpdateAsset{
-		URL:    srv.URL + "/ClaudeGuard-macOS-Universal.zip",
+		URL:    srv.URL + "/Furci-macOS-Universal.zip",
 		SHA256: sumHex,
 		Size:   int64(len(payload)),
 	}
@@ -515,12 +515,12 @@ func createTestTarGz(t *testing.T, archivePath string, files map[string][]byte) 
 }
 
 func TestStageOrApplyUpdate_BundleAndWindowsExeSwap(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	// 1. macOS .app bundle zip replacement
 	appsDir := t.TempDir()
-	oldMacBin := filepath.Join(appsDir, "Claude Guard.app", "Contents", "MacOS", "Claude Guard")
+	oldMacBin := filepath.Join(appsDir, "Furci.app", "Contents", "MacOS", "Furci")
 	if err := os.MkdirAll(filepath.Dir(oldMacBin), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -528,10 +528,10 @@ func TestStageOrApplyUpdate_BundleAndWindowsExeSwap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	macZip := filepath.Join(t.TempDir(), "ClaudeGuard-macOS-Universal.zip")
+	macZip := filepath.Join(t.TempDir(), "Furci-macOS-Universal.zip")
 	createTestZip(t, macZip, map[string][]byte{
-		"Claude Guard.app/Contents/MacOS/Claude Guard": []byte("mac-bin-v1.4.0"),
-		"Claude Guard.app/Contents/Info.plist":         []byte("<plist>1.4.0</plist>"),
+		"Furci.app/Contents/MacOS/Furci": []byte("mac-bin-v1.4.0"),
+		"Furci.app/Contents/Info.plist":  []byte("<plist>1.4.0</plist>"),
 	})
 
 	macRes, err := StageOrApplyUpdate(macZip, "1.4.0", oldMacBin)
@@ -547,9 +547,9 @@ func TestStageOrApplyUpdate_BundleAndWindowsExeSwap(t *testing.T) {
 	}
 
 	// 2. macOS .app tar.gz replacement
-	macTarGz := filepath.Join(t.TempDir(), "ClaudeGuard-macOS-Universal.tar.gz")
+	macTarGz := filepath.Join(t.TempDir(), "Furci-macOS-Universal.tar.gz")
 	createTestTarGz(t, macTarGz, map[string][]byte{
-		"Claude Guard.app/Contents/MacOS/Claude Guard": []byte("mac-bin-v1.4.1"),
+		"Furci.app/Contents/MacOS/Furci": []byte("mac-bin-v1.4.1"),
 	})
 	if _, err := StageOrApplyUpdate(macTarGz, "1.4.1", oldMacBin); err != nil {
 		t.Fatalf("StageOrApplyUpdate(macOS .app tar.gz) failed: %v", err)
@@ -561,17 +561,17 @@ func TestStageOrApplyUpdate_BundleAndWindowsExeSwap(t *testing.T) {
 
 	// 3. Windows .exe zip atomic swap + stale leftover cleanup
 	winDir := t.TempDir()
-	oldWinExe := filepath.Join(winDir, "ClaudeGuard.exe")
-	staleLeftover := filepath.Join(winDir, ".ClaudeGuard.exe.old-99999")
+	oldWinExe := filepath.Join(winDir, "Furci.exe")
+	staleLeftover := filepath.Join(winDir, ".Furci.exe.old-99999")
 	if err := os.WriteFile(oldWinExe, []byte("win-exe-v1.3.0"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(staleLeftover, []byte("stale"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	winZip := filepath.Join(t.TempDir(), "ClaudeGuard-Windows-x64.zip")
+	winZip := filepath.Join(t.TempDir(), "Furci-Windows-x64.zip")
 	createTestZip(t, winZip, map[string][]byte{
-		"ClaudeGuard-windows-amd64.exe": []byte("win-exe-v1.4.0"),
+		"Furci-windows-amd64.exe": []byte("win-exe-v1.4.0"),
 	})
 	winRes, err := StageOrApplyUpdate(winZip, "1.4.0", oldWinExe)
 	if err != nil || !winRes.Applied {
@@ -596,10 +596,10 @@ func TestStageOrApplyUpdate_BundleAndWindowsExeSwap(t *testing.T) {
 	}
 
 	// 5. End-to-end DownloadAndStageUpdate + ResolveEffectiveUpdateSettings
-	t.Setenv(EnvUpdateURL, "https://updates.claude-guard.example/")
+	t.Setenv(EnvUpdateURL, "https://updates.furci.example/")
 	t.Setenv(EnvUpdatePubKey, "test-pub")
 	gotURL, gotPub := ResolveEffectiveUpdateSettings("", "")
-	if gotURL != "https://updates.claude-guard.example/latest.json" || gotPub != "test-pub" {
+	if gotURL != "https://updates.furci.example/latest.json" || gotPub != "test-pub" {
 		t.Fatalf("ResolveEffectiveUpdateSettings = (%q, %q)", gotURL, gotPub)
 	}
 
@@ -608,13 +608,13 @@ func TestStageOrApplyUpdate_BundleAndWindowsExeSwap(t *testing.T) {
 		t.Fatal(err)
 	}
 	e2eDist := t.TempDir()
-	e2eZipPath := filepath.Join(e2eDist, "ClaudeGuard-macOS-Universal.zip")
+	e2eZipPath := filepath.Join(e2eDist, "Furci-macOS-Universal.zip")
 	createTestZip(t, e2eZipPath, map[string][]byte{
-		"Claude Guard.app/Contents/MacOS/Claude Guard": []byte("mac-bin-v1.5.0-e2e"),
+		"Furci.app/Contents/MacOS/Furci": []byte("mac-bin-v1.5.0-e2e"),
 	})
-	e2eWinZipPath := filepath.Join(e2eDist, "ClaudeGuard-Windows-x64.zip")
+	e2eWinZipPath := filepath.Join(e2eDist, "Furci-Windows-x64.zip")
 	createTestZip(t, e2eWinZipPath, map[string][]byte{
-		"ClaudeGuard-windows-amd64.exe": []byte("win-exe-v1.5.0-e2e"),
+		"Furci-windows-amd64.exe": []byte("win-exe-v1.5.0-e2e"),
 	})
 
 	var e2eManifest atomic.Pointer[UpdateManifest]
@@ -622,9 +622,9 @@ func TestStageOrApplyUpdate_BundleAndWindowsExeSwap(t *testing.T) {
 		switch r.URL.Path {
 		case "/latest.json":
 			_ = json.NewEncoder(w).Encode(e2eManifest.Load())
-		case "/ClaudeGuard-macOS-Universal.zip":
+		case "/Furci-macOS-Universal.zip":
 			http.ServeFile(w, r, e2eZipPath)
-		case "/ClaudeGuard-Windows-x64.zip":
+		case "/Furci-Windows-x64.zip":
 			http.ServeFile(w, r, e2eWinZipPath)
 		default:
 			http.NotFound(w, r)

@@ -13,13 +13,13 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 const (
 	// WFPTaskName is the Windows Task Scheduler task registered at user logon
 	// to hold dynamic WFP kernel anti-leak filters without repeated UAC prompts.
-	WFPTaskName = "ClaudeGuardWFPHelper"
+	WFPTaskName = "FurciWFPHelper"
 
 	// TaskName aliases WFPTaskName for callers referencing TaskName directly.
 	TaskName = WFPTaskName
@@ -141,7 +141,7 @@ func BuildWFPScheduledTaskXML(exePath string, userSIDOrName string) (string, err
 	const tpl = `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Claude Guard dynamic WFP anti-leak helper</Description>
+    <Description>Furci dynamic WFP anti-leak helper</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
@@ -214,7 +214,7 @@ func schtasksRunArgs() []string {
 }
 
 // WFPDesiredState communicates desired dynamic WFP filter state from the unelevated
-// Claude Guard app to the elevated logon __wfp-daemon helper via ~/.claude-guard/wfp_desired.json.
+// Furci app to the elevated logon __wfp-daemon helper via ~/.furci/wfp_desired.json.
 type WFPDesiredState struct {
 	Enabled         bool     `json:"enabled"`
 	ClaudePaths     []string `json:"claudePaths,omitempty"`
@@ -222,13 +222,13 @@ type WFPDesiredState struct {
 	UpdatedAtUnixMs int64    `json:"updatedAtUnixMs"`
 }
 
-// WFPDesiredStatePath returns ~/.claude-guard/wfp_desired.json (respecting CLAUDE_GUARD_HOME).
+// WFPDesiredStatePath returns ~/.furci/wfp_desired.json (respecting FURCI_HOME).
 func WFPDesiredStatePath() string {
 	return filepath.Join(core.HomeDir(), "wfp_desired.json")
 }
 
 // SaveWFPDesiredState atomically writes wfp_desired.json with mode 0600 if HomeDir() exists.
-// It never recreates ~/.claude-guard if missing.
+// It never recreates ~/.furci if missing.
 func SaveWFPDesiredState(st WFPDesiredState) error {
 	dir := core.HomeDir()
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {

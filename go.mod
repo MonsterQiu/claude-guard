@@ -1,4 +1,4 @@
-module claude-guard-desktop
+module furci
 
 go 1.27.3
 

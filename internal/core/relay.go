@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-// IsGuardRelayPort reports whether port falls inside Claude Guard's dedicated loopback relay range.
+// IsGuardRelayPort reports whether port falls inside Furci's dedicated loopback relay range.
 func IsGuardRelayPort(port int) bool {
 	return port >= RelayPortStart && port <= RelayPortEnd
 }
@@ -349,7 +349,7 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if !r.checkHostAllowed(target) {
-		http.Error(w, "Claude Guard: Blocked non-Claude domain by AllowClaudeOnly policy", http.StatusForbidden)
+		http.Error(w, "Furci: Blocked non-Claude domain by AllowClaudeOnly policy", http.StatusForbidden)
 		return
 	}
 	r.activeTunnels.Add(1)
@@ -359,7 +359,7 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 	upConn, err := r.dialUpstreamTarget(ctx, target)
 	cancel()
 	if err != nil {
-		http.Error(w, "Claude Guard Relay Error: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, "Furci Relay Error: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	upConn = r.activeMeter().WrapConn(upConn)
@@ -396,12 +396,12 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 
 func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) {
 	if req.URL.Host == "" {
-		http.Error(w, "Claude Guard Local Relay Ready", http.StatusOK)
+		http.Error(w, "Furci Local Relay Ready", http.StatusOK)
 		return
 	}
 
 	if !r.checkHostAllowed(req.URL.Host) {
-		http.Error(w, "Claude Guard: Blocked non-Claude domain by AllowClaudeOnly policy", http.StatusForbidden)
+		http.Error(w, "Furci: Blocked non-Claude domain by AllowClaudeOnly policy", http.StatusForbidden)
 		return
 	}
 	r.activeTunnels.Add(1)
@@ -430,7 +430,7 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
-		http.Error(w, "Claude Guard Relay Error: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, "Furci Relay Error: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -911,7 +911,7 @@ func (r *RelayServer) ForgetLocalProxy() {
 }
 
 // DetectLocalProxyExcluding finds an open local proxy port (OS proxy or CommonProxyPorts) concurrently
-// while strictly excluding Claude Guard's own relay port range to guarantee zero self-loop conflict.
+// while strictly excluding Furci's own relay port range to guarantee zero self-loop conflict.
 func DetectLocalProxyExcluding(excludePort int, sysPortFn func() int) int {
 	isExcluded := func(p int) bool {
 		return p <= 0 || p > 65535 || p == excludePort || IsGuardRelayPort(p)

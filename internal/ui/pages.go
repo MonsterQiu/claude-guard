@@ -10,7 +10,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 // ── 概览 Overview ────────────────────────────────────────────────────────────

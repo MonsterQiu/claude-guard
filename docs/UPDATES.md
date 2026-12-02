@@ -1,6 +1,6 @@
 # 自动更新
 
-Claude Guard 在后台检查、下载并安装新版本，重启后生效。本文说明它怎么工作、负责人需要一次性准备什么，以及以后怎么发版。
+Furci 在后台检查、下载并安装新版本，重启后生效。本文说明它怎么工作、负责人需要一次性准备什么，以及以后怎么发版。
 
 ## 用户看到的
 
@@ -23,10 +23,10 @@ Claude Guard 在后台检查、下载并安装新版本，重启后生效。本�
 
 | 平台 | 怎么装 | 什么时候生效 |
 |---|---|---|
-| macOS | 在 `.app` 旁边解压新版本并验证代码签名，等 Claude Guard 退出后再替换。点「重启并更新」时，替换完会自动重新打开 | 下次启动 |
+| macOS | 在 `.app` 旁边解压新版本并验证代码签名，等 Furci 退出后再替换。点「重启并更新」时，替换完会自动重新打开 | 下次启动 |
 | Windows | 把正在运行的 `.exe` 改名放到一边，新 `.exe` 放回原位置。改名留下的旧文件在下次启动时清理 | 下次启动 |
 
-如果应用所在目录不可写（macOS 的 `/Applications` 而用户不是管理员，或 Windows 的 `Program Files`），就没法自动替换。这时安装包会留在 `~/.claude-guard/updates/` 里，并通知用户手动安装。建议把应用放在用户可写的目录。
+如果应用所在目录不可写（macOS 的 `/Applications` 而用户不是管理员，或 Windows 的 `Program Files`），就没法自动替换。这时安装包会留在 `~/.furci/updates/` 里，并通知用户手动安装。建议把应用放在用户可写的目录。
 
 ## 一次性准备（负责人）
 
@@ -35,13 +35,13 @@ Claude Guard 在后台检查、下载并安装新版本，重启后生效。本�
 在自己的 Mac 上，在仓库目录里运行：
 
 ```zsh
-go run ./cmd/claude-guard gen-update-key
+go run ./cmd/furci gen-update-key
 ```
 
 会输出两行：
 
-- `CLAUDE_GUARD_UPDATE_PUBKEY=...`：公钥，可以公开。
-- `CLAUDE_GUARD_UPDATE_PRIVKEY=...`：私钥。
+- `FURCI_UPDATE_PUBKEY=...`：公钥，可以公开。
+- `FURCI_UPDATE_PRIVKEY=...`：私钥。
 
 私钥要存进密码管理器，**不要提交到仓库，也不要发到聊天或云端会话里**。
 
@@ -57,7 +57,7 @@ gh variable set UPDATE_PUBLIC_KEY --repo MonsterQiu/claude-guard --body '<公钥
 
 ### 2. 选一个发布位置（二选一）
 
-更新包必须放在用户不登录就能下载的地址。`claude-guard` 是私有仓库，它自己的 Release 用户下载不了。
+更新包必须放在用户不登录就能下载的地址。`furci` 是私有仓库，它自己的 Release 用户下载不了。
 
 **方案 A：GitHub 公开仓库（推荐，免费，步骤最少）**
 
@@ -65,7 +65,7 @@ gh variable set UPDATE_PUBLIC_KEY --repo MonsterQiu/claude-guard --body '<公钥
 2. 创建一个 [fine-grained token](https://github.com/settings/personal-access-tokens/new)：
    - Repository access 只选这个公开仓库；
    - Permissions 里把 Contents 设为 Read and write。
-3. 在 `claude-guard` 仓库里设置：
+3. 在 `furci` 仓库里设置：
    - 变量 `UPDATE_GITHUB_REPO`，值为 `MonsterQiu/claude-guard-releases`；
    - 密钥 `UPDATE_GITHUB_TOKEN`，值为上一步的 token。
 
@@ -78,19 +78,19 @@ gh variable set UPDATE_PUBLIC_KEY --repo MonsterQiu/claude-guard --body '<公钥
 适合不想公开安装包，或者想用国内访问更快的存储。
 
 1. 建一个存储桶，开启公开读（或绑定自定义域名），拿到它对外的 `https://` 地址。
-2. 在 `claude-guard` 仓库里设置变量：
+2. 在 `furci` 仓库里设置变量：
 
 | 变量 | 说明 |
 |---|---|
 | `UPDATE_S3_BUCKET` | 存储桶名 |
-| `UPDATE_PUBLIC_BASE_URL` | 对外地址，指向 `UPDATE_S3_PREFIX` 那一层目录，例如 `https://dl.example.com/claude-guard` |
+| `UPDATE_PUBLIC_BASE_URL` | 对外地址，指向 `UPDATE_S3_PREFIX` 那一层目录，例如 `https://dl.example.com/furci` |
 | `UPDATE_S3_ENDPOINT` | R2 填 `https://<账号 ID>.r2.cloudflarestorage.com`，其他服务按服务商文档填，AWS S3 不填 |
-| `UPDATE_S3_PREFIX` | 可选，桶里的目录，例如 `claude-guard` |
+| `UPDATE_S3_PREFIX` | 可选，桶里的目录，例如 `furci` |
 | `UPDATE_S3_REGION` | 可选，R2 不填（默认 `auto`），AWS S3 填区域 |
 
 3. 设置密钥 `UPDATE_S3_ACCESS_KEY_ID` 和 `UPDATE_S3_SECRET_ACCESS_KEY`。权限只给这个桶的写入。
 
-上传后的文件布局：`<前缀>/latest.json`、`<前缀>/releases/v1.4.3/ClaudeGuard-*.zip`。
+上传后的文件布局：`<前缀>/latest.json`、`<前缀>/releases/v1.4.3/Furci-*.zip`。
 
 ## 发版
 
@@ -133,7 +133,7 @@ v1.4.2 及更早的版本没有内置更新源，不会自己发现新版本。�
 通常不需要。比如要在本机验证一次发布包时：
 
 ```zsh
-CLAUDE_GUARD_UPDATE_PRIVKEY='<私钥>' ./scripts/sign-release.sh \
+FURCI_UPDATE_PRIVKEY='<私钥>' ./scripts/sign-release.sh \
   --version 1.4.3 \
   --base-url "https://github.com/MonsterQiu/claude-guard-releases/releases/download/v1.4.3" \
   --pubkey '<公钥>'

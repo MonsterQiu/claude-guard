@@ -27,7 +27,7 @@ func readTrafficFile(t *testing.T) TrafficStats {
 // counting loses nothing, shows at once in Stats, and writes traffic.json
 // once per save interval rather than on every chunk.
 func TestTrafficMeterCountsExactlyAndThrottlesWrites(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	t.Setenv("FURCI_HOME", t.TempDir())
 	m := NewTrafficMeter()
 
 	m.AddBytes(100) // the first count saves
@@ -102,7 +102,7 @@ func TestRelayLooksForLocalProxyOncePerTTL(t *testing.T) {
 }
 
 func BenchmarkTrafficMeterAddBytesParallel(b *testing.B) {
-	b.Setenv("CLAUDE_GUARD_HOME", b.TempDir())
+	b.Setenv("FURCI_HOME", b.TempDir())
 	m := NewTrafficMeter()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
@@ -129,7 +129,7 @@ func BenchmarkUnsealUpstreamSecret(b *testing.B) {
 // traffic.json, as the panel's relay and a terminal claude's own relay do,
 // add their counts instead of overwriting each other's.
 func TestTrafficMetersInTwoProcessesAddUp(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	t.Setenv("FURCI_HOME", t.TempDir())
 	panel, terminal := NewTrafficMeter(), NewTrafficMeter()
 	panel.Stats() // both read the empty file before either saves
 	terminal.Stats()
@@ -172,7 +172,7 @@ func TestTrafficMetersInTwoProcessesAddUp(t *testing.T) {
 }
 
 func TestTrafficMeterConcurrentFlushAndStatsNeverDoubleCounts(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	t.Setenv("FURCI_HOME", t.TempDir())
 	m := NewTrafficMeter()
 	const steps = 200
 	var done atomic.Bool
@@ -202,7 +202,7 @@ func TestTrafficMeterConcurrentFlushAndStatsNeverDoubleCounts(t *testing.T) {
 }
 
 func TestClaudeFrozenMarkRoundTrip(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	t.Setenv("FURCI_HOME", t.TempDir())
 	if _, ok := ClaudeFrozenMark(); ok {
 		t.Fatal("no freeze is on record at first")
 	}
@@ -218,15 +218,15 @@ func TestClaudeFrozenMarkRoundTrip(t *testing.T) {
 
 func TestClaudeFrozenMarkDoesNotRecreateHome(t *testing.T) {
 	home := t.TempDir() + "/gone"
-	t.Setenv("CLAUDE_GUARD_HOME", home)
+	t.Setenv("FURCI_HOME", home)
 	MarkClaudeFrozen("x")
 	if _, err := os.Stat(home); !os.IsNotExist(err) {
-		t.Fatal("recording a freeze after uninstall must not recreate ~/.claude-guard")
+		t.Fatal("recording a freeze after uninstall must not recreate ~/.furci")
 	}
 }
 
 func TestSelfTestHistoryKeepsNewest(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	t.Setenv("FURCI_HOME", t.TempDir())
 	for i := range maxSelfTestRecords + 5 {
 		AppendSelfTestRecord(SelfTestRecord{Time: "2026-12-01 10:00", Passed: i, Total: 5, Worst: "ok"})
 	}
@@ -241,9 +241,9 @@ func TestSelfTestHistoryKeepsNewest(t *testing.T) {
 
 func TestSelfTestHistoryDoesNotRecreateHome(t *testing.T) {
 	home := t.TempDir() + "/gone"
-	t.Setenv("CLAUDE_GUARD_HOME", home)
+	t.Setenv("FURCI_HOME", home)
 	AppendSelfTestRecord(SelfTestRecord{Time: "2026-12-01 10:00"})
 	if _, err := os.Stat(home); !os.IsNotExist(err) {
-		t.Fatal("recording a self-test after uninstall must not recreate ~/.claude-guard")
+		t.Fatal("recording a self-test after uninstall must not recreate ~/.furci")
 	}
 }

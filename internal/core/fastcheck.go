@@ -36,7 +36,7 @@ type VerifiedExitRecord struct {
 	UpstreamFingerprint string   `json:"upstreamFingerprint"`
 }
 
-// VerifiedExitPath returns ~/.claude-guard/verified_exit.json (respecting CLAUDE_GUARD_HOME).
+// VerifiedExitPath returns ~/.furci/verified_exit.json (respecting FURCI_HOME).
 func VerifiedExitPath() string {
 	return filepath.Join(HomeDir(), "verified_exit.json")
 }
@@ -107,7 +107,7 @@ func isCompliantExit(exit ExitInfo) bool {
 
 // SaveVerifiedExit persists a compliant exit verification result to VerifiedExitPath()
 // with mode 0600. It is a no-op if exit is unreachable or restricted, if port is invalid,
-// or if HomeDir() does not exist (never recreating ~/.claude-guard after uninstall).
+// or if HomeDir() does not exist (never recreating ~/.furci after uninstall).
 func SaveVerifiedExit(cfg Config, port int, exit ExitInfo) error {
 	if port <= 0 || port > 65535 || !isCompliantExit(exit) {
 		return nil

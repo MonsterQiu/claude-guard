@@ -100,7 +100,7 @@ func FetchRemoteSubscription(ctx context.Context, subURL string, localProxyPort 
 		return TokenPayload{}, err
 	}
 	req.Header.Set("Accept", "application/json, text/plain;q=0.9")
-	req.Header.Set("User-Agent", "ClaudeGuard/"+Version)
+	req.Header.Set("User-Agent", "Furci/"+Version)
 
 	resp, err := client.Do(req)
 	if err != nil {

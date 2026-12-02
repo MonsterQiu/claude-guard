@@ -12,7 +12,7 @@ const maxGuardEvents = 30
 
 var eventsMu sync.Mutex
 
-// AppendEvent records a new protection event into ~/.claude-guard/events.jsonl (capped at the latest 30 entries).
+// AppendEvent records a new protection event into ~/.furci/events.jsonl (capped at the latest 30 entries).
 func AppendEvent(level, title, detail string) {
 	eventsMu.Lock()
 	defer eventsMu.Unlock()
@@ -65,7 +65,7 @@ func loadEventsLocked() []GuardEvent {
 }
 
 func saveEventsLocked(events []GuardEvent) {
-	// Never recreate ~/.claude-guard after "还原并卸载" removed it
+	// Never recreate ~/.furci after "还原并卸载" removed it
 	if st, err := os.Stat(HomeDir()); err != nil || !st.IsDir() {
 		return
 	}

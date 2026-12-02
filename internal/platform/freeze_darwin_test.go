@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 func darwinProcStopped(t *testing.T, pid int) bool {
@@ -55,11 +55,11 @@ func waitDarwinProcStopped(t *testing.T, pid int, wantStopped bool) {
 
 // TestRealDarwinFreezeCrashAndRestartAutoUnfreeze runs a real macOS process
 // freeze -> simulated Guard crash -> restart recovery verification against an
-// isolated child binary in a temp CLAUDE_GUARD_HOME (never touching ~/.claude-guard
+// isolated child binary in a temp FURCI_HOME (never touching ~/.furci
 // or any real /Applications/Claude.app).
 func TestRealDarwinFreezeCrashAndRestartAutoUnfreeze(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
 	if err := os.MkdirAll(core.HomeDir(), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestRealDarwinFreezeCrashAndRestartAutoUnfreeze(t *testing.T) {
 
 	adapter := &darwinAdapter{pidPattern: regexp.QuoteMeta(fakeBin)}
 
-	// 1. Guard #1 freezes the child (SIGSTOP + ~/.claude-guard/frozen) and crashes.
+	// 1. Guard #1 freezes the child (SIGSTOP + ~/.furci/frozen) and crashes.
 	guard1 := &Controller{adapter: adapter}
 	if !guard1.adapter.FreezeClaudeDesktop() {
 		t.Fatal("darwinAdapter.FreezeClaudeDesktop did not freeze isolated child")

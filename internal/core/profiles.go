@@ -39,12 +39,12 @@ func (p AccountProfile) ChannelSummary() string {
 
 var profilesMu sync.Mutex
 
-// ProfilesPath returns ~/.claude-guard/profiles.json (respecting CLAUDE_GUARD_HOME).
+// ProfilesPath returns ~/.furci/profiles.json (respecting FURCI_HOME).
 func ProfilesPath() string {
 	return filepath.Join(HomeDir(), "profiles.json")
 }
 
-// ProfileDataDir returns ~/.claude-guard/profiles/<id>/user-data for a validated profile ID,
+// ProfileDataDir returns ~/.furci/profiles/<id>/user-data for a validated profile ID,
 // or an empty string if id fails path-safety validation.
 func ProfileDataDir(id string) string {
 	id = strings.TrimSpace(id)
@@ -217,7 +217,7 @@ func UpsertProfile(p AccountProfile) ([]AccountProfile, error) {
 	return existing, nil
 }
 
-// DeleteProfile removes the profile from profiles.json and deletes its ~/.claude-guard/profiles/<id> directory.
+// DeleteProfile removes the profile from profiles.json and deletes its ~/.furci/profiles/<id> directory.
 func DeleteProfile(id string) ([]AccountProfile, error) {
 	profilesMu.Lock()
 	defer profilesMu.Unlock()

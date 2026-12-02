@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 // How often the guard fetches the remote subscription by itself: daily, and

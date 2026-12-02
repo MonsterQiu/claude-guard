@@ -69,8 +69,8 @@ func signedFeed(t *testing.T, version, dist, priv string) *httptest.Server {
 func everyPlatformDist(t *testing.T, exeContent string) string {
 	t.Helper()
 	dist := t.TempDir()
-	for _, name := range []string{"ClaudeGuard-Windows-x64.zip", "ClaudeGuard-macOS-Universal.zip"} {
-		createTestZip(t, filepath.Join(dist, name), map[string][]byte{"ClaudeGuard.exe": []byte(exeContent)})
+	for _, name := range []string{"Furci-Windows-x64.zip", "Furci-macOS-Universal.zip"} {
+		createTestZip(t, filepath.Join(dist, name), map[string][]byte{"Furci.exe": []byte(exeContent)})
 	}
 	return dist
 }
@@ -89,7 +89,7 @@ func TestCheckForUpdate_RefusesWithoutPublicKey(t *testing.T) {
 }
 
 func TestInstallUpdate_ChecksSignaturesAndRemovesDownload(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	t.Setenv("FURCI_HOME", t.TempDir())
 	pub, priv, err := GenerateUpdateKeypair()
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +104,7 @@ func TestInstallUpdate_ChecksSignaturesAndRemovesDownload(t *testing.T) {
 		t.Fatalf("CheckForUpdate: %v", err)
 	}
 
-	exe := filepath.Join(t.TempDir(), "ClaudeGuard.exe")
+	exe := filepath.Join(t.TempDir(), "Furci.exe")
 	if err := os.WriteFile(exe, []byte("exe-v1"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestInstallUpdate_ChecksSignaturesAndRemovesDownload(t *testing.T) {
 
 func TestCleanupUpdateDownloads(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", home)
+	t.Setenv("FURCI_HOME", home)
 	updates := filepath.Join(home, "updates")
 	for _, name := range []string{"v1.4.1", "v1.4.2", "v1.5.0", "junk"} {
 		if err := os.MkdirAll(filepath.Join(updates, name), 0o755); err != nil {
@@ -155,7 +155,7 @@ func TestCleanupUpdateDownloads(t *testing.T) {
 }
 
 func TestNoteRunningVersion(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	t.Setenv("FURCI_HOME", t.TempDir())
 	steps := []struct{ run, wantPrev string }{
 		{"1.4.2", ""},      // first start: nothing to compare with
 		{"1.4.2", ""},      // same version again
@@ -170,7 +170,7 @@ func TestNoteRunningVersion(t *testing.T) {
 	}
 
 	gone := filepath.Join(t.TempDir(), "uninstalled")
-	t.Setenv("CLAUDE_GUARD_HOME", gone)
+	t.Setenv("FURCI_HOME", gone)
 	NoteRunningVersion("1.5.0")
 	if _, err := os.Stat(gone); !os.IsNotExist(err) {
 		t.Fatalf("NoteRunningVersion recreated the removed state directory: %v", err)
@@ -229,9 +229,9 @@ func TestBundleSwapHelper_SwapsAndReopens(t *testing.T) {
 		t.Skip("the swap helper is the macOS /bin/sh script")
 	}
 	dir := t.TempDir()
-	target := filepath.Join(dir, "Claude Guard.app")
-	work := filepath.Join(dir, ".Claude Guard.app.update-1")
-	newApp := filepath.Join(work, "unpacked", "Claude Guard.app")
+	target := filepath.Join(dir, "Furci.app")
+	work := filepath.Join(dir, ".Furci.app.update-1")
+	newApp := filepath.Join(work, "unpacked", "Furci.app")
 	writeVersionFile(t, target, "old")
 	writeVersionFile(t, newApp, "new")
 
@@ -251,13 +251,13 @@ func TestBundleSwapHelper_FailedSwapKeepsOldAppAndNoRelaunchUnlessAsked(t *testi
 		t.Skip("the swap helper is the macOS /bin/sh script")
 	}
 	dir := t.TempDir()
-	target := filepath.Join(dir, "Claude Guard.app")
-	work := filepath.Join(dir, ".Claude Guard.app.update-2")
+	target := filepath.Join(dir, "Furci.app")
+	work := filepath.Join(dir, ".Furci.app.update-2")
 	writeVersionFile(t, target, "old")
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	missing := filepath.Join(work, "unpacked", "Claude Guard.app") // the new bundle is gone
+	missing := filepath.Join(work, "unpacked", "Furci.app") // the new bundle is gone
 
 	if opened := runSwapHelper(t, target, missing, work, false); opened != "" {
 		t.Fatalf("opener called with %q without a relaunch request", opened)
@@ -283,7 +283,7 @@ func TestStartBundleSwapHelper_ReplacesEarlierHelper(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	target := filepath.Join(dir, "Claude Guard.app")
+	target := filepath.Join(dir, "Furci.app")
 	if err := startBundleSwapHelper(app.Process.Pid, target, filepath.Join(work1, "new.app"), work1, "/bin/true"); err != nil {
 		t.Fatal(err)
 	}

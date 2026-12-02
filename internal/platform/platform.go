@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 // Adapter abstracts OS-specific anti-leak enforcement across macOS and Windows.
@@ -634,7 +634,7 @@ func (c *Controller) IsKernelAutoTaskInstalled() bool {
 	return c.adapter.IsKernelAutoTaskInstalled()
 }
 
-// SetKernelAutoTask registers or removes the Windows logon scheduled task ("ClaudeGuardWFPHelper")
+// SetKernelAutoTask registers or removes the Windows logon scheduled task ("FurciWFPHelper")
 // that holds dynamic WFP filters without repeated UAC prompts across reboots.
 func (c *Controller) SetKernelAutoTask(enabled bool) error {
 	cfg := core.LoadConfig()
@@ -781,7 +781,7 @@ func (c *Controller) SelectBestFromPool(ctx context.Context) (core.PoolSelection
 }
 
 func (c *Controller) UninstallAll() error {
-	c.stopUpdateLoop() // its downloads would recreate ~/.claude-guard
+	c.stopUpdateLoop() // its downloads would recreate ~/.furci
 	c.mu.Lock()
 	c.upd = updateStatus{}
 	c.mu.Unlock()
@@ -1472,7 +1472,7 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 	if cfg.ChannelMode == core.ChannelLocal && !exitInfo.Protocol.SupportsHTTP() {
 		core.ClearVerifiedExit()
 		core.AppendEvent("block", "拦截纯 SOCKS5 端口 CLI 启动", fmt.Sprintf("127.0.0.1:%d 仅支持 SOCKS5", port))
-		fmt.Fprintf(os.Stderr, "\n⛔ [Furci 防直连拦截] 本地端口 127.0.0.1:%d 只支持 SOCKS5，Claude Code 需要 HTTP 代理。\n   请在代理软件中改用 mixed / HTTP 端口，或在 Claude Guard「网络」页配置专属静态 IP。\n\n", port)
+		fmt.Fprintf(os.Stderr, "\n⛔ [Furci 防直连拦截] 本地端口 127.0.0.1:%d 只支持 SOCKS5，Claude Code 需要 HTTP 代理。\n   请在代理软件中改用 mixed / HTTP 端口，或在 Furci「网络」页配置专属静态 IP。\n\n", port)
 		return 78
 	}
 

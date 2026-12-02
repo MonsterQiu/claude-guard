@@ -4,14 +4,14 @@
 # 用法示例：
 #   ./scripts/sign-release.sh \
 #     --version 1.4.0 \
-#     --base-url "https://updates.claude-guard.example/releases/v1.4.0" \
-#     [--privkey "$CLAUDE_GUARD_UPDATE_PRIVKEY"] \
-#     [--pubkey "$CLAUDE_GUARD_UPDATE_PUBKEY"] \
+#     --base-url "https://updates.furci.example/releases/v1.4.0" \
+#     [--privkey "$FURCI_UPDATE_PRIVKEY"] \
+#     [--pubkey "$FURCI_UPDATE_PUBKEY"] \
 #     [--dist dist] \
 #     [--notes "修复问题并优化体验"] \
 #     [--out dist/latest.json]
 #
-# 私钥优先从环境变量 CLAUDE_GUARD_UPDATE_PRIVKEY 读取（不会出现在进程列表里）。给出 --pubkey
+# 私钥优先从环境变量 FURCI_UPDATE_PRIVKEY 读取（不会出现在进程列表里）。给出 --pubkey
 # （应用内置的公钥）时，私钥与之不匹配会直接报错，避免发出所有已安装应用都会拒绝的更新。
 # 发布流程见 docs/UPDATES.md；正式发版由 GitHub Actions 自动签名，一般不需要手动运行本脚本。
 
@@ -20,7 +20,7 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 用法: ./scripts/sign-release.sh --version <版本号> --base-url <HTTPS基础URL> [--privkey <Ed25519私钥>] [--pubkey <应用内置公钥>] [--dist <目录>] [--notes <更新说明>] [--out <输出路径>]
-示例: ./scripts/sign-release.sh --version 1.4.0 --base-url "https://updates.isp.example/releases/v1.4.0" --privkey "$CLAUDE_GUARD_UPDATE_PRIVKEY" --dist dist --notes "v1.4.0 正式版"
+示例: ./scripts/sign-release.sh --version 1.4.0 --base-url "https://updates.isp.example/releases/v1.4.0" --privkey "$FURCI_UPDATE_PRIVKEY" --dist dist --notes "v1.4.0 正式版"
 EOF
 }
 
@@ -37,9 +37,9 @@ need_val() {
 }
 
 VERSION="${VERSION:-}"
-BASE_URL="${CLAUDE_GUARD_UPDATE_BASE_URL:-}"
-PRIVKEY="${CLAUDE_GUARD_UPDATE_PRIVKEY:-}"
-PUBKEY="${CLAUDE_GUARD_UPDATE_PUBKEY:-}"
+BASE_URL="${FURCI_UPDATE_BASE_URL:-}"
+PRIVKEY="${FURCI_UPDATE_PRIVKEY:-}"
+PUBKEY="${FURCI_UPDATE_PUBKEY:-}"
 DIST_DIR="dist"
 NOTES=""
 OUT_FILE=""
@@ -108,7 +108,7 @@ if [[ -z "$BASE_URL" ]]; then
   exit 1
 fi
 if [[ -z "$PRIVKEY" ]]; then
-  echo "错误: 必须通过 --privkey 或环境变量 CLAUDE_GUARD_UPDATE_PRIVKEY 提供 Ed25519 私钥" >&2
+  echo "错误: 必须通过 --privkey 或环境变量 FURCI_UPDATE_PRIVKEY 提供 Ed25519 私钥" >&2
   usage
   exit 1
 fi
@@ -143,7 +143,7 @@ if [[ -n "$NOTES" ]]; then
   CMD_ARGS+=(--notes "$NOTES")
 fi
 
-CLAUDE_GUARD_UPDATE_PRIVKEY="$PRIVKEY" CLAUDE_GUARD_UPDATE_PUBKEY="$PUBKEY" \
+FURCI_UPDATE_PRIVKEY="$PRIVKEY" FURCI_UPDATE_PUBKEY="$PUBKEY" \
   go run ./cmd/sign-release "${CMD_ARGS[@]}"
 
 echo "==> 已生成签名更新清单: $OUT_FILE"

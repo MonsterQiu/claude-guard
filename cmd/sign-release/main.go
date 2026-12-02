@@ -1,9 +1,9 @@
 // Command sign-release signs a release's packages into the update manifest (latest.json) that
-// installed apps check. It does what `claude-guard sign-release` does, but builds on Linux too,
+// installed apps check. It does what `furci sign-release` does, but builds on Linux too,
 // where the release workflow publishes updates, and it takes the private key only from
-// CLAUDE_GUARD_UPDATE_PRIVKEY, never from an argument that other processes could read.
+// FURCI_UPDATE_PRIVKEY, never from an argument that other processes could read.
 //
-//	CLAUDE_GUARD_UPDATE_PRIVKEY=… go run ./cmd/sign-release --version 1.4.3 \
+//	FURCI_UPDATE_PRIVKEY=… go run ./cmd/sign-release --version 1.4.3 \
 //	  --base-url https://example.com/releases/v1.4.3 [--dist dist] [--notes-file notes.txt] \
 //	  [--update-pubkey KEY] [--out dist/latest.json]
 package main
@@ -15,7 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 func main() {

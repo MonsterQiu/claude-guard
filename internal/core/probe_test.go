@@ -141,7 +141,7 @@ func TestDetectProxyProtocol(t *testing.T) {
 }
 
 func TestConfigCacheReloadsOnChange(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	t.Setenv("FURCI_HOME", t.TempDir())
 	var cache ConfigCache
 
 	if cache.Get().Enabled {
@@ -162,7 +162,7 @@ func TestConfigCacheReloadsOnChange(t *testing.T) {
 	}
 	// Make the change visible even on file systems with coarse timestamps.
 	later := time.Now().Add(2 * time.Second)
-	if err := os.Chtimes(filepath.Join(os.Getenv("CLAUDE_GUARD_HOME"), "config.json"), later, later); err != nil {
+	if err := os.Chtimes(filepath.Join(os.Getenv("FURCI_HOME"), "config.json"), later, later); err != nil {
 		t.Fatal(err)
 	}
 	if cache.Get().Enabled {

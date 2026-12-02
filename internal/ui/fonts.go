@@ -36,7 +36,7 @@ var loadFonts = sync.OnceValue(func() bool {
 			err = ui.RegisterFont(data, uiFont)
 		}
 		if err != nil {
-			log.Printf("claude-guard: UI font %s unavailable, using the system font: %v", face, err)
+			log.Printf("furci: UI font %s unavailable, using the system font: %v", face, err)
 			return false
 		}
 	}

@@ -368,7 +368,7 @@ func DiscoverPresetBundle(selfExe string) (PresetBundle, bool) {
 	candidates := []string{
 		filepath.Join(exeDir, "..", "Resources", "preset.json"),
 		filepath.Join(exeDir, "preset.json"),
-		filepath.Join(exeDir, "..", "..", "..", "preset.json"), // Sibling to "Claude Guard.app"
+		filepath.Join(exeDir, "..", "..", "..", "preset.json"), // Sibling to "Furci.app"
 	}
 	for _, p := range candidates {
 		if data, err := os.ReadFile(p); err == nil {
