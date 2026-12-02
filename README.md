@@ -72,9 +72,10 @@ chmod +x ./scripts/bundle-ip.sh
   --expires 2026-12-31
 ./dist/claude-guard-darwin-arm64 import-token "cg1://..."
 
-# 5. 自动更新：生成 Ed25519 更新密钥（一次性），之后推送 v* tag 由 GitHub Actions 自动构建、签名并发布
+# 5. 自动更新：生成 Ed25519 更新密钥（一次性）；之后把版本号改动合并到 main，CI 通过后自动打 tag、构建、签名并发布
+#    （改 mygo.json 与 internal/core/types.go 的版本号，更新内容写在 docs/releases/v<版本号>.md）
 go run ./cmd/claude-guard gen-update-key
-git tag -a v1.4.3 -m "更新说明" && git push origin v1.4.3
+git tag -a v1.4.6 -F docs/releases/v1.4.6.md && git push origin v1.4.6   # 也可手动打 tag 发版
 # 本地构建时内置更新源：UPDATE_MANIFEST_URL=... UPDATE_PUBLIC_KEY=... ./scripts/package.sh
 # 完整步骤（发布位置、仓库变量与密钥、老版本过渡）见 docs/UPDATES.md
 ```

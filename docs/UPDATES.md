@@ -94,12 +94,14 @@ gh variable set UPDATE_PUBLIC_KEY --repo MonsterQiu/claude-guard --body '<公钥
 
 ## 发版
 
-1. 写好代码，按需修改 `mygo.json` 里的版本号（以 tag 为准）。
-2. 打一个带说明的 tag 并推送。tag 的说明就是应用里显示的「更新内容」；不写的话，用被打 tag 的那个提交的标题。
+1. 写好代码，把 `mygo.json` 和 `internal/core/types.go` 里的版本号改成新版本，再写好 `docs/releases/v<版本号>.md`：它就是应用里显示的「更新内容」，第一行是标题。
+2. 合并到 main。CI 通过后，GitHub Actions 的「Tag Release」给 CI 测过的那个提交打上 `v<版本号>` 的 tag（说明取自上面的文件，没有这个文件时用提交标题），并启动「Build Desktop Releases」。tag 已存在时什么也不做；版本号不比已有的 tag 新时报错，不发布。
+
+   也可以像以前一样手动打 tag 并推送，推送后同样会自动构建发布：
 
    ```zsh
-   git tag -a v1.4.3 -m "修复：……" -m "新增：……"
-   git push origin v1.4.3
+   git tag -a v1.4.6 -F docs/releases/v1.4.6.md
+   git push origin v1.4.6
    ```
 
 3. GitHub Actions 的「Build Desktop Releases」会自动完成：
