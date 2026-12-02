@@ -272,7 +272,7 @@ func TestUpstreamCandidateLocalProxyHintWhenUnchained(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
-	info, chainPort, err := ctrl.TestUpstreamCandidate(ctx, core.UpstreamConfig{
+	res, err := ctrl.TestUpstreamCandidate(ctx, core.UpstreamConfig{
 		Protocol: core.UpstreamProtoAuto,
 		Host:     "198.51.100.250", // RFC 5737 TEST-NET-2 non-routable overseas placeholder
 		Port:     10002,
@@ -281,10 +281,15 @@ func TestUpstreamCandidateLocalProxyHintWhenUnchained(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TestUpstreamCandidate returned unexpected error: %v", err)
 	}
-	if info.Reachable || chainPort != 0 {
-		t.Fatalf("expected unreachable with chainPort=0, got info=%+v chainPort=%d", info, chainPort)
+	if res.OK || res.Exit.Reachable || res.ChainPort != 0 || res.LocalProxy != 0 {
+		t.Fatalf("expected unreachable with no local proxy, got %+v", res)
 	}
-	if !strings.Contains(info.Message, "无法直连海外上游，请先开启本地代理软件") {
-		t.Fatalf("expected actionable local proxy hint, got %q", info.Message)
+	// Where the network refuses the address at once (as in some sandboxes) rather than
+	// letting the dial time out, the test says so instead.
+	if res.Problem != "连不上节点，本机也没有打开代理软件" && res.Problem != "节点拒绝连接" {
+		t.Fatalf("expected an actionable reason, got %q", res.Problem)
+	}
+	if res.Fix == "" {
+		t.Fatal("expected a fix")
 	}
 }

@@ -2,9 +2,7 @@ package platform
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net"
 	"os"
 	"runtime"
 	"strings"
@@ -486,57 +484,39 @@ func (c *Controller) RefreshRemoteSubscription(ctx context.Context) (core.Status
 	return c.RefreshStatus(ctx), err
 }
 
-func (c *Controller) TestUpstreamCandidate(ctx context.Context, u core.UpstreamConfig) (core.ExitInfo, int, error) {
+// TestUpstreamCandidate tests node u through a temporary relay: where it exits, how pure its
+// IP is and which way the connection went, with a plain-language reason and fix when it fails.
+func (c *Controller) TestUpstreamCandidate(ctx context.Context, u core.UpstreamConfig) (core.UpstreamTestResult, error) {
 	if !u.IsValid() {
-		return core.ExitInfo{}, 0, fmt.Errorf("请先填写有效的代理主机和端口")
+		return core.UpstreamTestResult{}, fmt.Errorf("请先填写有效的代理主机和端口")
 	}
 	tmpRelay := core.NewRelayServer(u, c.adapter.DetectSystemProxyPort, core.WithAllowClaudeOnly(true))
 	port, err := tmpRelay.Start()
 	if err != nil {
-		return core.ExitInfo{}, 0, err
+		return core.UpstreamTestResult{}, err
 	}
 	defer tmpRelay.Stop()
 
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	info := core.ProbeExitViaProxy(probeCtx, port)
-	chainPort := tmpRelay.LastChainPort()
-	if !info.Reachable {
-		dialMode := strings.ToLower(strings.TrimSpace(u.DialMode))
-		if dialMode == "" {
-			dialMode = core.DialAuto
+	res := core.UpstreamTestResult{DialMode: u.DialMode}
+	res.Exit = core.ProbeExitViaProxy(probeCtx, port)
+	timedOut := probeCtx.Err() != nil
+	res.LocalProxy = tmpRelay.FoundLocalProxyPort()
+	var dialErr error
+	if res.Exit.Reachable {
+		res.ChainPort = tmpRelay.LastChainPort() // the route the probe's connection went
+		if !res.Exit.Restricted && ctx.Err() == nil {
+			purityCtx, cancelPurity := context.WithTimeout(ctx, 4*time.Second)
+			res.Purity = core.ProbeIPPurity(purityCtx, port, core.ProtoHTTP, res.Exit)
+			cancelPurity()
 		}
-		lastErr := tmpRelay.LastDialError()
-		switch {
-		// Every credentials error says 账号或密码 (the 407 one too); a bare "407" would also
-		// match a port number in a network error.
-		case lastErr != nil && strings.Contains(lastErr.Error(), "账号或密码"):
-			info.Message = lastErr.Error()
-		case dialMode != core.DialDirect && chainPort == 0 && (probeCtx.Err() != nil || isDialTimeoutOrUnreachable(lastErr) || dialMode == core.DialChain):
-			info.Message = "无法直连海外上游，请先开启本地代理软件（如 Clash / v2rayN / 小火箭）供借道穿墙"
-		}
+	} else {
+		res.ChainPort = 0
+		dialErr = tmpRelay.LastDialError()
 	}
-	return info, chainPort, nil
-}
-
-func isDialTimeoutOrUnreachable(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
-		return true
-	}
-	s := strings.ToLower(err.Error())
-	for _, kw := range []string{"timeout", "deadline exceeded", "unreachable", "connection reset", "no route to host", "无法借道"} {
-		if strings.Contains(s, kw) {
-			return true
-		}
-	}
-	return false
+	core.ExplainUpstreamTest(&res, dialErr, timedOut)
+	return res, nil
 }
 
 func (c *Controller) UpdatePortPreference(ctx context.Context, customPort int, autoPort bool) (core.StatusSnapshot, error) {

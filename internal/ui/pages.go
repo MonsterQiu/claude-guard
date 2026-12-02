@@ -1118,6 +1118,9 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 			toggleSwitch(c, p, &d.upAllowClaudeOnly, "只放行 Claude 域名", d.modalBusy)
 		})
 
+		if d.upTest != nil {
+			testResultCard(c, p, *d.upTest)
+		}
 		dialogFeedback(c, p, d.modalFeedback, d.modalLevel)
 
 		ui.Row(c).Gap(8).Padding(4, 0, 0, 0).Shrink(0).Children(func() {
