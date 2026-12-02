@@ -63,14 +63,24 @@ func signedFeed(t *testing.T, version, dist, priv string) *httptest.Server {
 	return srv
 }
 
+// everyPlatformDist is a release directory holding the same .exe package under each platform's
+// name, so that a feed of it offers an update on whatever OS the test runs, and whichever
+// package that OS picks installs into an .exe.
+func everyPlatformDist(t *testing.T, exeContent string) string {
+	t.Helper()
+	dist := t.TempDir()
+	for _, name := range []string{"ClaudeGuard-Windows-x64.zip", "ClaudeGuard-macOS-Universal.zip"} {
+		createTestZip(t, filepath.Join(dist, name), map[string][]byte{"ClaudeGuard.exe": []byte(exeContent)})
+	}
+	return dist
+}
+
 func TestCheckForUpdate_RefusesWithoutPublicKey(t *testing.T) {
 	_, priv, err := GenerateUpdateKeypair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	dist := t.TempDir()
-	createTestZip(t, filepath.Join(dist, "ClaudeGuard-Windows-x64.zip"), map[string][]byte{"ClaudeGuard.exe": []byte("v9")})
-	srv := signedFeed(t, "9.9.9", dist, priv)
+	srv := signedFeed(t, "9.9.9", everyPlatformDist(t, "v9"), priv)
 
 	res, m, err := CheckForUpdate(context.Background(), srv.URL+"/latest.json", "1.0.0", "", UpdateRoute{})
 	if !errors.Is(err, ErrUpdateKeyMissing) || res.Available || m != nil {
@@ -88,12 +98,7 @@ func TestInstallUpdate_ChecksSignaturesAndRemovesDownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The same package under every platform's name, so that whichever this OS picks is an .exe zip.
-	dist := t.TempDir()
-	for _, name := range []string{"ClaudeGuard-Windows-x64.zip", "ClaudeGuard-macOS-Universal.zip"} {
-		createTestZip(t, filepath.Join(dist, name), map[string][]byte{"ClaudeGuard.exe": []byte("exe-v9")})
-	}
-	srv := signedFeed(t, "9.9.9", dist, priv)
+	srv := signedFeed(t, "9.9.9", everyPlatformDist(t, "exe-v9"), priv)
 	_, m, err := CheckForUpdate(context.Background(), srv.URL+"/latest.json", "1.0.0", pub, UpdateRoute{})
 	if err != nil || m == nil {
 		t.Fatalf("CheckForUpdate: %v", err)
@@ -316,9 +321,7 @@ func TestUpdateRoute_DedicatedIPPastClaudeOnlyLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dist := t.TempDir()
-	createTestZip(t, filepath.Join(dist, "ClaudeGuard-Windows-x64.zip"), map[string][]byte{"ClaudeGuard.exe": []byte("v9")})
-	srv := signedFeed(t, "9.9.9", dist, priv)
+	srv := signedFeed(t, "9.9.9", everyPlatformDist(t, "v9"), priv)
 
 	upLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -368,9 +371,7 @@ func TestUpdateRoute_FailingDialFallsBackToDirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dist := t.TempDir()
-	createTestZip(t, filepath.Join(dist, "ClaudeGuard-Windows-x64.zip"), map[string][]byte{"ClaudeGuard.exe": []byte("v9")})
-	srv := signedFeed(t, "9.9.9", dist, priv)
+	srv := signedFeed(t, "9.9.9", everyPlatformDist(t, "v9"), priv)
 
 	var dials atomic.Int32
 	failing := func(context.Context, string, string) (net.Conn, error) {
