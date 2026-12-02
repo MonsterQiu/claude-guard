@@ -166,6 +166,7 @@ type Config struct {
 	GuardDesktopLaunch     bool             `json:"guardDesktopLaunch"`
 	ProtectIDEExtensions   bool             `json:"protectIdeExtensions"`
 	FastTerminalLaunch     *bool            `json:"fastTerminalLaunch,omitempty"`
+	AutoUpdate             *bool            `json:"autoUpdate,omitempty"`
 	KernelAutoTask         bool             `json:"kernelAutoTask,omitempty"`
 	AppliedBundleID        string           `json:"appliedBundleId,omitempty"`
 	SafeTimezone           string           `json:"safeTimezone,omitempty"`
@@ -182,6 +183,18 @@ func (c Config) FastTerminalLaunchEnabled() bool {
 func (c *Config) SetFastTerminalLaunch(enabled bool) {
 	v := enabled
 	c.FastTerminalLaunch = &v
+}
+
+// AutoUpdateEnabled reports whether newer signed releases are downloaded and installed in the
+// background, to take effect at the next start. Defaults to true when unset.
+func (c Config) AutoUpdateEnabled() bool {
+	return c.AutoUpdate == nil || *c.AutoUpdate
+}
+
+// SetAutoUpdate sets AutoUpdate without mutating any shared bool pointer.
+func (c *Config) SetAutoUpdate(enabled bool) {
+	v := enabled
+	c.AutoUpdate = &v
 }
 
 func DefaultConfig() Config {
@@ -288,6 +301,12 @@ type StatusSnapshot struct {
 	KernelAutoTask         bool     `json:"kernelAutoTask,omitempty"`
 	PoolCount              int      `json:"poolCount"`
 	UpdateAvailableVersion string   `json:"updateAvailableVersion,omitempty"`
+	UpdateReadyVersion     string   `json:"updateReadyVersion,omitempty"` // installed, takes effect after a restart
+	UpdateNotes            string   `json:"updateNotes,omitempty"`
+	UpdateStatus           string   `json:"updateStatus,omitempty"` // the last check or download, for the System page
+	UpdateBusy             bool     `json:"updateBusy,omitempty"`   // a check or download is running
+	UpdateConfigured       bool     `json:"updateConfigured"`       // an update URL and signing key are set
+	AutoUpdate             bool     `json:"autoUpdate"`
 	UpdateURL              string   `json:"updateUrl,omitempty"`
 	ProtectedIDEs          []string `json:"protectedIdes,omitempty"`
 	ExitRestricted         bool     `json:"exitRestricted"`

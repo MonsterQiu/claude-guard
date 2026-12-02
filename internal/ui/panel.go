@@ -99,6 +99,7 @@ type DesktopUI struct {
 	guardDeskOn       bool
 	ideProtectOn      bool
 	fastLaunchOn      bool
+	autoUpdateOn      bool
 	kernelAutoTaskOn  bool
 	allowClaudeOnlyOn bool
 	updateURLInput    string
@@ -190,6 +191,7 @@ func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
 		guardDeskOn:       cfg.GuardDesktopLaunch,
 		ideProtectOn:      cfg.ProtectIDEExtensions,
 		fastLaunchOn:      cfg.FastTerminalLaunchEnabled(),
+		autoUpdateOn:      cfg.AutoUpdateEnabled(),
 		kernelAutoTaskOn:  cfg.KernelAutoTask,
 		allowClaudeOnlyOn: cfg.AllowClaudeOnly,
 		updateURLInput:    effUpdateURL,
@@ -253,6 +255,7 @@ func RenderPreview(pv Preview) *image.RGBA {
 		guardDeskOn:        pv.Snap.GuardDesktopLaunch,
 		ideProtectOn:       pv.Snap.ProtectIDEExtensions,
 		fastLaunchOn:       pv.Snap.FastTerminalLaunch,
+		autoUpdateOn:       pv.Snap.AutoUpdate,
 		kernelAutoTaskOn:   pv.Snap.KernelAutoTask,
 		allowClaudeOnlyOn:  pv.Snap.AllowClaudeOnly,
 		updateURLInput:     pv.Snap.UpdateURL,
@@ -725,6 +728,7 @@ func (d *DesktopUI) applySnapshot(snap core.StatusSnapshot) {
 	d.guardDeskOn = snap.GuardDesktopLaunch
 	d.ideProtectOn = snap.ProtectIDEExtensions
 	d.fastLaunchOn = snap.FastTerminalLaunch
+	d.autoUpdateOn = snap.AutoUpdate
 	d.kernelAutoTaskOn = snap.KernelAutoTask
 	d.allowClaudeOnlyOn = snap.AllowClaudeOnly
 	effURL, _ := core.ResolveEffectiveUpdateSettings(d.cfg.UpdateURL, d.cfg.UpdatePublicKey)
@@ -890,11 +894,25 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 			d.ShowWindow()
 		}},
 		mygo.Separator(),
+		d.trayUpdateItem(),
 		{Label: "退出 Claude Guard", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.quitting = true
 			mygo.App.Quit()
 		}},
 	})
+}
+
+// trayUpdateItem offers the restart into an update installed in the background, and is
+// hidden while there is none.
+func (d *DesktopUI) trayUpdateItem() *mygo.MenuItem {
+	ver := d.snap.UpdateReadyVersion
+	return &mygo.MenuItem{
+		Label:  "重启并更新到 v" + ver,
+		Hidden: ver == "",
+		Click: func(*mygo.MenuItem, *mygo.Window) {
+			d.triggerRestartToUpdate()
+		},
+	}
 }
 
 func (d *DesktopUI) ShowWindow() {
@@ -1165,7 +1183,7 @@ func (d *DesktopUI) navAlert(id string) tone {
 			return toneWarn
 		}
 	case pageSystem:
-		if d.snap.UpdateAvailableVersion != "" {
+		if d.snap.UpdateAvailableVersion != "" || d.snap.UpdateReadyVersion != "" {
 			return toneGood
 		}
 	}
@@ -2038,15 +2056,39 @@ func (d *DesktopUI) triggerCheckUpdate() {
 				d.report(toneBad, "检查更新失败："+err.Error())
 				return
 			}
-			if res.Available {
+			switch {
+			case res.Available && snap.UpdateReadyVersion == core.NormalizeSemver(res.LatestVersion):
+				d.report(toneGood, fmt.Sprintf("v%s 已就绪，重启后生效", snap.UpdateReadyVersion))
+			case res.Available && snap.AutoUpdate:
+				d.report(toneGood, fmt.Sprintf("发现新版本 v%s（签名校验通过），正在后台下载", res.LatestVersion))
+			case res.Available:
 				d.report(toneGood, fmt.Sprintf("发现新版本 v%s（签名校验通过）", res.LatestVersion))
-			} else {
+			default:
 				d.report(toneGood, fmt.Sprintf("当前已是最新版本 v%s", core.Version))
 			}
 		})
 	}()
 }
 
+// triggerRestartToUpdate restarts Claude Guard into the update installed in the background.
+func (d *DesktopUI) triggerRestartToUpdate() {
+	if d.busy {
+		return
+	}
+	d.quitting = true
+	if core.RequestUpdateRelaunch() {
+		// macOS: the helper that swaps the app bundle once this process has exited opens the
+		// new version; mygo's Relaunch would open the old bundle before the swap.
+		mygo.App.Quit()
+		return
+	}
+	// Windows: the new executable is in place already. The argument only keeps the arguments
+	// of a launch at login (--tray-only) from hiding the window the user restarts from.
+	mygo.App.Relaunch("--after-update")
+}
+
+// triggerApplyUpdate downloads the newer release in the background: the System page shows the
+// download, and a notification tells when it is ready.
 func (d *DesktopUI) triggerApplyUpdate() {
 	if d.busy || d.ctrl == nil {
 		return
@@ -2055,29 +2097,24 @@ func (d *DesktopUI) triggerApplyUpdate() {
 	needSave := rawURL != strings.TrimSpace(d.savedUpdateURL)
 	pubKey := d.savedUpdatePubKey
 	d.busy = true
-	d.progress("正在下载并校验更新包…")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
+		var saveErr, err error
 		if needSave {
-			if err := d.ctrl.SaveUpdateSettings(rawURL, pubKey); err != nil {
-				d.dispatchUI(func() {
-					d.busy = false
-					d.report(toneBad, "更新源无效："+err.Error())
-				})
-				return
-			}
+			saveErr = d.ctrl.SaveUpdateSettings(rawURL, pubKey)
 		}
-		summary, err := d.ctrl.ApplyAppUpdate(ctx)
-		snap := d.ctrl.RefreshStatus(context.Background())
+		if saveErr == nil {
+			err = d.ctrl.StartAppUpdateDownload()
+		}
 		d.dispatchUI(func() {
 			d.busy = false
-			d.applySnapshot(snap)
-			if err != nil {
+			switch {
+			case saveErr != nil:
+				d.report(toneBad, "更新源无效："+saveErr.Error())
+			case err != nil:
 				d.report(toneBad, "更新下载失败："+err.Error())
-				return
+			default:
+				d.report(toneGood, "正在后台下载更新，校验完成后会通知你")
 			}
-			d.report(toneGood, summary)
 		})
 	}()
 }

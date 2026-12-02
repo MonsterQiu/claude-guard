@@ -1,0 +1,306 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestResolveEffectiveUpdateSettings_BuiltinKeyWins(t *testing.T) {
+	t.Setenv(EnvUpdateURL, "")
+	t.Setenv(EnvUpdatePubKey, "")
+	oldURL, oldKey := BuiltinUpdateURL, BuiltinUpdatePublicKey
+	t.Cleanup(func() { BuiltinUpdateURL, BuiltinUpdatePublicKey = oldURL, oldKey })
+	BuiltinUpdateURL, BuiltinUpdatePublicKey = "https://dl.example.com/cg/", "builtin-key"
+
+	// A mirror in the config is used, but never a key from it (an activation code can set both).
+	gotURL, gotKey := ResolveEffectiveUpdateSettings("https://mirror.example.com/latest.json", "config-key")
+	if gotURL != "https://mirror.example.com/latest.json" || gotKey != "builtin-key" {
+		t.Fatalf("with config = (%q, %q), want the mirror and the built-in key", gotURL, gotKey)
+	}
+	gotURL, gotKey = ResolveEffectiveUpdateSettings("", "")
+	if gotURL != "https://dl.example.com/cg/latest.json" || gotKey != "builtin-key" {
+		t.Fatalf("built-in only = (%q, %q)", gotURL, gotKey)
+	}
+
+	// Builds without a key (development, v1.4.x) take the config's.
+	BuiltinUpdatePublicKey = ""
+	if _, gotKey = ResolveEffectiveUpdateSettings("", "config-key"); gotKey != "config-key" {
+		t.Fatalf("keyless build key = %q, want the config's", gotKey)
+	}
+}
+
+// signedFeed serves a manifest of version for the packages in dist, signed with priv.
+func signedFeed(t *testing.T, version, dist, priv string) *httptest.Server {
+	t.Helper()
+	var manifest UpdateManifest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/latest.json" {
+			_ = json.NewEncoder(w).Encode(manifest)
+			return
+		}
+		http.ServeFile(w, r, filepath.Join(dist, filepath.Base(r.URL.Path)))
+	}))
+	t.Cleanup(srv.Close)
+	m, err := BuildSignedManifest(version, dist, srv.URL, "notes", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest = m
+	return srv
+}
+
+func TestCheckForUpdate_RefusesWithoutPublicKey(t *testing.T) {
+	_, priv, err := GenerateUpdateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dist := t.TempDir()
+	createTestZip(t, filepath.Join(dist, "ClaudeGuard-Windows-x64.zip"), map[string][]byte{"ClaudeGuard.exe": []byte("v9")})
+	srv := signedFeed(t, "9.9.9", dist, priv)
+
+	res, m, err := CheckForUpdate(context.Background(), srv.URL+"/latest.json", "1.0.0", "", 0)
+	if !errors.Is(err, ErrUpdateKeyMissing) || res.Available || m != nil {
+		t.Fatalf("CheckForUpdate without a key = (%+v, %v, %v), want ErrUpdateKeyMissing", res, m, err)
+	}
+}
+
+func TestInstallUpdate_ChecksSignaturesAndRemovesDownload(t *testing.T) {
+	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	pub, priv, err := GenerateUpdateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPub, _, err := GenerateUpdateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The same package under every platform's name, so that whichever this OS picks is an .exe zip.
+	dist := t.TempDir()
+	for _, name := range []string{"ClaudeGuard-Windows-x64.zip", "ClaudeGuard-macOS-Universal.zip"} {
+		createTestZip(t, filepath.Join(dist, name), map[string][]byte{"ClaudeGuard.exe": []byte("exe-v9")})
+	}
+	srv := signedFeed(t, "9.9.9", dist, priv)
+	_, m, err := CheckForUpdate(context.Background(), srv.URL+"/latest.json", "1.0.0", pub, 0)
+	if err != nil || m == nil {
+		t.Fatalf("CheckForUpdate: %v", err)
+	}
+
+	exe := filepath.Join(t.TempDir(), "ClaudeGuard.exe")
+	if err := os.WriteFile(exe, []byte("exe-v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallUpdate(context.Background(), *m, otherPub, 0, exe); err == nil {
+		t.Fatal("InstallUpdate accepted a manifest that the given key did not sign")
+	}
+	if _, err := InstallUpdate(context.Background(), *m, "", 0, exe); !errors.Is(err, ErrUpdateKeyMissing) {
+		t.Fatalf("InstallUpdate without a key: %v", err)
+	}
+
+	res, err := InstallUpdate(context.Background(), *m, pub, 0, exe)
+	if err != nil || !res.Applied || res.StagedPath != "" {
+		t.Fatalf("InstallUpdate = (%+v, %v)", res, err)
+	}
+	if got, _ := os.ReadFile(exe); string(got) != "exe-v9" {
+		t.Fatalf("exe = %q after the update", got)
+	}
+	if _, err := os.Stat(UpdateStagingDir("9.9.9")); !os.IsNotExist(err) {
+		t.Fatalf("the download of an installed update is left behind: %v", err)
+	}
+}
+
+func TestCleanupUpdateDownloads(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_GUARD_HOME", home)
+	updates := filepath.Join(home, "updates")
+	for _, name := range []string{"v1.4.1", "v1.4.2", "v1.5.0", "junk"} {
+		if err := os.MkdirAll(filepath.Join(updates, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(updates, name, "pkg.zip"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(updates, ".cg-update-1.part"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	CleanupUpdateDownloads("1.4.2")
+	entries, _ := os.ReadDir(updates)
+	if len(entries) != 1 || entries[0].Name() != "v1.5.0" {
+		t.Fatalf("after cleanup at 1.4.2: %v, want only v1.5.0 (not installed yet)", entries)
+	}
+	CleanupUpdateDownloads("1.5.0")
+	if _, err := os.Stat(updates); !os.IsNotExist(err) {
+		t.Fatalf("the empty updates directory stays: %v", err)
+	}
+}
+
+func TestNoteRunningVersion(t *testing.T) {
+	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	steps := []struct{ run, wantPrev string }{
+		{"1.4.2", ""},      // first start: nothing to compare with
+		{"1.4.2", ""},      // same version again
+		{"1.5.0", "1.4.2"}, // updated
+		{"1.4.9", ""},      // an older build started by hand is no update
+		{"v1.5.1", "1.4.9"},
+	}
+	for _, s := range steps {
+		if got := NoteRunningVersion(s.run); got != s.wantPrev {
+			t.Fatalf("NoteRunningVersion(%q) = %q, want %q", s.run, got, s.wantPrev)
+		}
+	}
+
+	gone := filepath.Join(t.TempDir(), "uninstalled")
+	t.Setenv("CLAUDE_GUARD_HOME", gone)
+	NoteRunningVersion("1.5.0")
+	if _, err := os.Stat(gone); !os.IsNotExist(err) {
+		t.Fatalf("NoteRunningVersion recreated the removed state directory: %v", err)
+	}
+}
+
+// runSwapHelper runs the macOS swap helper for an app process that exits after a moment and
+// returns what the fake opener was called with ("" when it was not).
+func runSwapHelper(t *testing.T, target, newApp, work string, relaunch bool) string {
+	t.Helper()
+	opened := filepath.Join(t.TempDir(), "opened")
+	opener := filepath.Join(t.TempDir(), "opener.sh")
+	if err := os.WriteFile(opener, []byte("#!/bin/sh\nprintf '%s' \"$1\" > '"+opened+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	app := exec.Command("sleep", "0.3")
+	if err := app.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := startBundleSwapHelper(app.Process.Pid, target, newApp, work, opener); err != nil {
+		t.Fatal(err)
+	}
+	if relaunch && !RequestUpdateRelaunch() {
+		t.Fatal("RequestUpdateRelaunch found no staged update")
+	}
+	_ = app.Wait() // reaped, the app's pid is gone for kill -0
+
+	pendingBundleSwap.Lock()
+	helper := pendingBundleSwap.helper
+	pendingBundleSwap.helper, pendingBundleSwap.work = nil, ""
+	pendingBundleSwap.Unlock()
+	done := make(chan struct{})
+	go func() { _, _ = helper.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		_ = helper.Kill()
+		t.Fatal("the swap helper did not finish")
+	}
+	got, _ := os.ReadFile(opened)
+	return string(got)
+}
+
+func writeVersionFile(t *testing.T, app, v string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(app, "Contents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "Contents", "v"), []byte(v), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBundleSwapHelper_SwapsAndReopens(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the swap helper is the macOS /bin/sh script")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "Claude Guard.app")
+	work := filepath.Join(dir, ".Claude Guard.app.update-1")
+	newApp := filepath.Join(work, "unpacked", "Claude Guard.app")
+	writeVersionFile(t, target, "old")
+	writeVersionFile(t, newApp, "new")
+
+	if opened := runSwapHelper(t, target, newApp, work, true); opened != target {
+		t.Fatalf("opener got %q, want %q", opened, target)
+	}
+	if got, _ := os.ReadFile(filepath.Join(target, "Contents", "v")); string(got) != "new" {
+		t.Fatalf("bundle holds %q after the swap", got)
+	}
+	if _, err := os.Stat(work); !os.IsNotExist(err) {
+		t.Fatalf("work directory left behind: %v", err)
+	}
+}
+
+func TestBundleSwapHelper_FailedSwapKeepsOldAppAndNoRelaunchUnlessAsked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the swap helper is the macOS /bin/sh script")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "Claude Guard.app")
+	work := filepath.Join(dir, ".Claude Guard.app.update-2")
+	writeVersionFile(t, target, "old")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(work, "unpacked", "Claude Guard.app") // the new bundle is gone
+
+	if opened := runSwapHelper(t, target, missing, work, false); opened != "" {
+		t.Fatalf("opener called with %q without a relaunch request", opened)
+	}
+	if got, _ := os.ReadFile(filepath.Join(target, "Contents", "v")); string(got) != "old" {
+		t.Fatalf("a failed swap left %q in place of the old bundle", got)
+	}
+}
+
+func TestStartBundleSwapHelper_ReplacesEarlierHelper(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the swap helper is the macOS /bin/sh script")
+	}
+	dir := t.TempDir()
+	app := exec.Command("sleep", "30")
+	if err := app.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Process.Kill(); _ = app.Wait() })
+	work1, work2 := filepath.Join(dir, "w1"), filepath.Join(dir, "w2")
+	for _, w := range []string{work1, work2} {
+		if err := os.MkdirAll(w, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(dir, "Claude Guard.app")
+	if err := startBundleSwapHelper(app.Process.Pid, target, filepath.Join(work1, "new.app"), work1, "/bin/true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := startBundleSwapHelper(app.Process.Pid, target, filepath.Join(work2, "new.app"), work2, "/bin/true"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pendingBundleSwap.Lock()
+		h := pendingBundleSwap.helper
+		pendingBundleSwap.helper, pendingBundleSwap.work = nil, ""
+		pendingBundleSwap.Unlock()
+		if h != nil {
+			_ = h.Kill()
+			_, _ = h.Wait()
+		}
+	})
+	if _, err := os.Stat(work1); !os.IsNotExist(err) {
+		t.Fatalf("the replaced update's work directory stays: %v", err)
+	}
+	if !RequestUpdateRelaunch() {
+		t.Fatal("no staged update after the second one")
+	}
+	if _, err := os.Stat(filepath.Join(work2, "relaunch")); err != nil {
+		t.Fatalf("relaunch request not written to the current update: %v", err)
+	}
+	if strings.Contains(work1, work2) {
+		t.Fatal("test directories overlap")
+	}
+}

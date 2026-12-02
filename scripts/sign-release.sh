@@ -5,16 +5,21 @@
 #   ./scripts/sign-release.sh \
 #     --version 1.4.0 \
 #     --base-url "https://updates.claude-guard.example/releases/v1.4.0" \
-#     --privkey "$CLAUDE_GUARD_UPDATE_PRIVKEY" \
+#     [--privkey "$CLAUDE_GUARD_UPDATE_PRIVKEY"] \
+#     [--pubkey "$CLAUDE_GUARD_UPDATE_PUBKEY"] \
 #     [--dist dist] \
 #     [--notes "修复问题并优化体验"] \
 #     [--out dist/latest.json]
+#
+# 私钥优先从环境变量 CLAUDE_GUARD_UPDATE_PRIVKEY 读取（不会出现在进程列表里）。给出 --pubkey
+# （应用内置的公钥）时，私钥与之不匹配会直接报错，避免发出所有已安装应用都会拒绝的更新。
+# 发布流程见 docs/UPDATES.md；正式发版由 GitHub Actions 自动签名，一般不需要手动运行本脚本。
 
 set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-用法: ./scripts/sign-release.sh --version <版本号> --base-url <HTTPS基础URL> --privkey <Ed25519私钥> [--dist <目录>] [--notes <更新说明>] [--out <输出路径>]
+用法: ./scripts/sign-release.sh --version <版本号> --base-url <HTTPS基础URL> [--privkey <Ed25519私钥>] [--pubkey <应用内置公钥>] [--dist <目录>] [--notes <更新说明>] [--out <输出路径>]
 示例: ./scripts/sign-release.sh --version 1.4.0 --base-url "https://updates.isp.example/releases/v1.4.0" --privkey "$CLAUDE_GUARD_UPDATE_PRIVKEY" --dist dist --notes "v1.4.0 正式版"
 EOF
 }
@@ -34,6 +39,7 @@ need_val() {
 VERSION="${VERSION:-}"
 BASE_URL="${CLAUDE_GUARD_UPDATE_BASE_URL:-}"
 PRIVKEY="${CLAUDE_GUARD_UPDATE_PRIVKEY:-}"
+PUBKEY="${CLAUDE_GUARD_UPDATE_PUBKEY:-}"
 DIST_DIR="dist"
 NOTES=""
 OUT_FILE=""
@@ -53,6 +59,11 @@ while [[ $# -gt 0 ]]; do
     --privkey)
       need_val "$1" "${2:-}"
       PRIVKEY="$2"
+      shift 2
+      ;;
+    --pubkey)
+      need_val "$1" "${2:-}"
+      PUBKEY="$2"
       shift 2
       ;;
     --dist)
@@ -123,7 +134,6 @@ fi
 cd "$ROOT_DIR"
 
 CMD_ARGS=(
-  sign-release
   --version "$VERSION"
   --dist "$DIST_DIR"
   --base-url "$BASE_URL"
@@ -133,7 +143,7 @@ if [[ -n "$NOTES" ]]; then
   CMD_ARGS+=(--notes "$NOTES")
 fi
 
-CLAUDE_GUARD_SKIP_RC=1 CLAUDE_GUARD_UPDATE_PRIVKEY="$PRIVKEY" \
-  go run ./cmd/claude-guard "${CMD_ARGS[@]}" --privkey "$PRIVKEY"
+CLAUDE_GUARD_UPDATE_PRIVKEY="$PRIVKEY" CLAUDE_GUARD_UPDATE_PUBKEY="$PUBKEY" \
+  go run ./cmd/sign-release "${CMD_ARGS[@]}"
 
 echo "==> 已生成签名更新清单: $OUT_FILE"

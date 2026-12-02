@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -731,6 +732,28 @@ func hashAndSizeFile(path string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
+// SignRelease signs the packages in distDir into the update manifest of version, whose package
+// URLs start with baseURL, and writes it to outPath unless that is empty. With expectedPub, the
+// public key built into the apps, it refuses a private key that does not match it: installed apps
+// would reject that release, and nothing else would tell.
+func SignRelease(version, distDir, baseURL, notes, privKey, expectedPub, outPath string) (UpdateManifest, error) {
+	m, err := BuildSignedManifest(version, distDir, baseURL, notes, privKey)
+	if err != nil {
+		return UpdateManifest{}, fmt.Errorf("生成签名更新清单失败: %w", err)
+	}
+	if strings.TrimSpace(expectedPub) != "" {
+		if err := VerifyUpdateManifest(m, expectedPub); err != nil {
+			return UpdateManifest{}, fmt.Errorf("签名私钥与应用内置的更新公钥不匹配，已停止: %w", err)
+		}
+	}
+	if strings.TrimSpace(outPath) != "" {
+		if err := WriteSignedManifestFile(outPath, m); err != nil {
+			return UpdateManifest{}, fmt.Errorf("写入签名更新清单失败: %w", err)
+		}
+	}
+	return m, nil
+}
+
 // WriteSignedManifestFile writes an UpdateManifest atomically to outPath as formatted JSON.
 func WriteSignedManifestFile(outPath string, m UpdateManifest) error {
 	if strings.TrimSpace(outPath) == "" {
@@ -788,6 +811,11 @@ func NormalizeManifestURL(rawURL string) string {
 // ResolveEffectiveUpdateSettings resolves the active manifest URL and Ed25519 public key using
 // environment overrides (CLAUDE_GUARD_UPDATE_URL / CLAUDE_GUARD_UPDATE_PUBKEY), persisted config,
 // and build-time defaults.
+//
+// The URL may come from the config, so a mirror can serve the same signed releases. The key may
+// not, when the build has one: the config takes an activation code's update key, and a code must
+// not be able to change whose signatures the app installs. Builds without a key (development and
+// v1.4.x releases) still take the config's.
 func ResolveEffectiveUpdateSettings(cfgURL, cfgPubKey string) (manifestURL, pubKey string) {
 	manifestURL = strings.TrimSpace(os.Getenv(EnvUpdateURL))
 	if manifestURL == "" {
@@ -800,13 +828,17 @@ func ResolveEffectiveUpdateSettings(cfgURL, cfgPubKey string) (manifestURL, pubK
 
 	pubKey = strings.TrimSpace(os.Getenv(EnvUpdatePubKey))
 	if pubKey == "" {
-		pubKey = strings.TrimSpace(cfgPubKey)
+		pubKey = strings.TrimSpace(BuiltinUpdatePublicKey)
 	}
 	if pubKey == "" {
-		pubKey = strings.TrimSpace(BuiltinUpdatePublicKey)
+		pubKey = strings.TrimSpace(cfgPubKey)
 	}
 	return manifestURL, pubKey
 }
+
+// ErrUpdateKeyMissing is returned by CheckForUpdate when no public key is configured: without
+// one nothing can tell a genuine release from one an attacker put on the update host.
+var ErrUpdateKeyMissing = errors.New("未配置更新签名公钥，无法验证更新包，已停止检查")
 
 // ResolvePlatformAsset selects the matching UpdateAsset from m.Platforms for goos/goarch.
 func ResolvePlatformAsset(m UpdateManifest, goos, goarch string) (string, UpdateAsset, bool) {
@@ -880,19 +912,19 @@ func CheckForUpdate(ctx context.Context, manifestURL string, currentVersion stri
 		return UpdateCheckResult{CurrentVersion: normCurrent}, nil, fmt.Errorf("解析更新清单 JSON 失败: %w", err)
 	}
 
-	// Always enforce structural & signature presence (rejects unsigned manifests even when pubKey == "").
+	// Always enforce structural & signature presence, and the signatures themselves: an update
+	// that cannot be verified is never offered, let alone installed.
 	if err := validateManifestStructure(m); err != nil {
 		return UpdateCheckResult{CurrentVersion: normCurrent}, nil, err
 	}
-
-	verified := false
 	trimmedPub := strings.TrimSpace(pubKey)
-	if trimmedPub != "" {
-		if err := VerifyUpdateManifest(m, trimmedPub); err != nil {
-			return UpdateCheckResult{CurrentVersion: normCurrent}, nil, err
-		}
-		verified = true
+	if trimmedPub == "" {
+		return UpdateCheckResult{CurrentVersion: normCurrent}, nil, ErrUpdateKeyMissing
 	}
+	if err := VerifyUpdateManifest(m, trimmedPub); err != nil {
+		return UpdateCheckResult{CurrentVersion: normCurrent}, nil, err
+	}
+	verified := true
 
 	normLatest := NormalizeSemver(m.Version)
 	if CompareSemver(normLatest, normCurrent) <= 0 {
@@ -1111,7 +1143,21 @@ func DownloadAndStageUpdate(ctx context.Context, manifestURL, currentVersion, pu
 			Summary: checkRes.Summary,
 		}, nil
 	}
-	_, asset, ok := ResolvePlatformAsset(*manifest, runtime.GOOS, runtime.GOARCH)
+	return InstallUpdate(ctx, *manifest, pubKey, localProxyPort, currentExePath)
+}
+
+// InstallUpdate downloads the running platform's package of m, checks its size and SHA-256
+// against the manifest, whose signatures it checks again with pubKey, and installs it with
+// StageOrApplyUpdate. The download is deleted once installed; a package that could not be
+// installed in place stays where the result's StagedPath says, for the user to open.
+func InstallUpdate(ctx context.Context, m UpdateManifest, pubKey string, localProxyPort int, currentExePath string) (UpdateStageResult, error) {
+	if strings.TrimSpace(pubKey) == "" {
+		return UpdateStageResult{}, ErrUpdateKeyMissing
+	}
+	if err := VerifyUpdateManifest(m, pubKey); err != nil {
+		return UpdateStageResult{}, err
+	}
+	_, asset, ok := ResolvePlatformAsset(m, runtime.GOOS, runtime.GOARCH)
 	if !ok {
 		return UpdateStageResult{}, fmt.Errorf("未找到适用于 %s/%s 的更新安装包", runtime.GOOS, runtime.GOARCH)
 	}
@@ -1123,11 +1169,57 @@ func DownloadAndStageUpdate(ctx context.Context, manifestURL, currentVersion, pu
 	if fileName == "" || fileName == "." || fileName == "/" {
 		fileName = "ClaudeGuard-update.zip"
 	}
-	destPath := filepath.Join(UpdateStagingDir(manifest.Version), fileName)
+	destPath := filepath.Join(UpdateStagingDir(m.Version), fileName)
 	if err := DownloadVerifiedAsset(ctx, asset, destPath, localProxyPort); err != nil {
 		return UpdateStageResult{}, err
 	}
-	return StageOrApplyUpdate(destPath, manifest.Version, currentExePath)
+	res, err := StageOrApplyUpdate(destPath, m.Version, currentExePath)
+	if err == nil && res.Applied {
+		// The package was unpacked into place (or next to the app, for a swap at exit).
+		_ = os.Remove(destPath)
+		_ = os.Remove(filepath.Dir(destPath))
+		res.StagedPath = ""
+	}
+	return res, err
+}
+
+// CleanupUpdateDownloads removes the packages downloaded for versions up to current, which are
+// installed or were passed over, and the updates directory once it is empty.
+func CleanupUpdateDownloads(current string) {
+	dir := filepath.Join(HomeDir(), "updates")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cur := NormalizeSemver(current)
+	for _, e := range entries {
+		v := NormalizeSemver(strings.TrimPrefix(e.Name(), "v"))
+		if !e.IsDir() || !isValidSemverCore(v) || cur == "" || CompareSemver(v, cur) <= 0 {
+			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+		}
+	}
+	_ = os.Remove(dir) // only succeeds when empty
+}
+
+// NoteRunningVersion records current as the version that ran last and returns the version that
+// ran before it when that one was older, that is when the app has been updated since it last
+// started. It never creates ~/.claude-guard, which "还原并卸载" removes.
+func NoteRunningVersion(current string) (previous string) {
+	home := HomeDir()
+	if st, err := os.Stat(home); err != nil || !st.IsDir() {
+		return ""
+	}
+	p := filepath.Join(home, "version")
+	data, _ := os.ReadFile(p)
+	prev := NormalizeSemver(string(data))
+	cur := NormalizeSemver(current)
+	if prev != cur {
+		_ = os.WriteFile(p, []byte(cur+"\n"), 0o644)
+	}
+	if isValidSemverCore(prev) && CompareSemver(cur, prev) > 0 {
+		return prev
+	}
+	return ""
 }
 
 // CleanupStaleUpdateFiles removes leftover ".<exe>.old-<pid>" files left from prior Windows updates
@@ -1148,15 +1240,82 @@ func CleanupStaleUpdateFiles(exePath string) {
 }
 
 // postExitBundleSwapScript mirrors mygo's installAfterExit helper: waits for the running PID to exit,
-// atomically swaps the macOS .app bundle with rollback on failure, and cleans up the staging directory.
-const postExitBundleSwapScript = `pid=$1 target=$2 new=$3 work=$4
+// atomically swaps the macOS .app bundle with rollback on failure, cleans up the staging directory,
+// and opens the app again (with opener, /usr/bin/open) when RequestUpdateRelaunch asked for it by
+// creating work/relaunch. The app reopens even when the swap failed, as the old version.
+const postExitBundleSwapScript = `pid=$1 target=$2 new=$3 work=$4 opener=$5
 trap '' HUP
 while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
 if mv "$target" "$work/old"; then
 	mv "$new" "$target" || mv "$work/old" "$target"
 fi
+relaunch=
+if [ -e "$work/relaunch" ]; then relaunch=1; fi
 rm -rf "$work"
+if [ -n "$relaunch" ]; then exec "$opener" "$target"; fi
 `
+
+// pendingBundleSwap is the macOS update staged in this process: the helper running
+// postExitBundleSwapScript and its work directory. Staging a newer update replaces it.
+var pendingBundleSwap struct {
+	sync.Mutex
+	helper *os.Process
+	work   string
+}
+
+// startBundleSwapHelper starts the helper that swaps target for newApp once pid has exited,
+// in place of any helper started before, whose work directory it removes.
+func startBundleSwapHelper(pid int, target, newApp, work, opener string) error {
+	cmd := exec.Command("/bin/sh", "-c", postExitBundleSwapScript, "cg-update", strconv.Itoa(pid), target, newApp, work, opener)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pendingBundleSwap.Lock()
+	oldHelper, oldWork := pendingBundleSwap.helper, pendingBundleSwap.work
+	pendingBundleSwap.helper, pendingBundleSwap.work = cmd.Process, work
+	pendingBundleSwap.Unlock()
+	if oldHelper != nil {
+		_ = oldHelper.Kill()
+		_, _ = oldHelper.Wait()
+		_ = os.RemoveAll(oldWork)
+	}
+	return nil
+}
+
+// RequestUpdateRelaunch asks the helper of a staged macOS update to open the app again once it
+// has swapped the bundle, and reports whether there is one: the caller then quits the app, and
+// must not relaunch it (mygo's Relaunch would open the old bundle before the swap). Without one,
+// as on Windows, where the new executable is already in place, the caller relaunches the app.
+func RequestUpdateRelaunch() bool {
+	pendingBundleSwap.Lock()
+	defer pendingBundleSwap.Unlock()
+	if pendingBundleSwap.helper == nil {
+		return false
+	}
+	// Should the request fail to be written, the app still only quits: the user opens it again.
+	_ = os.WriteFile(filepath.Join(pendingBundleSwap.work, "relaunch"), nil, 0o644)
+	return true
+}
+
+// CleanupStaleBundleSwaps removes the work directories of macOS updates whose helper never ran
+// (the session ended first, say) next to the app bundle that exePath runs from, once they are
+// older than a few minutes and so belong to no swap in progress.
+func CleanupStaleBundleSwaps(exePath string, now time.Time) {
+	resolved := exePath
+	if real, err := filepath.EvalSymlinks(exePath); err == nil {
+		resolved = real
+	}
+	bundle, ok := detectMacAppBundlePath(resolved)
+	if !ok {
+		return
+	}
+	matches, _ := filepath.Glob(filepath.Join(filepath.Dir(bundle), "."+filepath.Base(bundle)+".update-*"))
+	for _, m := range matches {
+		if st, err := os.Stat(m); err == nil && st.IsDir() && now.Sub(st.ModTime()) > 10*time.Minute {
+			_ = os.RemoveAll(m)
+		}
+	}
+}
 
 // StageOrApplyUpdate unpacks and safely applies (or stages) a verified update package for macOS/Windows:
 //   - macOS (.app bundle): extracts .zip/.tar.gz next to the .app bundle, validates code signature if
@@ -1290,11 +1449,9 @@ func stageOrApplyMacBundle(downloadedPath, normVer, bundlePath string, isSelfRun
 	}
 
 	if isSelfRunning && runtime.GOOS == "darwin" {
-		cmd := exec.Command("/bin/sh", "-c", postExitBundleSwapScript, "cg-update", strconv.Itoa(os.Getpid()), bundlePath, newAppPath, workDir)
-		if err := cmd.Start(); err != nil {
+		if err := startBundleSwapHelper(os.Getpid(), bundlePath, newAppPath, workDir, "/usr/bin/open"); err != nil {
 			return UpdateStageResult{}, fmt.Errorf("启动退出后自动替换助手失败: %w", err)
 		}
-		_ = cmd.Process.Release()
 		keepWork = true
 		return UpdateStageResult{
 			Applied:      true,
@@ -1377,8 +1534,16 @@ func stageOrApplyWindowsExe(downloadedPath, normVer, exePath string, isSelfRunni
 		}, nil
 	}
 
-	asidePath := filepath.Join(filepath.Dir(exePath), fmt.Sprintf(".%s.old-%d", filepath.Base(exePath), os.Getpid()))
-	_ = os.RemoveAll(asidePath)
+	// A second update in the same run finds the first one's aside file, which is the running
+	// image and cannot be removed on Windows: it moves this one aside under another name.
+	asideBase := filepath.Join(filepath.Dir(exePath), fmt.Sprintf(".%s.old-%d", filepath.Base(exePath), os.Getpid()))
+	asidePath := asideBase
+	for n := 2; n <= 9; n++ {
+		if os.RemoveAll(asidePath) == nil { // nil when absent, too
+			break
+		}
+		asidePath = fmt.Sprintf("%s-%d", asideBase, n)
+	}
 
 	hadExisting := false
 	if _, statErr := os.Lstat(exePath); statErr == nil {
