@@ -73,6 +73,7 @@
 | 31 | 🧪 | Windows 开启开机自启后，每次重启登录仍需手动点击「以管理员身份启用」并同意 UAC 才能挂载 WFP | `internal/platform/wfp_task.go`、`elevate_windows.go`、「防护」页 | 新增当前用户登录计划任务 `ClaudeGuardWFPHelper`（运行 `claude-guard.exe __wfp-daemon`）：首次 UAC 提权时一并注册，登录后后台静默按 `wfp_desired.json` 挂载/撤销动态 WFP 规则，Guard 与 Claude 全程保持普通权限；卸载或关闭开关时自动删除任务 | 单元测试校验 UTF-16LE XML 转义与路径白名单（拒绝 UNC / 相对路径 / 非 `.exe`）；Windows 真机重启登录后验证免 UAC 自动生效 |
 | 32 | ✅ | 私有分发场景下客户端缺少安全的在线升级能力 | `internal/core/updater.go`、`scripts/sign-release.sh`、「系统」页 | 实现 Ed25519 数字签名清单（`latest.json`）与安装包 SHA-256 + 大小校验下载，拒绝未签名或篡改包；支持本地代理优先与直连回退，macOS `.app` 退出后原子替换、Windows `.exe` 在线改名替换；提供 `gen-update-key` 与 `sign-release` 命令 | 单元测试覆盖密钥生成、篡改版本号/哈希拦截、错钥拒绝及 `httptest` 下载校验清理 |
 | 33 | ✅ | 拥有多个静态住宅 IP 时需逐一手动测试，频繁因微小延迟波动换节点反而容易触发风控 | `internal/core/nodepool.go`、`internal/platform/platform.go`、「网络」页 | 支持配置多节点候选池（静态 IP 或 `cg1://`，预置节点全部 `enc1:` 加密落盘），最多 4 路并发探测计算综合分（70% 纯净度 + 30% 延迟）；仅当当前主节点异常或新节点领先 `>=18` 分时才切换主节点，并优先配对同国家合规节点作为备用 | 单元测试验证受限地区归零、粘性阈值防跳变、同国备用优先与主节点未变时不中断中转 |
+| 34 | ✅ | 新版 Claude 桌面客户端（`18.19841.1+`）新增命令行网络覆盖参数黑名单导致桌面端启动立即以退出码 1 拒绝运行；macOS 已受保护运行时点击「打开 Claude」重复传入启动参数 | `internal/platform/desktop_args.go`、`guard_darwin.go`、`guard_windows.go`、`profiles_darwin.go`、`profiles_windows.go` | 双端主程序与独立分身统一改为 `--proxy-server` + `--proxy-bypass-list=localhost;127.0.0.1;[::1]` + `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`；macOS 已在同端口受保护运行时直接调用 `open -a` 置顶激活窗口，全新拉起时在 `1.2s` 内校验进程存活 | 跨平台参数回归测试与 macOS 启动/置顶/拒起探测单测全部通过 |
 
 ## 测试时可留意的行为变化
 

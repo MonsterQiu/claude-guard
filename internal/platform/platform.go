@@ -1345,6 +1345,11 @@ func (c *Controller) OpenClaudeDesktop(ctx context.Context) error {
 		_ = core.SaveVerifiedExit(cfg, port, exitInfo)
 	}
 
+	if c.isFrozen() {
+		c.adapter.ThawClaudeDesktop()
+		c.clearFrozen()
+	}
+
 	if c.adapter.IsClaudeDesktopUnprotected() {
 		c.adapter.TerminateClaudeDesktop()
 	}

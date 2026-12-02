@@ -28,28 +28,12 @@ func LaunchIsolatedClaudeDesktop(appPath string, userDataDir string, proxyURL st
 		return err
 	}
 
-	openArgs := []string{
-		"-n",
-		"-a", appPath,
-		"--env", "HTTP_PROXY=" + proxyURL,
-		"--env", "HTTPS_PROXY=" + proxyURL,
-		"--env", "ALL_PROXY=" + proxyURL,
-		"--env", "NO_PROXY=localhost,127.0.0.1,::1",
+	openArgs := darwinOpenClaudeArgs(appPath, proxyURL, userDataDir, effectiveTZ, localeAlign, true)
+	if out, err := exec.Command("/usr/bin/open", openArgs...).CombinedOutput(); err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("启动分身失败: %w (%s)", err, msg)
+		}
+		return err
 	}
-	if effectiveTZ != "" {
-		openArgs = append(openArgs, "--env", "TZ="+effectiveTZ)
-	}
-	if localeAlign {
-		openArgs = append(openArgs, "--env", "LANG=en_US.UTF-8", "--env", "LC_TIME=en_US.UTF-8")
-	}
-	openArgs = append(openArgs,
-		"--args",
-		"--user-data-dir="+userDataDir,
-		"--proxy-server="+proxyURL,
-		"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost",
-		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-	)
-
-	cmd := exec.Command("/usr/bin/open", openArgs...)
-	return cmd.Run()
+	return nil
 }

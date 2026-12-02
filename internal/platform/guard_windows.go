@@ -773,11 +773,7 @@ func execPassthrough(realClaude string, args []string) int {
 }
 
 func (w *windowsAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool) error {
-	cmd := exec.Command(appPath,
-		"--proxy-server="+proxyURL,
-		"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost",
-		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-	)
+	cmd := exec.Command(appPath, claudeDesktopChromiumArgs(proxyURL, "")...)
 	cmd.Env = buildWinProtectedEnv(proxyPort, effectiveTZ, localeAlign)
 	if err := cmd.Start(); err != nil {
 		return err

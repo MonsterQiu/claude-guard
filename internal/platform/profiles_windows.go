@@ -48,12 +48,7 @@ func LaunchIsolatedClaudeDesktop(appPath string, userDataDir string, proxyURL st
 		)
 	}
 
-	cmd := exec.Command(appPath,
-		"--user-data-dir="+userDataDir,
-		"--proxy-server="+proxyURL,
-		"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost",
-		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-	)
+	cmd := exec.Command(appPath, claudeDesktopChromiumArgs(proxyURL, userDataDir)...)
 	cmd.Env = env
 	return cmd.Start()
 }

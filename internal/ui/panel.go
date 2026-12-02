@@ -1852,8 +1852,17 @@ func (d *DesktopUI) triggerOpenClaude() {
 		d.dispatchUI(func() {
 			d.busy = false
 			if err != nil {
-				d.report(toneBad, "已阻止启动："+err.Error())
+				msg := err.Error()
+				if strings.HasPrefix(msg, "启动 Claude") || strings.HasPrefix(msg, "激活 Claude") || strings.HasPrefix(msg, "Claude 桌面客户端") {
+					d.report(toneBad, msg)
+				} else {
+					d.report(toneBad, "已阻止启动："+msg)
+				}
 			} else {
+				if d.hasSnap {
+					d.snap.ClaudeAppRunning = true
+					d.snap.ClaudeAppFrozen = false
+				}
 				d.report(toneGood, "已安全启动 Claude")
 			}
 		})
