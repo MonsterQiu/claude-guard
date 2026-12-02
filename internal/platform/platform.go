@@ -609,6 +609,17 @@ func (c *Controller) SetFastTerminalLaunch(enabled bool) error {
 	return core.SaveConfig(cfg)
 }
 
+// FinishOnboarding records that the first-use guide was finished or skipped, so that it
+// does not show again.
+func (c *Controller) FinishOnboarding() error {
+	cfg := core.LoadConfig()
+	if cfg.OnboardingDone {
+		return nil
+	}
+	cfg.OnboardingDone = true
+	return core.SaveConfig(cfg)
+}
+
 // IsKernelAutoTaskInstalled reports whether the Windows logon WFP scheduled task is installed.
 func (c *Controller) IsKernelAutoTaskInstalled() bool {
 	return c.adapter.IsKernelAutoTaskInstalled()
@@ -991,6 +1002,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		GuardDesktopLaunch:   cfg.GuardDesktopLaunch,
 		ProtectIDEExtensions: cfg.ProtectIDEExtensions,
 		FastTerminalLaunch:   cfg.FastTerminalLaunchEnabled(),
+		OnboardingDone:       cfg.OnboardingDone,
 		KernelAutoTask:       c.adapter.IsKernelAutoTaskInstalled(),
 		PoolCount:            len(cfg.UpstreamPool),
 		ProtectedIDEs:        protectedIDEs,

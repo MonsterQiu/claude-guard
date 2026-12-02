@@ -386,3 +386,28 @@ func TestFullExitIPDisplayInTilesAndTray(t *testing.T) {
 		t.Fatalf("expected fallback to ExitIPMasked when ExitIP empty, got %q", got)
 	}
 }
+
+func TestOnboardingShowsOnlyBeforeSetup(t *testing.T) {
+	fresh := sampleSnapshot()
+	fresh.Enabled, fresh.UpstreamConfigured = false, false
+	cases := []struct {
+		name string
+		edit func(*core.StatusSnapshot)
+		done bool
+		want bool
+	}{
+		{"fresh install", func(*core.StatusSnapshot) {}, false, true},
+		{"node configured", func(s *core.StatusSnapshot) { s.UpstreamConfigured = true }, false, false},
+		{"protection on", func(s *core.StatusSnapshot) { s.Enabled = true }, false, false},
+		{"finished before", func(s *core.StatusSnapshot) { s.OnboardingDone = true }, false, false},
+		{"skipped in this run", func(*core.StatusSnapshot) {}, true, false},
+	}
+	for _, tc := range cases {
+		snap := fresh
+		tc.edit(&snap)
+		d := &DesktopUI{snap: snap, obDone: tc.done}
+		if got := d.showOnboarding(); got != tc.want {
+			t.Errorf("%s: showOnboarding() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

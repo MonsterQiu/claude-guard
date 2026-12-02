@@ -147,6 +147,13 @@ type DesktopUI struct {
 	modalLevel         int
 	upTest             *core.UpstreamTestResult // the last test of the draft, shown as a card
 
+	// First-use guide (onboarding.go)
+	obDone            bool   // finished or skipped in this run
+	obDraftLoaded     bool   // the editor's draft was loaded for it
+	obParsed          bool   // the pasted code was recognized
+	obAction          string // "parse", "test" or "save": which step the editor's feedback belongs to
+	obEnableAfterSave bool   // turn protection on once the node is saved
+
 	// Multi-Account Profile modal state
 	showProfileModal     bool
 	profEditID           string
@@ -221,7 +228,8 @@ type Preview struct {
 	OpenProfileModal  bool
 	Profiles          []core.AccountProfile
 	Test              *core.SelfTestResult
-	UpstreamTest      *core.UpstreamTestResult // shown in the node editor when OpenUpstreamModal
+	UpstreamTest      *core.UpstreamTestResult // shown in the node editor, or in the first-use guide
+	OnboardingLine    string                   // a code pasted into the first-use guide
 	Events            [][3]string              // time, tone ("ok"/"warn"/"err"/""), text
 	History           []core.SelfTestRecord
 	Width             int
@@ -291,8 +299,13 @@ func RenderPreview(pv Preview) *image.RGBA {
 		d.upUser = ""
 		d.upPass = ""
 	}
-	if pv.OpenUpstreamModal {
-		d.upTest = pv.UpstreamTest
+	d.upTest = pv.UpstreamTest
+	if pv.OnboardingLine != "" {
+		d.obDraftLoaded = true
+		d.upQuickLine = pv.OnboardingLine
+		d.obParsed = true
+		d.obAction = "parse"
+		d.modalFeedback, d.modalLevel = "已识别激活码：美西原生独享 · 到期 2027-01-31", 1
 	}
 	if d.page == "" {
 		d.page = pageOverview
@@ -1538,9 +1551,18 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 			if err != nil {
 				d.modalFeedback = "保存失败：" + err.Error()
 				d.modalLevel = 2
+				d.obEnableAfterSave = false
 				return
 			}
 			d.showUpstreamModal = false
+			if d.obEnableAfterSave {
+				d.obEnableAfterSave = false
+				d.finishOnboarding()
+				if !snap.Enabled {
+					d.switchOn = true
+					d.triggerToggle(true)
+				}
+			}
 			if snap.ExitReachable && !snap.ExitRestricted {
 				d.report(toneGood, fmt.Sprintf("专属 IP 已就绪：%s (%s)", snap.ExitCountryName, snap.DisplayExitIP()))
 			} else {

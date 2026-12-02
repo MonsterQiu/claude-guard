@@ -818,6 +818,13 @@ func renderPreviewFiles(outDir string) int {
 	snapOff.Enabled = false
 	snapOff.AutoPort = false
 
+	snapNew := snapOff
+	snapNew.UpstreamConfigured = false
+	snapNew.UpstreamSummary = ""
+	snapNew.ProxyPortOpen = false
+	snapNew.ExitReachable = false
+	snapNew.TotalTrafficBytes, snapNew.TodayTrafficBytes = 0, 0
+
 	snapElevate := snapOn
 	snapElevate.Platform = "windows"
 	snapElevate.ElevationAvailable = true
@@ -938,6 +945,9 @@ func renderPreviewFiles(outDir string) int {
 		{"overview", uiapp.Preview{Snap: snapSoon, Page: "overview", Feedback: okMsg, Tone: 1, Events: events}},
 		{"overview_dark", uiapp.Preview{Snap: snapOn, Page: "overview", Feedback: okMsg, Tone: 1, Events: events, Dark: true}},
 		{"overview_blocked", uiapp.Preview{Snap: snapBlocked, Page: "overview", Feedback: "已阻止启动：未检测到运行中的代理软件", Tone: 3, Events: events}},
+		{"overview_onboarding", uiapp.Preview{Snap: snapNew, Page: "overview"}},
+		{"overview_onboarding_tested", uiapp.Preview{Snap: snapNew, Page: "overview", OnboardingLine: "cg1://example", UpstreamTest: &testOK}},
+		{"overview_onboarding_fail_dark", uiapp.Preview{Snap: snapNew, Page: "overview", OnboardingLine: "cg1://example", UpstreamTest: &testFail, Dark: true}},
 		{"overview_update", uiapp.Preview{Snap: snapUpdateAvail, Page: "overview", Events: events}},
 		{"overview_update_ready", uiapp.Preview{Snap: snapUpdateReady, Page: "overview", Events: events}},
 		{"overview_update_ready_dark", uiapp.Preview{Snap: snapUpdateReady, Page: "overview", Events: events, Dark: true}},

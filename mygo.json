@@ -1,7 +1,7 @@
 {
   "name": "Furci",
   "identifier": "com.furci.desktop",
-  "version": "1.4.6",
+  "version": "1.4.7",
   "out": "dist",
   "macos": {
     "minimumSystemVersion": "13.0",

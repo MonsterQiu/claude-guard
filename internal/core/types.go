@@ -5,7 +5,7 @@ import "strings"
 // Version is the dev-build fallback; release builds inject the version via
 // -ldflags "-X furci/internal/core.Version=…" (scripts/package.sh),
 // taken from the git tag or mygo.json.
-var Version = "1.4.6"
+var Version = "1.4.7"
 
 const (
 	TimezoneAuto   = "auto"
@@ -168,8 +168,10 @@ type Config struct {
 	FastTerminalLaunch     *bool            `json:"fastTerminalLaunch,omitempty"`
 	AutoUpdate             *bool            `json:"autoUpdate,omitempty"`
 	KernelAutoTask         bool             `json:"kernelAutoTask,omitempty"`
-	AppliedBundleID        string           `json:"appliedBundleId,omitempty"`
-	SafeTimezone           string           `json:"safeTimezone,omitempty"`
+	// OnboardingDone is set once the first-use guide was finished or skipped.
+	OnboardingDone  bool   `json:"onboardingDone,omitempty"`
+	AppliedBundleID string `json:"appliedBundleId,omitempty"`
+	SafeTimezone    string `json:"safeTimezone,omitempty"`
 }
 
 // FastTerminalLaunchEnabled reports whether terminal CLI launches may reuse a
@@ -299,6 +301,7 @@ type StatusSnapshot struct {
 	ProtectIDEExtensions   bool     `json:"protectIdeExtensions"`
 	FastTerminalLaunch     bool     `json:"fastTerminalLaunch"`
 	KernelAutoTask         bool     `json:"kernelAutoTask,omitempty"`
+	OnboardingDone         bool     `json:"onboardingDone,omitempty"`
 	PoolCount              int      `json:"poolCount"`
 	UpdateAvailableVersion string   `json:"updateAvailableVersion,omitempty"`
 	UpdateReadyVersion     string   `json:"updateReadyVersion,omitempty"` // installed, takes effect after a restart
