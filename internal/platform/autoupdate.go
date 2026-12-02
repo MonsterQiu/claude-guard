@@ -21,7 +21,7 @@ const (
 	updateCheckEvery = 6 * time.Hour    // releases are rare; a check is one small request
 	updateRetryAfter = 30 * time.Minute // after a failed check or download
 	updateCheckLimit = 20 * time.Second
-	updateFetchLimit = 10 * time.Minute // a package is ~20 MB, possibly through a slow proxy
+	updateFetchLimit = 10 * time.Minute // a package is 7–13 MB, possibly through a slow proxy
 )
 
 // errUpdateBusy is returned while another download of an update runs.
@@ -127,7 +127,7 @@ func (c *Controller) checkForUpdate(ctx context.Context, cfg core.Config, manife
 	c.publishUpdate()
 
 	checkCtx, cancel := context.WithTimeout(ctx, updateCheckLimit)
-	res, manifest, err := core.CheckForUpdate(checkCtx, manifestURL, core.Version, pubKey, c.resolveUpdateProxyPort(cfg))
+	res, manifest, err := core.CheckForUpdate(checkCtx, manifestURL, core.Version, pubKey, c.updateRoute(cfg))
 	cancel()
 
 	now := time.Now().Format("01-02 15:04")
@@ -179,7 +179,7 @@ func (c *Controller) installUpdate(ctx context.Context, cfg core.Config, m core.
 	c.publishUpdate()
 
 	fetchCtx, cancel := context.WithTimeout(ctx, updateFetchLimit)
-	res, err := core.InstallUpdate(fetchCtx, m, pubKey, c.resolveUpdateProxyPort(cfg), c.selfExe)
+	res, err := core.InstallUpdate(fetchCtx, m, pubKey, c.updateRoute(cfg), c.selfExe)
 	cancel()
 
 	var kind, title, body string
@@ -282,19 +282,25 @@ func (c *Controller) fillUpdateSnapshotLocked(snap *core.StatusSnapshot, cfg cor
 	}
 }
 
-// resolveUpdateProxyPort picks the proxy that update downloads go through: the user's own local
-// proxy first, then the dedicated IP's relay when it lets every domain through (the only way out
-// for a user without a local proxy, at the cost of the dedicated IP's traffic), else none.
-func (c *Controller) resolveUpdateProxyPort(cfg core.Config) int {
+// updateRoute picks the way update requests take: the user's own local proxy when one is open;
+// else, with the dedicated IP in use, through it, past the Claude-only domain lock, which keeps
+// other apps off the dedicated IP but need not stop the guard's own update (for users without a
+// local proxy, the update host may not be reachable directly, and Claude works only through the
+// dedicated IP anyway); else directly. An update costs the dedicated IP about 7 MB (Windows) or
+// 13 MB (macOS) then.
+func (c *Controller) updateRoute(cfg core.Config) core.UpdateRoute {
 	if port, open := core.DetectProxyPort(cfg, c.adapter.DetectSystemProxyPort); open && port > 0 {
-		return port
+		return core.UpdateRoute{LocalProxyPort: port}
 	}
-	if cfg.ChannelMode == core.ChannelUpstream && !cfg.AllowClaudeOnly {
-		if port, open := c.resolveActiveChannelPort(cfg); open && port > 0 {
-			return port
+	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
+		c.mu.RLock()
+		r := c.relay
+		c.mu.RUnlock()
+		if r != nil {
+			return core.UpdateRoute{Dial: r.DialUpstream}
 		}
 	}
-	return 0
+	return core.UpdateRoute{}
 }
 
 // SaveUpdateSettings validates and persists optional update manifest URL and Ed25519 public key.

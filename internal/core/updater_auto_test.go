@@ -4,13 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -68,7 +72,7 @@ func TestCheckForUpdate_RefusesWithoutPublicKey(t *testing.T) {
 	createTestZip(t, filepath.Join(dist, "ClaudeGuard-Windows-x64.zip"), map[string][]byte{"ClaudeGuard.exe": []byte("v9")})
 	srv := signedFeed(t, "9.9.9", dist, priv)
 
-	res, m, err := CheckForUpdate(context.Background(), srv.URL+"/latest.json", "1.0.0", "", 0)
+	res, m, err := CheckForUpdate(context.Background(), srv.URL+"/latest.json", "1.0.0", "", UpdateRoute{})
 	if !errors.Is(err, ErrUpdateKeyMissing) || res.Available || m != nil {
 		t.Fatalf("CheckForUpdate without a key = (%+v, %v, %v), want ErrUpdateKeyMissing", res, m, err)
 	}
@@ -90,7 +94,7 @@ func TestInstallUpdate_ChecksSignaturesAndRemovesDownload(t *testing.T) {
 		createTestZip(t, filepath.Join(dist, name), map[string][]byte{"ClaudeGuard.exe": []byte("exe-v9")})
 	}
 	srv := signedFeed(t, "9.9.9", dist, priv)
-	_, m, err := CheckForUpdate(context.Background(), srv.URL+"/latest.json", "1.0.0", pub, 0)
+	_, m, err := CheckForUpdate(context.Background(), srv.URL+"/latest.json", "1.0.0", pub, UpdateRoute{})
 	if err != nil || m == nil {
 		t.Fatalf("CheckForUpdate: %v", err)
 	}
@@ -99,14 +103,14 @@ func TestInstallUpdate_ChecksSignaturesAndRemovesDownload(t *testing.T) {
 	if err := os.WriteFile(exe, []byte("exe-v1"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := InstallUpdate(context.Background(), *m, otherPub, 0, exe); err == nil {
+	if _, err := InstallUpdate(context.Background(), *m, otherPub, UpdateRoute{}, exe); err == nil {
 		t.Fatal("InstallUpdate accepted a manifest that the given key did not sign")
 	}
-	if _, err := InstallUpdate(context.Background(), *m, "", 0, exe); !errors.Is(err, ErrUpdateKeyMissing) {
+	if _, err := InstallUpdate(context.Background(), *m, "", UpdateRoute{}, exe); !errors.Is(err, ErrUpdateKeyMissing) {
 		t.Fatalf("InstallUpdate without a key: %v", err)
 	}
 
-	res, err := InstallUpdate(context.Background(), *m, pub, 0, exe)
+	res, err := InstallUpdate(context.Background(), *m, pub, UpdateRoute{}, exe)
 	if err != nil || !res.Applied || res.StagedPath != "" {
 		t.Fatalf("InstallUpdate = (%+v, %v)", res, err)
 	}
@@ -303,4 +307,92 @@ func TestStartBundleSwapHelper_ReplacesEarlierHelper(t *testing.T) {
 	if strings.Contains(work1, work2) {
 		t.Fatal("test directories overlap")
 	}
+}
+
+// A user without a local proxy checks for updates through the dedicated IP, past the relay's
+// Claude-only domain lock, which still turns other apps' requests for the update host away.
+func TestUpdateRoute_DedicatedIPPastClaudeOnlyLock(t *testing.T) {
+	pub, priv, err := GenerateUpdateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dist := t.TempDir()
+	createTestZip(t, filepath.Join(dist, "ClaudeGuard-Windows-x64.zip"), map[string][]byte{"ClaudeGuard.exe": []byte("v9")})
+	srv := signedFeed(t, "9.9.9", dist, priv)
+
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = upLn.Close() })
+	var connects atomic.Int32
+	counted := &countingListener{Listener: upLn, accepted: &connects}
+	go serveMockHTTPConnectProxy(counted, "buyer", "secret")
+	relay := NewRelayServer(UpstreamConfig{
+		Protocol: "http",
+		Host:     "127.0.0.1",
+		Port:     upLn.Addr().(*net.TCPAddr).Port,
+		Username: "buyer",
+		Password: "secret",
+		DialMode: DialDirect,
+	}, nil, WithAllowClaudeOnly(true))
+	relayPort, err := relay.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(relay.Stop)
+
+	// Another app, through the relay: the update host is not a Claude domain.
+	relayURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", relayPort))
+	other := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(relayURL)}, Timeout: 5 * time.Second}
+	if resp, err := other.Get(srv.URL + "/latest.json"); err == nil {
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			t.Fatal("the Claude-only relay let another app reach the update host")
+		}
+	}
+	before := connects.Load()
+
+	res, m, err := CheckForUpdate(context.Background(), srv.URL+"/latest.json", "1.0.0", pub, UpdateRoute{Dial: relay.DialUpstream})
+	if err != nil || !res.Available || m == nil {
+		t.Fatalf("CheckForUpdate through the dedicated IP = (%+v, %v)", res, err)
+	}
+	if connects.Load() <= before {
+		t.Fatal("the check did not go through the dedicated IP")
+	}
+}
+
+// When the dedicated IP fails, the request goes directly.
+func TestUpdateRoute_FailingDialFallsBackToDirect(t *testing.T) {
+	pub, priv, err := GenerateUpdateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dist := t.TempDir()
+	createTestZip(t, filepath.Join(dist, "ClaudeGuard-Windows-x64.zip"), map[string][]byte{"ClaudeGuard.exe": []byte("v9")})
+	srv := signedFeed(t, "9.9.9", dist, priv)
+
+	var dials atomic.Int32
+	failing := func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("dedicated IP down")
+	}
+	res, _, err := CheckForUpdate(context.Background(), srv.URL+"/latest.json", "1.0.0", pub, UpdateRoute{Dial: failing})
+	if err != nil || !res.Available || dials.Load() == 0 {
+		t.Fatalf("fallback after a failed dial = (%+v, %v) after %d dials", res, err, dials.Load())
+	}
+}
+
+// countingListener counts the connections a mock proxy accepts.
+type countingListener struct {
+	net.Listener
+	accepted *atomic.Int32
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.accepted.Add(1)
+	}
+	return c, err
 }

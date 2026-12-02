@@ -97,6 +97,15 @@ type UpdateCheckResult struct {
 	Summary        string `json:"summary"`
 }
 
+// UpdateRoute is the way update requests take to the update host: through the local proxy on
+// LocalProxyPort when it is open, else through Dial when it is set, which reaches an address
+// through the dedicated IP (RelayServer.DialUpstream), else directly. A request that the proxy or
+// the dedicated IP fails, or answers with a status a proxy refuses with, is sent again directly.
+type UpdateRoute struct {
+	LocalProxyPort int
+	Dial           func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
 // UpdateStageResult describes the outcome of StageOrApplyUpdate.
 type UpdateStageResult struct {
 	Applied      bool   `json:"applied"`
@@ -871,9 +880,9 @@ func ResolvePlatformAsset(m UpdateManifest, goos, goarch string) (string, Update
 	return "", UpdateAsset{}, false
 }
 
-// CheckForUpdate fetches and validates a remote UpdateManifest, routing via 127.0.0.1:<localProxyPort>
-// when > 0 with automatic direct fallback. Unsigned or tampered manifests are strictly rejected.
-func CheckForUpdate(ctx context.Context, manifestURL string, currentVersion string, pubKey string, localProxyPort int) (UpdateCheckResult, *UpdateManifest, error) {
+// CheckForUpdate fetches and validates a remote UpdateManifest, the way route says, with automatic
+// direct fallback. Unsigned or tampered manifests are strictly rejected.
+func CheckForUpdate(ctx context.Context, manifestURL string, currentVersion string, pubKey string, route UpdateRoute) (UpdateCheckResult, *UpdateManifest, error) {
 	normCurrent := NormalizeSemver(currentVersion)
 	if normCurrent == "" {
 		normCurrent = NormalizeSemver(Version)
@@ -889,7 +898,7 @@ func CheckForUpdate(ctx context.Context, manifestURL string, currentVersion stri
 		defer cancel()
 	}
 
-	resp, err := doUpdateHTTPGet(reqCtx, strings.TrimSpace(manifestURL), localProxyPort, 6*time.Second)
+	resp, err := doUpdateHTTPGet(reqCtx, strings.TrimSpace(manifestURL), route, 6*time.Second)
 	if err != nil {
 		return UpdateCheckResult{CurrentVersion: normCurrent}, nil, fmt.Errorf("拉取更新清单失败: %w", err)
 	}
@@ -967,10 +976,10 @@ func CheckForUpdate(ctx context.Context, manifestURL string, currentVersion stri
 	}, &m, nil
 }
 
-// DownloadVerifiedAsset streams asset.URL to a temporary file next to destPath (routing via
-// 127.0.0.1:<localProxyPort> when > 0 with direct fallback), verifies exact SHA-256 and byte size,
-// and atomically renames into destPath. Any size/hash/network mismatch deletes the temporary file.
-func DownloadVerifiedAsset(ctx context.Context, asset UpdateAsset, destPath string, localProxyPort int) error {
+// DownloadVerifiedAsset streams asset.URL to a temporary file next to destPath (the way route says,
+// with direct fallback), verifies exact SHA-256 and byte size, and atomically renames into destPath.
+// Any size/hash/network mismatch deletes the temporary file.
+func DownloadVerifiedAsset(ctx context.Context, asset UpdateAsset, destPath string, route UpdateRoute) error {
 	cleanDest := strings.TrimSpace(destPath)
 	if cleanDest == "" {
 		return errors.New("目标保存路径为空")
@@ -989,7 +998,7 @@ func DownloadVerifiedAsset(ctx context.Context, asset UpdateAsset, destPath stri
 		return fmt.Errorf("创建下载目录失败: %w", err)
 	}
 
-	resp, err := doUpdateHTTPGet(ctx, strings.TrimSpace(asset.URL), localProxyPort, 15*time.Second)
+	resp, err := doUpdateHTTPGet(ctx, strings.TrimSpace(asset.URL), route, 15*time.Second)
 	if err != nil {
 		return fmt.Errorf("下载更新包失败: %w", err)
 	}
@@ -1064,43 +1073,52 @@ func (b *transportBoundBody) Close() error {
 	return err
 }
 
-func doUpdateHTTPGet(ctx context.Context, rawURL string, localProxyPort int, headerTimeout time.Duration) (*http.Response, error) {
-	if localProxyPort > 0 && IsLocalPortOpen(localProxyPort, 250*time.Millisecond) {
-		proto := DetectProxyProtocol(localProxyPort)
-		if proxyURL, pErr := url.Parse(ProxyURL(localProxyPort, proto)); pErr == nil {
-			resp, err := doSingleUpdateGet(ctx, rawURL, proxyURL, headerTimeout)
-			if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+func doUpdateHTTPGet(ctx context.Context, rawURL string, route UpdateRoute, headerTimeout time.Duration) (*http.Response, error) {
+	var via func(*http.Transport)
+	if route.LocalProxyPort > 0 && IsLocalPortOpen(route.LocalProxyPort, 250*time.Millisecond) {
+		proto := DetectProxyProtocol(route.LocalProxyPort)
+		if proxyURL, pErr := url.Parse(ProxyURL(route.LocalProxyPort, proto)); pErr == nil {
+			via = func(tr *http.Transport) { tr.Proxy = http.ProxyURL(proxyURL) }
+		}
+	} else if route.Dial != nil {
+		// TLS to the update host runs through the tunnel the dedicated IP opens, redirects too.
+		via = func(tr *http.Transport) { tr.DialContext = route.Dial }
+	}
+	if via != nil {
+		resp, err := doSingleUpdateGet(ctx, rawURL, via, headerTimeout)
+		if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return resp, nil
+		}
+		if resp != nil {
+			shouldFallback := slices.Contains([]int{
+				http.StatusForbidden,
+				http.StatusProxyAuthRequired,
+				http.StatusBadGateway,
+				http.StatusServiceUnavailable,
+				http.StatusGatewayTimeout,
+			}, resp.StatusCode)
+			if !shouldFallback {
 				return resp, nil
 			}
-			if resp != nil {
-				shouldFallback := slices.Contains([]int{
-					http.StatusForbidden,
-					http.StatusProxyAuthRequired,
-					http.StatusBadGateway,
-					http.StatusServiceUnavailable,
-					http.StatusGatewayTimeout,
-				}, resp.StatusCode)
-				if !shouldFallback {
-					return resp, nil
-				}
-				_ = resp.Body.Close()
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
+			_ = resp.Body.Close()
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 	}
 	return doSingleUpdateGet(ctx, rawURL, nil, headerTimeout)
 }
 
-func doSingleUpdateGet(ctx context.Context, rawURL string, proxyURL *url.URL, headerTimeout time.Duration) (*http.Response, error) {
+// doSingleUpdateGet sends one GET over a fresh transport, which via (when not nil) points at a
+// proxy or a tunnel; a nil via goes directly.
+func doSingleUpdateGet(ctx context.Context, rawURL string, via func(*http.Transport), headerTimeout time.Duration) (*http.Response, error) {
 	tr := &http.Transport{
 		DisableKeepAlives:     true,
 		TLSHandshakeTimeout:   8 * time.Second,
 		ResponseHeaderTimeout: headerTimeout,
 	}
-	if proxyURL != nil {
-		tr.Proxy = http.ProxyURL(proxyURL)
+	if via != nil {
+		via(tr)
 	}
 	client := &http.Client{Transport: tr}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -1132,8 +1150,8 @@ func UpdateStagingDir(version string) string {
 
 // DownloadAndStageUpdate performs end-to-end signed manifest verification, verified asset download,
 // and safe bundle/executable staging or replacement.
-func DownloadAndStageUpdate(ctx context.Context, manifestURL, currentVersion, pubKey string, localProxyPort int, currentExePath string) (UpdateStageResult, error) {
-	checkRes, manifest, err := CheckForUpdate(ctx, manifestURL, currentVersion, pubKey, localProxyPort)
+func DownloadAndStageUpdate(ctx context.Context, manifestURL, currentVersion, pubKey string, route UpdateRoute, currentExePath string) (UpdateStageResult, error) {
+	checkRes, manifest, err := CheckForUpdate(ctx, manifestURL, currentVersion, pubKey, route)
 	if err != nil {
 		return UpdateStageResult{}, err
 	}
@@ -1143,14 +1161,14 @@ func DownloadAndStageUpdate(ctx context.Context, manifestURL, currentVersion, pu
 			Summary: checkRes.Summary,
 		}, nil
 	}
-	return InstallUpdate(ctx, *manifest, pubKey, localProxyPort, currentExePath)
+	return InstallUpdate(ctx, *manifest, pubKey, route, currentExePath)
 }
 
 // InstallUpdate downloads the running platform's package of m, checks its size and SHA-256
 // against the manifest, whose signatures it checks again with pubKey, and installs it with
 // StageOrApplyUpdate. The download is deleted once installed; a package that could not be
 // installed in place stays where the result's StagedPath says, for the user to open.
-func InstallUpdate(ctx context.Context, m UpdateManifest, pubKey string, localProxyPort int, currentExePath string) (UpdateStageResult, error) {
+func InstallUpdate(ctx context.Context, m UpdateManifest, pubKey string, route UpdateRoute, currentExePath string) (UpdateStageResult, error) {
 	if strings.TrimSpace(pubKey) == "" {
 		return UpdateStageResult{}, ErrUpdateKeyMissing
 	}
@@ -1170,7 +1188,7 @@ func InstallUpdate(ctx context.Context, m UpdateManifest, pubKey string, localPr
 		fileName = "ClaudeGuard-update.zip"
 	}
 	destPath := filepath.Join(UpdateStagingDir(m.Version), fileName)
-	if err := DownloadVerifiedAsset(ctx, asset, destPath, localProxyPort); err != nil {
+	if err := DownloadVerifiedAsset(ctx, asset, destPath, route); err != nil {
 		return UpdateStageResult{}, err
 	}
 	res, err := StageOrApplyUpdate(destPath, m.Version, currentExePath)

@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -280,4 +281,41 @@ func TestUpdateLoop_KickChecksNow(t *testing.T) {
 	}
 	rig.ctrl.stopUpdateLoop()
 	rig.ctrl.kickUpdates() // a stopped loop ignores kicks
+}
+
+func TestUpdateRoute_LocalProxyThenDedicatedIP(t *testing.T) {
+	rig := newUpdateRig(t)
+	open, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Close()
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := closedLn.Addr().(*net.TCPAddr).Port
+	_ = closedLn.Close()
+
+	cfg := core.DefaultConfig()
+	cfg.AutoPort, cfg.CustomPort = false, closedPort // no local proxy, whatever this machine runs
+	cfg.ChannelMode = core.ChannelUpstream
+	cfg.Upstream = core.UpstreamConfig{Protocol: "http", Host: "198.51.100.7", Port: 8080, Username: "u", Password: "p", DialMode: core.DialDirect}
+	rig.ctrl.relay = core.NewRelayServer(cfg.Upstream, nil, core.WithAllowClaudeOnly(true))
+
+	if r := rig.ctrl.updateRoute(cfg); r.Dial == nil || r.LocalProxyPort != 0 {
+		t.Fatalf("no local proxy, dedicated IP in use: route %+v, want the dedicated IP", r)
+	}
+
+	withProxy := cfg
+	withProxy.CustomPort = open.Addr().(*net.TCPAddr).Port
+	if r := rig.ctrl.updateRoute(withProxy); r.LocalProxyPort != withProxy.CustomPort || r.Dial != nil {
+		t.Fatalf("local proxy open: route %+v, want the local proxy", r)
+	}
+
+	local := cfg
+	local.ChannelMode = core.ChannelLocal
+	if r := rig.ctrl.updateRoute(local); r.Dial != nil || r.LocalProxyPort != 0 {
+		t.Fatalf("local channel, no proxy: route %+v, want direct", r)
+	}
 }

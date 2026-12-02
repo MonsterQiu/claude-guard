@@ -303,7 +303,7 @@ func TestCheckForUpdate_HTTPTestAndProxyRouting(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Newer version available (1.3.0 -> 1.4.0)
-	res, gotM, err := CheckForUpdate(ctx, originSrv.URL+"/latest.json", "1.3.0", pubKey, 0)
+	res, gotM, err := CheckForUpdate(ctx, originSrv.URL+"/latest.json", "1.3.0", pubKey, UpdateRoute{})
 	if err != nil {
 		t.Fatalf("CheckForUpdate(1.3.0 -> 1.4.0) failed: %v", err)
 	}
@@ -315,7 +315,7 @@ func TestCheckForUpdate_HTTPTestAndProxyRouting(t *testing.T) {
 	}
 
 	// 2. Same version (1.4.0 -> 1.4.0) -> Available=false
-	sameRes, _, err := CheckForUpdate(ctx, originSrv.URL+"/latest.json", "v1.4.0", pubKey, 0)
+	sameRes, _, err := CheckForUpdate(ctx, originSrv.URL+"/latest.json", "v1.4.0", pubKey, UpdateRoute{})
 	if err != nil {
 		t.Fatalf("CheckForUpdate(same version) failed: %v", err)
 	}
@@ -324,12 +324,12 @@ func TestCheckForUpdate_HTTPTestAndProxyRouting(t *testing.T) {
 	}
 
 	// 3. Wrong pubKey rejected
-	if _, _, err := CheckForUpdate(ctx, originSrv.URL+"/latest.json", "1.3.0", wrongPubKey, 0); err == nil {
+	if _, _, err := CheckForUpdate(ctx, originSrv.URL+"/latest.json", "1.3.0", wrongPubKey, UpdateRoute{}); err == nil {
 		t.Fatal("expected CheckForUpdate with wrong pubKey to fail")
 	}
 
 	// 4. Unsigned manifest rejected even when pubKey == ""
-	if _, _, err := CheckForUpdate(ctx, originSrv.URL+"/unsigned.json", "1.3.0", "", 0); err == nil {
+	if _, _, err := CheckForUpdate(ctx, originSrv.URL+"/unsigned.json", "1.3.0", "", UpdateRoute{}); err == nil {
 		t.Fatal("expected unsigned manifest to be rejected even when pubKey is empty")
 	}
 
@@ -337,7 +337,7 @@ func TestCheckForUpdate_HTTPTestAndProxyRouting(t *testing.T) {
 	tampered := cloneTestManifest(manifest)
 	tampered.Version = "9.9.9"
 	currentManifest.Store(&tampered)
-	if _, _, err := CheckForUpdate(ctx, originSrv.URL+"/latest.json", "1.3.0", pubKey, 0); err == nil {
+	if _, _, err := CheckForUpdate(ctx, originSrv.URL+"/latest.json", "1.3.0", pubKey, UpdateRoute{}); err == nil {
 		t.Fatal("expected tampered manifest from server to be rejected")
 	}
 	currentManifest.Store(&manifest)
@@ -368,7 +368,7 @@ func TestCheckForUpdate_HTTPTestAndProxyRouting(t *testing.T) {
 	defer proxySrv.Close()
 	proxyPort := proxySrv.Listener.Addr().(*net.TCPAddr).Port
 
-	proxyRes, _, err := CheckForUpdate(ctx, originSrv.URL+"/latest.json", "1.3.0", pubKey, proxyPort)
+	proxyRes, _, err := CheckForUpdate(ctx, originSrv.URL+"/latest.json", "1.3.0", pubKey, UpdateRoute{LocalProxyPort: proxyPort})
 	if err != nil || !proxyRes.Available || !proxyRes.Verified {
 		t.Fatalf("CheckForUpdate via local proxy failed: res=%+v err=%v", proxyRes, err)
 	}
@@ -379,7 +379,7 @@ func TestCheckForUpdate_HTTPTestAndProxyRouting(t *testing.T) {
 	// When local proxy blocks non-Claude host with 403, CheckForUpdate falls back to direct seamlessly.
 	rejectProxy.Store(true)
 	beforeHits := proxyHits.Load()
-	fbRes, _, err := CheckForUpdate(ctx, originSrv.URL+"/latest.json", "1.3.0", pubKey, proxyPort)
+	fbRes, _, err := CheckForUpdate(ctx, originSrv.URL+"/latest.json", "1.3.0", pubKey, UpdateRoute{LocalProxyPort: proxyPort})
 	if err != nil || !fbRes.Available || !fbRes.Verified {
 		t.Fatalf("CheckForUpdate fallback after 403 failed: res=%+v err=%v", fbRes, err)
 	}
@@ -408,7 +408,7 @@ func TestDownloadVerifiedAsset_VerifyAndMismatchCleanup(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	if err := DownloadVerifiedAsset(ctx, validAsset, destPath, 0); err != nil {
+	if err := DownloadVerifiedAsset(ctx, validAsset, destPath, UpdateRoute{}); err != nil {
 		t.Fatalf("DownloadVerifiedAsset(valid) failed: %v", err)
 	}
 	gotBytes, err := os.ReadFile(destPath)
@@ -427,13 +427,13 @@ func TestDownloadVerifiedAsset_VerifyAndMismatchCleanup(t *testing.T) {
 
 	badHashAsset := validAsset
 	badHashAsset.SHA256 = strings.Repeat("a", 64)
-	if err := DownloadVerifiedAsset(ctx, badHashAsset, destPath, 0); err == nil {
+	if err := DownloadVerifiedAsset(ctx, badHashAsset, destPath, UpdateRoute{}); err == nil {
 		t.Fatal("expected SHA256 mismatch to fail")
 	}
 
 	badSizeAsset := validAsset
 	badSizeAsset.Size = int64(len(payload)) + 64
-	if err := DownloadVerifiedAsset(ctx, badSizeAsset, destPath, 0); err == nil {
+	if err := DownloadVerifiedAsset(ctx, badSizeAsset, destPath, UpdateRoute{}); err == nil {
 		t.Fatal("expected Size mismatch to fail")
 	}
 
@@ -645,7 +645,7 @@ func TestStageOrApplyUpdate_BundleAndWindowsExeSwap(t *testing.T) {
 		wantUpdatedBytes = "win-exe-v1.5.0-e2e"
 	}
 
-	stageRes, err := DownloadAndStageUpdate(context.Background(), e2eSrv.URL+"/latest.json", "1.4.0", pubKey, 0, targetExe)
+	stageRes, err := DownloadAndStageUpdate(context.Background(), e2eSrv.URL+"/latest.json", "1.4.0", pubKey, UpdateRoute{}, targetExe)
 	if err != nil {
 		t.Fatalf("DownloadAndStageUpdate failed: %v", err)
 	}

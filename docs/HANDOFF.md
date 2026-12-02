@@ -22,7 +22,7 @@ Claude Guard：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows
 | Windows 登录计划任务免重复弹 UAC：注册 `ClaudeGuardWFPHelper`（`__wfp-daemon`）静默挂载动态 WFP 规则（第 31 项） | v1.4.0，`internal/platform/wfp_task.go`、`elevate_windows.go`、「防护」页 |
 | 客户端 Ed25519 签名自动更新：支持自有 HTTPS / S3 / R2 清单验签、SHA-256 校验与原子替换（第 32 项） | v1.4.0，`internal/core/updater.go`、`scripts/sign-release.sh`、「系统」页 |
 | 多节点池按纯净度 / 延迟自动择优：并发探测评分、防风控粘性切换与同国备用节点配对（第 33 项） | v1.4.0，`internal/core/nodepool.go`、「网络」页与专属 IP 弹窗 |
-| 用户端自动更新：后台检查（启动 2 分钟后、每 6 小时）、自动下载验证安装、「重启并更新」、更新后通知；无公钥拒绝安装；发版时自动内置更新源、签名并发布到 GitHub 公开仓库或 S3 / R2（第 35 项） | `internal/platform/autoupdate.go`、`internal/core/updater.go`、`cmd/sign-release`、`.github/workflows/build.yml`、`docs/UPDATES.md` |
+| 用户端自动更新：后台检查（启动 2 分钟后、每 6 小时）、自动下载验证安装、「重启并更新」、更新后通知；无公钥拒绝安装；没有本地代理时经专属 IP 下载；发版时自动内置更新源、签名并发布到 GitHub 公开仓库或 S3 / R2（第 35 项） | `internal/platform/autoupdate.go`、`internal/core/updater.go`、`cmd/sign-release`、`.github/workflows/build.yml`、`docs/UPDATES.md` |
 
 ## 原候选待办（已在 v1.4.0 全部落地）
 
