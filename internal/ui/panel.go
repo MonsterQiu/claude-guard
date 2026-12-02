@@ -1104,9 +1104,8 @@ func (d *DesktopUI) sidebar(c *ui.Context, p palette) {
 	}
 	sb.Children(func() {
 		ui.Row(c).Gap(10).Padding(0, 6, 16, 6).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(28, 28).Radius(8).Shrink(0).Center().
-				Gradient(p.accent, p.neon, 135).Shadow(0, 3, 10, 0, p.accent.Alpha(0.3)).Children(func() {
-				ui.Icon(c, PromptSVG).FontSize(15).TextColor(ui.RGB(255, 255, 255))
+			ui.Box(c).Size(28, 28).Radius(7.5).Shrink(0).Shadow(0, 2, 6, 0, ui.RGBA(0, 0, 0, 0.18)).Children(func() {
+				ui.Image(c, BrandMarkSVG).Size(28, 28)
 			})
 			ui.Text(c, "Claude Guard").FontSize(14).FontWeight(bold).TextColor(p.label).SingleLine()
 		})

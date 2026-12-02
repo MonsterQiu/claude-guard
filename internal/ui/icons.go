@@ -2,67 +2,135 @@ package uiapp
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"math"
 	"runtime"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 )
 
-// glyph builds a geek-style line icon: a 24×24 grid, 1.6pt strokes with square
-// caps and miter joins, drawn from straight runs and right angles like a schematic.
+// glyph builds a line icon on a 24×24 grid: 1.75pt strokes with round caps and
+// joins and softened corners, drawn to sit with the rounded UI typeface.
 func glyph(body string) *ui.SVG {
-	return ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter">` + body + `</svg>`))
+	return ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">` + body + `</svg>`))
 }
 
-const shieldPath = `<path d="M12 2.5 20 5.5v7L12 21.5 4 12.5v-7z"/>`
+// shieldPath is the shield of the protection icons: flat shoulders and a
+// curved point, as in the app icon's mark.
+const shieldPath = `<path d="M12 2.75 4.75 5.6v5.65c0 4.55 3.05 8.5 7.25 9.95 4.2-1.45 7.25-5.4 7.25-9.95V5.6z"/>`
+
+// gearPath outlines a gear of n teeth around (12, 12): the teeth's tops on a
+// circle of radius outer, the gaps between them on one of radius inner.
+func gearPath(n int, outer, inner float64) string {
+	step := 2 * math.Pi / float64(n)
+	top, base := step*0.19, step*0.31 // half-widths of a tooth, as angles, at its top and base
+	pt := func(r, a float64) (float64, float64) { return 12 + r*math.Sin(a), 12 - r*math.Cos(a) }
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		a := float64(i) * step
+		x0, y0 := pt(inner, a-base)
+		x1, y1 := pt(outer, a-top)
+		x2, y2 := pt(outer, a+top)
+		x3, y3 := pt(inner, a+base)
+		if i == 0 {
+			fmt.Fprintf(&b, "M%.2f %.2f", x0, y0)
+		} else {
+			fmt.Fprintf(&b, "A%.2f %.2f 0 0 1 %.2f %.2f", inner, inner, x0, y0)
+		}
+		fmt.Fprintf(&b, "L%.2f %.2fA%.2f %.2f 0 0 1 %.2f %.2fL%.2f %.2f", x1, y1, outer, outer, x2, y2, x3, y3)
+	}
+	x0, y0 := pt(inner, -base)
+	fmt.Fprintf(&b, "A%.2f %.2f 0 0 1 %.2f %.2fZ", inner, inner, x0, y0)
+	return `<path d="` + b.String() + `"/>`
+}
 
 var (
 	// Protection state
-	GuardOnSVG    = glyph(shieldPath + `<path d="m8.5 12 2.5 2.5 4.5-5"/>`)
-	GuardOffSVG   = glyph(shieldPath + `<path d="M9 12h6"/>`)
-	GuardAlertSVG = glyph(shieldPath + `<path d="M12 8v4.5"/><path d="M12 15.5h.01"/>`)
+	GuardOnSVG    = glyph(shieldPath + `<path d="m8.75 12.1 2.3 2.3 4.2-4.6"/>`)
+	GuardOffSVG   = glyph(shieldPath + `<path d="M9.25 12h5.5"/>`)
+	GuardAlertSVG = glyph(shieldPath + `<path d="M12 8.25v4.25"/><path d="M12 15.6h.01"/>`)
 
 	// Navigation
-	NavOverviewSVG = glyph(`<rect x="3.5" y="3.5" width="7" height="7"/><rect x="13.5" y="3.5" width="7" height="7"/><rect x="3.5" y="13.5" width="7" height="7"/><path d="M17 13.5v7M13.5 17h7"/>`)
-	NavNetworkSVG  = glyph(`<rect x="9.5" y="2.5" width="5" height="5"/><rect x="2.5" y="16.5" width="5" height="5"/><rect x="16.5" y="16.5" width="5" height="5"/><path d="M12 7.5V12M5 16.5V12h14v4.5"/>`)
-	NavProfilesSVG = glyph(`<rect x="3" y="6" width="13.5" height="14"/><path d="M8.5 6V3.5H21v13h-4.5"/><path d="M6.5 10.5h6.5M6.5 14.5h4.5"/>`)
-	NavGuardSVG    = glyph(shieldPath + `<rect x="10" y="9.5" width="4" height="4"/>`)
-	NavDiagSVG     = glyph(`<rect x="2.5" y="4" width="19" height="16"/><path d="m6.5 9 3 3-3 3"/><path d="M12.5 15h5"/>`)
-	NavSystemSVG   = glyph(`<path d="M3.5 6H13M17 6h3.5M3.5 12H7M11 12h9.5M3.5 18H15M19 18h1.5"/><rect x="13" y="4" width="4" height="4"/><rect x="7" y="10" width="4" height="4"/><rect x="15" y="16" width="4" height="4"/>`)
+	NavOverviewSVG = glyph(`<rect x="3.75" y="3.75" width="7" height="7" rx="2"/><rect x="13.25" y="3.75" width="7" height="7" rx="2"/><rect x="3.75" y="13.25" width="7" height="7" rx="2"/><rect x="13.25" y="13.25" width="7" height="7" rx="2"/>`)
+	NavNetworkSVG  = glyph(`<rect x="9.25" y="3" width="5.5" height="5.5" rx="1.6"/><rect x="3" y="15.5" width="5.5" height="5.5" rx="1.6"/><rect x="15.5" y="15.5" width="5.5" height="5.5" rx="1.6"/><path d="M12 8.5V12M5.75 15.5V14a2 2 0 0 1 2-2h8.5a2 2 0 0 1 2 2v1.5"/>`)
+	NavProfilesSVG = glyph(`<circle cx="9" cy="8.25" r="3.25"/><path d="M3.25 19.5c.55-3.2 2.9-5.25 5.75-5.25s5.2 2.05 5.75 5.25"/><path d="M15.4 5.2a3.25 3.25 0 0 1 0 6.1"/><path d="M17.5 14.6c1.65.7 2.75 2.4 3.1 4.9"/>`)
+	NavGuardSVG    = glyph(shieldPath)
+	NavDiagSVG     = glyph(`<path d="M2.75 12h3.35l2.6-6.5 4.3 13 2.75-8.25 1.6 1.75h3.9"/>`)
+	NavSystemSVG   = glyph(gearPath(8, 9.4, 7.2) + `<circle cx="12" cy="12" r="2.9"/>`)
 
 	// Data rows
-	LinkSVG   = glyph(`<path d="M9 7H7a5 5 0 0 0 0 10h2"/><path d="M15 7h2a5 5 0 0 1 0 10h-2"/><path d="M8.5 12h7"/>`)
-	GlobeSVG  = glyph(`<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="3.8" ry="9"/><path d="M3 12h18"/>`)
-	PromptSVG = glyph(`<path d="m4.5 6.5 5.5 5.5-5.5 5.5"/><path d="M12.5 17.5h7"/>`)
-	LockSVG   = glyph(`<rect x="4.5" y="10.5" width="15" height="10"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/><path d="M12 14.5v2"/>`)
-	ClockSVG  = glyph(`<circle cx="12" cy="12" r="9"/><path d="M12 7v5h4"/>`)
-	ScanSVG   = glyph(`<path d="M3.5 8V3.5H8M16 3.5h4.5V8M20.5 16v4.5H16M8 20.5H3.5V16"/><path d="M7 12h10"/>`)
-	KillSVG   = glyph(`<path d="M12 3v8"/><path d="M6.6 6.6a7.6 7.6 0 1 0 10.8 0"/>`)
+	LinkSVG   = glyph(`<path d="M10.5 13.5a3.75 3.75 0 0 0 5.3 0l3.2-3.2a3.75 3.75 0 0 0-5.3-5.3l-1.15 1.15"/><path d="M13.5 10.5a3.75 3.75 0 0 0-5.3 0L5 13.7a3.75 3.75 0 0 0 5.3 5.3l1.15-1.15"/>`)
+	GlobeSVG  = glyph(`<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.45 2.55 3.7 5.55 3.7 9s-1.25 6.45-3.7 9c-2.45-2.55-3.7-5.55-3.7-9S9.55 5.55 12 3z"/>`)
+	PromptSVG = glyph(`<rect x="3" y="4.5" width="18" height="15" rx="3.25"/><path d="m7.25 9.5 2.75 2.5-2.75 2.5"/><path d="M12.5 14.75h4.25"/>`)
+	LockSVG   = glyph(`<rect x="5" y="10.25" width="14" height="10.25" rx="2.5"/><path d="M8.25 10.25V7.5a3.75 3.75 0 0 1 7.5 0v2.75"/><path d="M12 14.25v2.25"/>`)
+	ClockSVG  = glyph(`<circle cx="12" cy="12" r="9"/><path d="M12 7.25V12l3.25 2.1"/>`)
+	ScanSVG   = glyph(`<path d="M4.85 17.15A8.25 8.25 0 1 1 19.15 17.15"/><path d="m12 13 3.6-3.9"/><circle cx="12" cy="13" r="1.1"/>`) // a speed gauge: 测速
+	KillSVG   = glyph(`<path d="M12 3.5v7.75"/><path d="M7.05 6.55a7.75 7.75 0 1 0 9.9 0"/>`)
 
 	// Actions & feedback
-	RefreshSVG  = glyph(`<path d="M19.5 10A8 8 0 0 0 5.2 7.5"/><path d="M4.5 3.5v4.5H9"/><path d="M4.5 14a8 8 0 0 0 14.3 2.5"/><path d="M19.5 20.5V16H15"/>`)
-	PlusSVG     = glyph(`<path d="M12 5v14M5 12h14"/>`)
-	CopySVG     = glyph(`<rect x="8.5" y="8.5" width="11.5" height="11.5"/><path d="M15.5 8.5V4H4v11.5h4.5"/>`)
-	PlaySVG     = glyph(`<path d="M7 4.5v15L19 12z"/>`)
-	DownloadSVG = glyph(`<path d="M12 3.5v11.5"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4 17.5v3h16v-3"/>`)
-	UpgradeSVG  = glyph(`<circle cx="12" cy="12" r="9"/><path d="M12 16.5V8"/><path d="m8.5 11.5 3.5-3.5 3.5 3.5"/>`)
-	LaunchSVG   = glyph(`<path d="M13.5 3.5h7v7"/><path d="M20.5 3.5 11 13"/><path d="M18 14v6.5H3.5V6H10"/>`)
-	TrashSVG    = glyph(`<path d="M4 6.5h16"/><path d="M9.5 6.5v-3h5v3"/><path d="M6 6.5l1 14h10l1-14"/><path d="M10 10.5v6M14 10.5v6"/>`)
-	PowerSVG    = KillSVG
-	CheckSVG    = glyph(`<rect x="3.5" y="3.5" width="17" height="17"/><path d="m8 12.5 3 3 5-6"/>`)
-	WarnSVG     = glyph(`<path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/>`)
-	InfoSVG     = glyph(`<rect x="3.5" y="3.5" width="17" height="17"/><path d="M12 11v5.5"/><path d="M12 7.75h.01"/>`)
-	EditSVG     = glyph(`<path d="M4 20h4L19.5 8.5l-4-4L4 16z"/><path d="m13 7 4 4"/>`)
-	CloseSVG    = glyph(`<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>`)
-	ChevronSVG  = glyph(`<path d="m9.5 5.5 6.5 6.5-6.5 6.5"/>`)
-	PassSVG     = glyph(`<circle cx="12" cy="12" r="9"/><path d="m8 12.5 3 3 5-6"/>`)
-	FailSVG     = glyph(`<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/>`)
+	RefreshSVG       = glyph(`<path d="M19.25 9.75A7.75 7.75 0 0 0 5.4 7.6"/><path d="M4.75 3.75v4.1h4.1"/><path d="M4.75 14.25a7.75 7.75 0 0 0 13.85 2.15"/><path d="M19.25 20.25v-4.1h-4.1"/>`)
+	PlusSVG          = glyph(`<path d="M12 5.25v13.5M5.25 12h13.5"/>`)
+	CopySVG          = glyph(`<rect x="8.75" y="8.75" width="11.75" height="11.75" rx="2.5"/><path d="M15.25 8.75v-2.5a2.5 2.5 0 0 0-2.5-2.5h-6.5a2.5 2.5 0 0 0-2.5 2.5v6.5a2.5 2.5 0 0 0 2.5 2.5h2.5"/>`)
+	PlaySVG          = glyph(`<path d="M7.75 5.6v12.8a1 1 0 0 0 1.52.85l10.2-6.4a1 1 0 0 0 0-1.7L9.27 4.75a1 1 0 0 0-1.52.85z"/>`)
+	DownloadSVG      = glyph(`<path d="M12 3.75v10.5"/><path d="m7.75 10.25 4.25 4.25 4.25-4.25"/><path d="M4.75 16.75v1.5a2 2 0 0 0 2 2h10.5a2 2 0 0 0 2-2v-1.5"/>`)
+	UpgradeSVG       = glyph(`<circle cx="12" cy="12" r="9"/><path d="M12 16.25v-8"/><path d="m8.5 11.5 3.5-3.5 3.5 3.5"/>`)
+	LaunchSVG        = glyph(`<path d="M13.75 4H20v6.25"/><path d="M20 4l-8.25 8.25"/><path d="M18 13.75V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4.25"/>`)
+	TrashSVG         = glyph(`<path d="M4.5 6.75h15"/><path d="M9.25 6.75v-1.5a1.5 1.5 0 0 1 1.5-1.5h2.5a1.5 1.5 0 0 1 1.5 1.5v1.5"/><path d="m6.25 6.75.8 11.85a2 2 0 0 0 2 1.85h5.9a2 2 0 0 0 2-1.85l.8-11.85"/><path d="M10.25 10.75v5.5M13.75 10.75v5.5"/>`)
+	PowerSVG         = KillSVG
+	CheckSVG         = glyph(`<path d="m5.5 12.75 4.25 4.25 8.75-9.5"/>`)
+	WarnSVG          = glyph(`<path d="M10.27 4.75 3.3 16.9a2 2 0 0 0 1.73 3h13.94a2 2 0 0 0 1.73-3L13.73 4.75a2 2 0 0 0-3.46 0z"/><path d="M12 9.5v4"/><path d="M12 16.6h.01"/>`)
+	InfoSVG          = glyph(`<circle cx="12" cy="12" r="9"/><path d="M12 11v5.25"/><path d="M12 7.75h.01"/>`)
+	EditSVG          = glyph(`<path d="M4.5 19.5h4L18.6 9.4a2.83 2.83 0 0 0-4-4L4.5 15.5z"/><path d="m13.25 6.75 4 4"/>`)
+	CloseSVG         = glyph(`<path d="m6.75 6.75 10.5 10.5M17.25 6.75 6.75 17.25"/>`)
+	ChevronSVG       = glyph(`<path d="m9.5 5.75 6.25 6.25-6.25 6.25"/>`)
+	ChevronUpDownSVG = glyph(`<path d="m8.25 9.75 3.75-3.75 3.75 3.75"/><path d="m8.25 14.25 3.75 3.75 3.75-3.75"/>`)
+	PassSVG          = glyph(`<circle cx="12" cy="12" r="9"/><path d="m8.25 12.25 2.5 2.5 5-5.25"/>`)
+	FailSVG          = glyph(`<circle cx="12" cy="12" r="9"/><path d="m9.25 9.25 5.5 5.5M14.75 9.25l-5.5 5.5"/>`)
 )
 
-var shieldPolygon = [][2]float64{{12, 2.5}, {20, 5.5}, {20, 12.5}, {12, 21.5}, {4, 12.5}, {4, 5.5}}
+// BrandMarkSVG is the app icon's mark at sidebar size: the neon shield and
+// the prompt on a graphite tile.
+var BrandMarkSVG = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28">` +
+	`<defs><linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2a36"/><stop offset="1" stop-color="#0d0d12"/></linearGradient>` +
+	`<linearGradient id="neon" x1="0.15" y1="0.1" x2="0.85" y2="0.95"><stop offset="0" stop-color="#8b7cff"/><stop offset="1" stop-color="#3ee6c4"/></linearGradient></defs>` +
+	`<rect width="28" height="28" rx="7.5" fill="url(#tile)"/>` +
+	`<g transform="translate(2 2.2)" fill="none" stroke-linecap="round" stroke-linejoin="round">` +
+	`<path d="M12 2.75 4.75 5.6v5.65c0 4.55 3.05 8.5 7.25 9.95 4.2-1.45 7.25-5.4 7.25-9.95V5.6z" stroke="url(#neon)" stroke-width="1.9"/>` +
+	`<path d="m8.7 9.45 2.3 2.3-2.3 2.3M12.75 14.1h2.9" stroke="#f4f4f8" stroke-width="1.6"/>` +
+	`</g></svg>`))
+
+// shieldPolygon is the shield of the app and tray icons on the 24×24 grid:
+// flat shoulders and a curved point, the curve of shieldPath sampled finely
+// enough to draw smooth at 1024 px.
+var shieldPolygon = sampleShield(4, 20, 2.5, 5.5, 11.5, 21.5)
+
+// sampleShield samples a shield from left to right: its top at (center, top),
+// its shoulders at y shoulder, straight sides down to y sideEnd, then cubic
+// curves meeting at its point (center, bottom).
+func sampleShield(left, right, top, shoulder, sideEnd, bottom float64) [][2]float64 {
+	cx := (left + right) / 2
+	w, h := right-cx, bottom-sideEnd
+	cubic := func(p0, p1, p2, p3 [2]float64, t float64) [2]float64 {
+		u := 1 - t
+		a, b, c, d := u*u*u, 3*u*u*t, 3*u*t*t, t*t*t
+		return [2]float64{a*p0[0] + b*p1[0] + c*p2[0] + d*p3[0], a*p0[1] + b*p1[1] + c*p2[1] + d*p3[1]}
+	}
+	const steps = 24
+	pts := [][2]float64{{cx, top}, {right, shoulder}, {right, sideEnd}}
+	for i := 1; i <= steps; i++ {
+		pts = append(pts, cubic([2]float64{right, sideEnd}, [2]float64{right, sideEnd + h*0.46},
+			[2]float64{cx + w*0.58, bottom - h*0.15}, [2]float64{cx, bottom}, float64(i)/steps))
+	}
+	for i := 1; i <= steps; i++ {
+		pts = append(pts, cubic([2]float64{cx, bottom}, [2]float64{cx - w*0.58, bottom - h*0.15},
+			[2]float64{left, sideEnd + h*0.46}, [2]float64{left, sideEnd}, float64(i)/steps))
+	}
+	return append(pts, [2]float64{left, shoulder})
+}
 
 func shieldInside(px, py float64) bool {
 	in := false
@@ -192,8 +260,8 @@ func AppIconPNG(size int) []byte {
 					if math.Abs(d) <= stroke/2 {
 						col = neon
 					}
-					if onSegSquare(gx, gy, 8.4, 9.3, 10.9, 11.8, 0.72) || onSegSquare(gx, gy, 10.9, 11.8, 8.4, 14.3, 0.72) ||
-						onSegSquare(gx, gy, 12.4, 14.3, 15.4, 14.3, 0.72) {
+					if distToSeg(gx, gy, 8.4, 9.3, 10.9, 11.8) <= 0.72 || distToSeg(gx, gy, 10.9, 11.8, 8.4, 14.3) <= 0.72 ||
+						distToSeg(gx, gy, 12.4, 14.3, 15.4, 14.3) <= 0.72 {
 						col = white
 					}
 
@@ -225,16 +293,6 @@ func squircle(dx, dy, a float64) float64 {
 	const n = 5.0
 	q := math.Pow(math.Pow(math.Abs(dx)/a, n)+math.Pow(math.Abs(dy)/a, n), 1/n)
 	return (q - 1) * a
-}
-
-func onSegSquare(px, py, x1, y1, x2, y2, hw float64) bool {
-	vx, vy := x2-x1, y2-y1
-	l := math.Hypot(vx, vy)
-	ux, uy := vx/l, vy/l
-	wx, wy := px-x1, py-y1
-	along := wx*ux + wy*uy
-	perp := math.Abs(-wx*uy + wy*ux)
-	return along >= -hw && along <= l+hw && perp <= hw
 }
 
 func inCheckmark(px, py float64) bool {

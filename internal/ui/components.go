@@ -15,6 +15,13 @@ const (
 	textSmall  = 12.5 // secondary lines, badges, timestamps
 	rowPadX    = 16   // horizontal inset of rows and separators
 	sectionGap = 20   // space between sections of a page
+
+	// Controls: buttons, fields and pop-up buttons share one height and corner.
+	controlHeight = 30
+	controlRadius = 7
+	// formLabelWidth is the label column of a dialog's form: the labels sit
+	// right-aligned against their fields, as in macOS.
+	formLabelWidth = 64
 )
 
 // tabular is technical text, as ports, addresses, paths and times, in the
@@ -106,7 +113,7 @@ func badge(c *ui.Context, p palette, tn tone, text string) ui.Element {
 // action, such as an update ready to install.
 func pillButton(c *ui.Context, p palette, tn tone, icon *ui.SVG, label string, disabled bool) ui.Element {
 	base, fg := p.tint(tn)
-	b := ui.ButtonBase(c).Label(label).MinHeight(32).Padding(5, 12, 5, 10).Gap(6).Radius(999).
+	b := ui.ButtonBase(c).Label(label).MinHeight(controlHeight).Padding(5, 12, 5, 10).Gap(6).Radius(999).
 		AlignItems(ui.Center).Disabled(disabled).Cursor(ui.CursorPointer).Shrink(0)
 	alpha := float32(0.12)
 	if !disabled && b.Pressed() {
@@ -199,9 +206,10 @@ func pressPose(b ui.Element, disabled bool) {
 	b.AnimatePose(pose, ui.Snappy)
 }
 
-// button is a rectangular button with an optional leading glyph.
+// button is a push button with an optional leading glyph. Buttons in forms
+// and rows say what they do in words alone; the page header's carry a glyph.
 func button(c *ui.Context, p palette, kind buttonKind, icon *ui.SVG, label string, disabled bool) ui.Element {
-	b := ui.ButtonBase(c).Label(label).MinHeight(32).Padding(6, 14).Gap(7).Radius(8).
+	b := ui.ButtonBase(c).Label(label).MinHeight(controlHeight).Padding(5, 13).Gap(6).Radius(controlRadius).
 		AlignItems(ui.Center).Justify(ui.Center).Disabled(disabled).Cursor(ui.CursorPointer).Shrink(0)
 
 	var face, fg, iconCol, border ui.Color
@@ -213,7 +221,7 @@ func button(c *ui.Context, p palette, kind buttonKind, icon *ui.SVG, label strin
 		} else if !disabled && b.Hovered() {
 			face = p.accentHover
 		}
-		b.InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.14)).Shadow(0, 2, 8, 0, p.accent.Alpha(0.25))
+		b.InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.16)).Shadow(0, 1, 2, 0, ui.RGBA(0, 0, 0, 0.14))
 	case buttonDanger:
 		face, fg, iconCol, border = p.card, p.redText, p.redText, p.red.Alpha(0.3)
 		if !disabled && b.Pressed() {
@@ -229,14 +237,12 @@ func button(c *ui.Context, p palette, kind buttonKind, icon *ui.SVG, label strin
 			face, fg, iconCol = p.hover, p.label, p.label
 		}
 	default:
-		face, fg, iconCol, border = p.card, p.label, p.secondary, p.cardEdge
-		if !disabled && b.Pressed() {
-			face = p.fill.Mix(p.label, 0.06)
-		} else if !disabled && b.Hovered() {
-			face = p.fill
-		}
+		bezel(b, p, disabled)
+		fg, iconCol = p.label, p.secondary
 	}
-	b.Background(face)
+	if kind != buttonPlain {
+		b.Background(face)
+	}
 	if border.A > 0 {
 		b.Border(1, border)
 	}
@@ -244,7 +250,7 @@ func button(c *ui.Context, p palette, kind buttonKind, icon *ui.SVG, label strin
 	pressPose(b, disabled)
 	b.Children(func() {
 		if icon != nil {
-			ui.Icon(c, icon).FontSize(15).TextColor(iconCol)
+			ui.Icon(c, icon).FontSize(14).TextColor(iconCol)
 		}
 		if label != "" {
 			ui.Text(c, label).FontSize(13).FontWeight(medium).TextColor(fg).SingleLine()
@@ -253,10 +259,40 @@ func button(c *ui.Context, p palette, kind buttonKind, icon *ui.SVG, label strin
 	return b
 }
 
+// bezel gives b the face of a standard (non-primary) control: the card color,
+// a hairline edge and a faint drop shadow, darkening while hovered and pressed.
+func bezel(b ui.Element, p palette, disabled bool) {
+	face := p.card
+	if !disabled && b.Pressed() {
+		face = p.fill.Mix(p.label, 0.06)
+	} else if !disabled && b.Hovered() {
+		face = p.fill
+	}
+	b.Background(face).Border(1, p.controlEdge)
+	if !p.dark {
+		b.Shadow(0, 1, 1.5, 0, ui.RGBA(0, 0, 0, 0.05))
+	}
+}
+
+// popupButton shows the current choice of a menu it opens, with up-and-down
+// chevrons, as a macOS pop-up button.
+func popupButton(c *ui.Context, p palette, label string, disabled bool) ui.Element {
+	b := ui.ButtonBase(c).Label(label).MinHeight(controlHeight).Padding(5, 8, 5, 12).Gap(8).Radius(controlRadius).
+		AlignItems(ui.Center).Disabled(disabled).Cursor(ui.CursorPointer).Shrink(1)
+	bezel(b, p, disabled)
+	b.Transition(ui.ElementTransition{Colors: true, Duration: 120 * time.Millisecond})
+	pressPose(b, disabled)
+	b.Children(func() {
+		ui.Text(c, label).FontSize(13).TextColor(p.label).SingleLine().Shrink(1)
+		ui.Icon(c, ChevronUpDownSVG).FontSize(13).TextColor(p.secondary).Shrink(0)
+	})
+	return b
+}
+
 // iconButton is a square ghost button holding only a glyph; label names it
 // for assistive technology and shows as its tooltip.
 func iconButton(c *ui.Context, p palette, icon *ui.SVG, label string, danger, disabled bool) ui.Element {
-	b := ui.ButtonBase(c).Label(label).Size(32, 32).Radius(8).Center().
+	b := ui.ButtonBase(c).Label(label).Size(controlHeight, controlHeight).Radius(controlRadius).Center().
 		Disabled(disabled).Cursor(ui.CursorPointer).Shrink(0).Tooltip(label)
 	face, col := ui.Transparent, p.secondary
 	hot := p.label
@@ -292,28 +328,49 @@ func linkButton(c *ui.Context, p palette, label string) bool {
 	return link.Clicked()
 }
 
-// fieldRow is a form line in a dialog: a fixed-width label and its inputs.
+// fieldRow is a form line in a dialog: its label right-aligned in the label
+// column, then its inputs.
 func fieldRow(c *ui.Context, p palette, label string, fields func()) {
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, label).Width(72).FontSize(13).TextColor(p.secondary).SingleLine().Shrink(0)
+	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+		formLabel(c, p, label)
 		fields()
 	})
 }
 
-// field is a styled single-line text input.
+// fieldRowTop is fieldRow for a tall input, as a text area: the label sits
+// level with its first line.
+func fieldRowTop(c *ui.Context, p palette, label string, fields func()) {
+	ui.Row(c).Gap(10).AlignItems(ui.Start).Children(func() {
+		formLabel(c, p, label).Margin(7, 0, 0, 0)
+		fields()
+	})
+}
+
+// fieldNote is a line under a form's fields, aligned with them: a hint and
+// the actions on what was typed.
+func fieldNote(c *ui.Context, p palette, body func()) {
+	ui.Row(c).Padding(0, 0, 0, formLabelWidth+10).Gap(8).AlignItems(ui.Center).Children(body)
+}
+
+func formLabel(c *ui.Context, p palette, label string) ui.Element {
+	return ui.Text(c, label).Width(formLabelWidth).FontSize(13).TextColor(p.secondary).SingleLine().Shrink(0).TextAlign(ui.End)
+}
+
+// field is a single-line text field: white on a hairline edge, with the
+// focus halo of the theme while typing.
 func field(c *ui.Context, p palette, value *string, placeholder, label string, isMono bool) ui.Element {
-	in := ui.TextInput(c, value).FontSize(13).Padding(6, 10).Radius(8).
-		Background(p.fill).Border(1, p.cardEdge).Placeholder(placeholder).Label(label)
+	in := ui.TextInput(c, value).FontSize(13).Padding(6, 10).Radius(controlRadius).
+		Background(p.field).Border(1, p.controlEdge).Placeholder(placeholder).Label(label)
 	if isMono {
 		in.Font(monoFont)
 	}
 	return in
 }
 
-// textArea is a styled compact multi-line text input.
+// textArea is a multi-line text field styled as field.
 func textArea(c *ui.Context, p palette, value *string, placeholder, label string, height float32, isMono bool) ui.Element {
-	in := ui.TextArea(c, value).FontSize(12.5).Padding(7, 10).Radius(8).Height(height).
-		Background(p.fill).Border(1, p.cardEdge).Placeholder(placeholder).Label(label)
+	in := ui.TextArea(c, value).FontSize(12.5).Padding(7, 10).Radius(controlRadius).Height(height).
+		Background(p.field).Border(1, p.controlEdge).Placeholder(placeholder).Label(label)
 	if isMono {
 		in.Font(monoFont)
 	}
