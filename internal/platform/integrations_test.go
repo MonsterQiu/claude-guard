@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"claude-guard-desktop/internal/core"
 )
@@ -249,5 +250,41 @@ func TestControllerActivationSubscriptionProfilesAndDiagReport(t *testing.T) {
 	profsAfter, err := ctrl.RemoveProfile(profs[0].ID)
 	if err != nil || len(profsAfter) != 0 {
 		t.Fatalf("RemoveProfile failed: len=%d err=%v", len(profsAfter), err)
+	}
+}
+
+func TestUpstreamCandidateLocalProxyHintWhenUnchained(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_GUARD_HOME", home)
+	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+
+	origPorts := core.CommonProxyPorts
+	core.CommonProxyPorts = nil
+	defer func() { core.CommonProxyPorts = origPorts }()
+
+	ctrl := &Controller{
+		adapter:       stubAdapter{},
+		selfExe:       "claude-guard",
+		profileRelays: make(map[string]*core.RelayServer),
+	}
+	defer ctrl.Shutdown()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	info, chainPort, err := ctrl.TestUpstreamCandidate(ctx, core.UpstreamConfig{
+		Protocol: core.UpstreamProtoAuto,
+		Host:     "198.51.100.250", // RFC 5737 TEST-NET-2 non-routable overseas placeholder
+		Port:     10002,
+		DialMode: core.DialAuto,
+	})
+	if err != nil {
+		t.Fatalf("TestUpstreamCandidate returned unexpected error: %v", err)
+	}
+	if info.Reachable || chainPort != 0 {
+		t.Fatalf("expected unreachable with chainPort=0, got info=%+v chainPort=%d", info, chainPort)
+	}
+	if !strings.Contains(info.Message, "无法直连海外上游，请先开启本地代理软件") {
+		t.Fatalf("expected actionable local proxy hint, got %q", info.Message)
 	}
 }

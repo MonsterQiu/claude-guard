@@ -15,7 +15,7 @@ func sampleSnapshot() core.StatusSnapshot {
 	return core.StatusSnapshot{
 		Version: core.Version, Platform: "darwin", Enabled: true, WatchdogActive: true,
 		ProxyPort: 7890, ProxyPortOpen: true, ProxyProtocol: "mixed", AutoPort: true,
-		TunInterface: "utun5", TunActive: true, ExitReachable: true, ExitIPMasked: "198.51.*.*",
+		TunInterface: "utun5", TunActive: true, ExitReachable: true, ExitIP: "198.51.100.24", ExitIPMasked: "198.51.*.*",
 		ExitCountry: "US", ExitCountryName: "美国", ExitNodeType: "isp", ExitNodeLabel: "ISP 住宅",
 		ExitLatencyMs: 128, TimezoneMode: core.TimezoneAuto, EffectiveTimezone: "America/Los_Angeles",
 		LocaleAlign: true, GuardDesktopLaunch: true, ProtectIDEExtensions: true, FastTerminalLaunch: true, AllowClaudeOnly: true,
@@ -315,5 +315,31 @@ func TestCheckItemsVerdicts(t *testing.T) {
 		if mixed[name] != tn {
 			t.Fatalf("%s: expected %v, got %v (all: %v)", name, tn, mixed[name], mixed)
 		}
+	}
+}
+
+func TestFullExitIPDisplayInTilesAndTray(t *testing.T) {
+	snap := sampleSnapshot()
+	snap.ExitIP = "198.51.100.127"
+	snap.ExitIPMasked = "198.51.*.*"
+	d := &DesktopUI{snap: snap}
+
+	val, capStr, tn := d.exitTile()
+	if val != "美国" || tn != toneGood || !strings.Contains(capStr, "198.51.100.127") || strings.Contains(capStr, "*.*") {
+		t.Fatalf("exitTile must show full unmasked IP, got val=%q cap=%q tn=%v", val, capStr, tn)
+	}
+	if got := d.trayStatusLine(); got != "Claude Guard：保护中 · 美国 (198.51.100.127)" {
+		t.Fatalf("unexpected trayStatusLine: %q", got)
+	}
+
+	d.snap.ChannelMode = core.ChannelUpstream
+	if got := d.trayStatusLine(); got != "Claude Guard：专属IP · 美国 (198.51.100.127)" {
+		t.Fatalf("unexpected upstream trayStatusLine: %q", got)
+	}
+
+	// Fallback to ExitIPMasked only when ExitIP is empty
+	d.snap.ExitIP = ""
+	if got := d.trayStatusLine(); got != "Claude Guard：专属IP · 美国 (198.51.*.*)" {
+		t.Fatalf("expected fallback to ExitIPMasked when ExitIP empty, got %q", got)
 	}
 }

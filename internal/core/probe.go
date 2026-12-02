@@ -14,8 +14,17 @@ import (
 )
 
 // CommonProxyPorts lists popular local HTTP/Mixed/SOCKS5 proxy ports across macOS & Windows clients
-// (Shadowrocket, Clash Verge Rev, Mihomo Party, Surge, Stash, v2rayN, Sing-box).
-var CommonProxyPorts = []int{7890, 7897, 6152, 10808, 10809, 7891, 2080, 1087, 1080}
+// (Shadowrocket, Clash Verge Rev, Mihomo Party, Surge, Stash, v2rayN, v2rayA, Sing-box, NekoRay).
+var CommonProxyPorts = []int{7890, 7897, 7892, 7891, 10809, 10808, 6152, 2080, 20171, 20172, 10800, 1087, 1080}
+
+var (
+	probeIPInfoURL = "https://ipinfo.io/json"
+	probeIPWhoURL  = "https://ipwho.is/"
+	probeTraceURLs = []string{
+		"https://www.cloudflare.com/cdn-cgi/trace",
+		"https://1.1.1.1/cdn-cgi/trace",
+	}
+)
 
 // IsLocalPortOpen checks if 127.0.0.1:port accepts TCP connections within timeout.
 func IsLocalPortOpen(port int, timeout time.Duration) bool {
@@ -260,46 +269,87 @@ func probeExit(ctx context.Context, port int, proto ProxyProtocol, details bool)
 	transport := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DisableKeepAlives:     true,
-		TLSHandshakeTimeout:   3200 * time.Millisecond,
-		ResponseHeaderTimeout: 3500 * time.Millisecond,
+		TLSHandshakeTimeout:   5000 * time.Millisecond,
+		ResponseHeaderTimeout: 5500 * time.Millisecond,
 	}
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   4200 * time.Millisecond,
+		Timeout:   7500 * time.Millisecond,
 	}
 	defer transport.CloseIdleConnections()
 
 	start := time.Now()
 
 	// 1. Try ipinfo.io/json first to capture exact city-level IANA timezone and ASN org
-	ipinfoCtx, cancelIpinfo := context.WithTimeout(ctx, 2800*time.Millisecond)
-	req, err := http.NewRequestWithContext(ipinfoCtx, http.MethodGet, "https://ipinfo.io/json", nil)
-	if err == nil && details {
-		req.Header.Set("User-Agent", "curl/8.7.1")
-		if resp, err := client.Do(req); err == nil {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				var parsed struct {
-					IP       string `json:"ip"`
-					Country  string `json:"country"`
-					Timezone string `json:"timezone"`
-					Org      string `json:"org"`
-				}
-				if json.Unmarshal(body, &parsed) == nil && parsed.IP != "" {
-					cancelIpinfo()
-					return buildExitInfo(parsed.IP, parsed.Country, parsed.Timezone, parsed.Org, time.Since(start))
+	if details {
+		ipinfoCtx, cancelIpinfo := context.WithTimeout(ctx, 4500*time.Millisecond)
+		req, err := http.NewRequestWithContext(ipinfoCtx, http.MethodGet, probeIPInfoURL, nil)
+		if err == nil {
+			req.Header.Set("User-Agent", "curl/8.7.1")
+			if resp, err := client.Do(req); err == nil {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					var parsed struct {
+						IP       string `json:"ip"`
+						Country  string `json:"country"`
+						Timezone string `json:"timezone"`
+						Org      string `json:"org"`
+					}
+					if json.Unmarshal(body, &parsed) == nil && parsed.IP != "" {
+						cancelIpinfo()
+						return buildExitInfo(parsed.IP, parsed.Country, parsed.Timezone, parsed.Org, time.Since(start))
+					}
 				}
 			}
 		}
+		cancelIpinfo()
+
+		// 1b. Secondary city-level fallback via ipwho.is when ipinfo.io rate-limits (HTTP 429) or times out
+		ipwhoCtx, cancelIpwho := context.WithTimeout(ctx, 4500*time.Millisecond)
+		wReq, wErr := http.NewRequestWithContext(ipwhoCtx, http.MethodGet, probeIPWhoURL, nil)
+		if wErr == nil {
+			wReq.Header.Set("User-Agent", "curl/8.7.1")
+			wReq.Header.Set("Accept", "application/json")
+			if resp, err := client.Do(wReq); err == nil {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					var parsed struct {
+						Success     *bool  `json:"success"`
+						IP          string `json:"ip"`
+						CountryCode string `json:"country_code"`
+						Connection  struct {
+							ASN int    `json:"asn"`
+							Org string `json:"org"`
+							ISP string `json:"isp"`
+						} `json:"connection"`
+						Timezone struct {
+							ID string `json:"id"`
+						} `json:"timezone"`
+					}
+					if json.Unmarshal(body, &parsed) == nil &&
+						(parsed.Success == nil || *parsed.Success) &&
+						strings.TrimSpace(parsed.IP) != "" &&
+						strings.TrimSpace(parsed.CountryCode) != "" {
+						org := strings.TrimSpace(parsed.Connection.Org)
+						if org == "" {
+							org = strings.TrimSpace(parsed.Connection.ISP)
+						}
+						if parsed.Connection.ASN > 0 && org != "" && !strings.HasPrefix(strings.ToUpper(org), "AS") {
+							org = fmt.Sprintf("AS%d %s", parsed.Connection.ASN, org)
+						}
+						cancelIpwho()
+						return buildExitInfo(parsed.IP, parsed.CountryCode, parsed.Timezone.ID, org, time.Since(start))
+					}
+				}
+			}
+		}
+		cancelIpwho()
 	}
-	cancelIpinfo()
 
 	// 2. Fallback to Cloudflare cdn-cgi/trace + country-to-timezone mapping
-	for _, ep := range []string{
-		"https://www.cloudflare.com/cdn-cgi/trace",
-		"https://1.1.1.1/cdn-cgi/trace",
-	} {
+	for _, ep := range probeTraceURLs {
 		tReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ep, nil)
 		if err != nil {
 			continue
@@ -335,11 +385,11 @@ func ProbeDomainExitTrace(ctx context.Context, port int, proto ProxyProtocol, tr
 	tr := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DisableKeepAlives:     true,
-		TLSHandshakeTimeout:   3000 * time.Millisecond,
-		ResponseHeaderTimeout: 3200 * time.Millisecond,
+		TLSHandshakeTimeout:   4500 * time.Millisecond,
+		ResponseHeaderTimeout: 5000 * time.Millisecond,
 	}
 	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: 3800 * time.Millisecond}
+	client := &http.Client{Transport: tr, Timeout: 6000 * time.Millisecond}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
 	if err != nil {

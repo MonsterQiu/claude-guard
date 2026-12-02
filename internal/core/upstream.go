@@ -62,11 +62,7 @@ func (u UpstreamConfig) MaskedSummary() string {
 	if !u.IsValid() {
 		return "未配置专属 IP"
 	}
-	host := u.Host
-	if net.ParseIP(host) != nil {
-		host = MaskIP(host)
-	}
-	endpoint := fmt.Sprintf("%s:%d", host, u.Port)
+	endpoint := net.JoinHostPort(strings.TrimSpace(u.Host), strconv.Itoa(u.Port))
 	if label := strings.TrimSpace(u.Label); label != "" {
 		return fmt.Sprintf("%s · %s", label, endpoint)
 	}

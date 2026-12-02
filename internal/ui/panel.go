@@ -287,7 +287,7 @@ func RenderPreview(pv Preview) *image.RGBA {
 		d.upPass = ""
 	}
 	if pv.OpenUpstreamModal {
-		d.modalFeedback = "连通正常：美国 · 198.51.*.* · ISP 住宅（借道 :7890）"
+		d.modalFeedback = "连通正常：美国 · 198.51.100.24 · ISP 住宅（借道 :7890）"
 		d.modalLevel = 1
 	}
 	if d.page == "" {
@@ -804,7 +804,7 @@ func (d *DesktopUI) trayStatusLine() string {
 		if d.snap.ChannelMode == core.ChannelUpstream {
 			tag = "专属IP"
 		}
-		return fmt.Sprintf("Claude Guard：%s · %s (%s)", tag, d.snap.ExitCountryName, d.snap.ExitIPMasked)
+		return fmt.Sprintf("Claude Guard：%s · %s (%s)", tag, d.snap.ExitCountryName, d.snap.DisplayExitIP())
 	}
 	return "Claude Guard：已开启 · " + d.snap.StatusNote
 }
@@ -1329,7 +1329,7 @@ func (d *DesktopUI) triggerTestUpstreamModal() {
 	d.modalFeedback = "正在测试连通性…"
 	d.modalLevel = 0
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		info, chainPort, err := d.ctrl.TestUpstreamCandidate(ctx, u)
 		d.dispatchUI(func() {
@@ -1349,7 +1349,7 @@ func (d *DesktopUI) triggerTestUpstreamModal() {
 				via = fmt.Sprintf("借道 :%d", chainPort)
 			}
 			if info.Restricted {
-				d.modalFeedback = fmt.Sprintf("警告：该 IP 位于受限区 %s (%s)", info.CountryName, info.MaskedIP)
+				d.modalFeedback = fmt.Sprintf("警告：该 IP 位于受限区 %s (%s)", info.CountryName, info.DisplayIP())
 				d.modalLevel = 2
 				return
 			}
@@ -1357,7 +1357,7 @@ func (d *DesktopUI) triggerTestUpstreamModal() {
 			if nodeTag == "" {
 				nodeTag = "合规节点"
 			}
-			d.modalFeedback = fmt.Sprintf("连通正常：%s · %s · %s（%s）", info.CountryName, info.MaskedIP, nodeTag, via)
+			d.modalFeedback = fmt.Sprintf("连通正常：%s · %s · %s（%s）", info.CountryName, info.DisplayIP(), nodeTag, via)
 			d.modalLevel = 1
 		})
 	}()
@@ -1432,7 +1432,7 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 	d.modalFeedback = "正在保存并启动中转…"
 	d.modalLevel = 0
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 
 		var snap core.StatusSnapshot
@@ -1498,7 +1498,7 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 			}
 			d.showUpstreamModal = false
 			if snap.ExitReachable && !snap.ExitRestricted {
-				d.report(toneGood, fmt.Sprintf("专属 IP 已就绪：%s (%s)", snap.ExitCountryName, snap.ExitIPMasked))
+				d.report(toneGood, fmt.Sprintf("专属 IP 已就绪：%s (%s)", snap.ExitCountryName, snap.DisplayExitIP()))
 			} else {
 				d.report(toneWarn, "已保存专属 IP："+snap.StatusNote)
 			}
@@ -1518,7 +1518,7 @@ func (d *DesktopUI) triggerRefreshSubscription() {
 		d.modalLevel = 0
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		snap, err := d.ctrl.RefreshRemoteSubscription(ctx)
 		cfg := core.LoadConfig()
@@ -1648,7 +1648,7 @@ func (d *DesktopUI) triggerLaunchProfile(id string) {
 	d.busy = true
 	d.progress("正在启动分身…")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		err := d.ctrl.LaunchProfile(ctx, id)
 		profs := d.ctrl.ListProfiles()
@@ -1793,7 +1793,7 @@ func (d *DesktopUI) triggerRefresh() {
 	d.busy = true
 	d.progress("正在刷新…")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		snap := d.ctrl.RefreshStatus(ctx)
 		d.dispatchUI(func() {
@@ -1812,7 +1812,7 @@ func (d *DesktopUI) triggerSelfTest() {
 	d.progress("正在自检…")
 	start := time.Now()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		res := d.ctrl.RunSelfTest(ctx)
 		d.dispatchUI(func() {
@@ -1846,7 +1846,7 @@ func (d *DesktopUI) triggerOpenClaude() {
 	d.busy = true
 	d.progress("正在核验出口并启动 Claude…")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		err := d.ctrl.OpenClaudeDesktop(ctx)
 		d.dispatchUI(func() {
@@ -1929,7 +1929,7 @@ func (d *DesktopUI) triggerSelectBestPool(fromModal bool) {
 	d.progress("正在测速择优候选节点…")
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		if len(parsedPool) > 0 {
 			if err := d.ctrl.SaveUpstreamPool(parsedPool); err != nil {

@@ -1,9 +1,11 @@
 package core
 
+import "strings"
+
 // Version is the dev-build fallback; release builds inject the version via
 // -ldflags "-X claude-guard-desktop/internal/core.Version=…" (scripts/package.sh),
 // taken from the git tag or mygo.json.
-var Version = "1.4.0"
+var Version = "1.4.1"
 
 const (
 	TimezoneAuto   = "auto"
@@ -228,6 +230,14 @@ type ExitInfo struct {
 	Protocol      ProxyProtocol `json:"protocol"`
 }
 
+// DisplayIP returns the full unmasked exit IP when available, falling back to MaskedIP.
+func (e ExitInfo) DisplayIP() string {
+	if ip := strings.TrimSpace(e.RawIP); ip != "" {
+		return ip
+	}
+	return strings.TrimSpace(e.MaskedIP)
+}
+
 // StatusSnapshot represents the full runtime state exposed to Tray, UI, and --json CLI.
 type StatusSnapshot struct {
 	Version                string   `json:"version"`
@@ -259,6 +269,7 @@ type StatusSnapshot struct {
 	TunInterface           string   `json:"tunInterface"`
 	TunActive              bool     `json:"tunActive"`
 	ExitReachable          bool     `json:"exitReachable"`
+	ExitIP                 string   `json:"exitIp,omitempty"`
 	ExitIPMasked           string   `json:"exitIpMasked"`
 	ExitCountry            string   `json:"exitCountry"`
 	ExitCountryName        string   `json:"exitCountryName"`
@@ -292,6 +303,14 @@ type StatusSnapshot struct {
 	UpdatedAt              string   `json:"updatedAt"`
 }
 
+// DisplayExitIP returns the full unmasked exit IP when available, falling back to ExitIPMasked.
+func (s StatusSnapshot) DisplayExitIP() string {
+	if ip := strings.TrimSpace(s.ExitIP); ip != "" {
+		return ip
+	}
+	return strings.TrimSpace(s.ExitIPMasked)
+}
+
 // SelfTestResult holds the result of a comprehensive 5-point anti-leak and IP purity drill.
 type SelfTestResult struct {
 	// DirectLeakBlocked is true only when the kernel was seen refusing a
@@ -307,6 +326,7 @@ type SelfTestResult struct {
 	ProxyPort         int           `json:"proxyPort"`
 	ExitCountry       string        `json:"exitCountry"`
 	ExitCountryName   string        `json:"exitCountryName"`
+	ExitIP            string        `json:"exitIp,omitempty"`
 	ExitIPMasked      string        `json:"exitIpMasked"`
 	ExitNodeLabel     string        `json:"exitNodeLabel,omitempty"`
 	EffectiveTimezone string        `json:"effectiveTimezone"`

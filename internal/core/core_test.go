@@ -2,6 +2,7 @@ package core
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
@@ -15,8 +16,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -97,12 +100,15 @@ func TestParseProxyLineFormats(t *testing.T) {
 			t.Fatalf("ParseProxyLine(%q) mismatch: host=%q port=%d proto=%q", tc.wantHost, u.Host, u.Port, u.Protocol)
 		}
 	}
-	// Ensure MaskedSummary never leaks credentials
+	// Ensure MaskedSummary never leaks credentials and preserves full unmasked IP for non-bundled nodes
 	redactUser := randomFixtureVal(t)
 	redactVal := randomFixtureVal(t)
-	u, _ := ParseProxyLine(strings.Join([]string{"gate.isp.example", "10002", redactUser, redactVal}, ":"))
+	u, _ := ParseProxyLine(strings.Join([]string{"198.51.100.24", "10002", redactUser, redactVal}, ":"))
 	if strings.Contains(u.MaskedSummary(), redactUser) || strings.Contains(u.MaskedSummary(), redactVal) {
 		t.Fatalf("MaskedSummary leaked credentials: %q", u.MaskedSummary())
+	}
+	if !strings.Contains(u.MaskedSummary(), "198.51.100.24:10002") {
+		t.Fatalf("expected non-bundled MaskedSummary to display full IP:Port, got %q", u.MaskedSummary())
 	}
 }
 
@@ -392,5 +398,210 @@ func serveMockHTTPConnectProxy(ln net.Listener, wantUser, wantPass string) {
 			go func() { _, _ = io.Copy(dst, br) }()
 			_, _ = io.Copy(conn, dst)
 		}(c)
+	}
+}
+
+func TestFakeIPTunSOCKS5FirstNegotiation(t *testing.T) {
+	if isFakeIPAddr(net.ParseIP("198.17.255.255")) || isFakeIPAddr(net.ParseIP("198.20.0.1")) || isFakeIPAddr(net.ParseIP("198.51.100.24")) {
+		t.Fatal("isFakeIPAddr matched non-198.18.0.0/15 address")
+	}
+	if !isFakeIPAddr(net.ParseIP("198.18.0.1")) || !isFakeIPAddr(net.ParseIP("198.19.255.254")) {
+		t.Fatal("isFakeIPAddr failed to match 198.18.0.0/15 address")
+	}
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "FAKEIP_TUN_SOCKS5_OK")
+	}))
+	defer targetSrv.Close()
+
+	// Mock Fake-IP TUN hijacker: rejects HTTP CONNECT with 400 Bad Request, allows authenticated SOCKS5.
+	tunLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunLn.Close()
+
+	socksUser := "u_" + randomFixtureVal(t)
+	socksVal := randomFixtureVal(t)
+	var httpConnectHits atomic.Int32
+	var socksHits atomic.Int32
+
+	go func() {
+		for {
+			c, err := tunLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var first [1]byte
+				if _, err := io.ReadFull(conn, first[:]); err != nil {
+					return
+				}
+				if first[0] != 0x05 {
+					httpConnectHits.Add(1)
+					_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+					return
+				}
+				socksHits.Add(1)
+				var nm [1]byte
+				if _, err := io.ReadFull(conn, nm[:]); err != nil {
+					return
+				}
+				methods := make([]byte, nm[0])
+				if _, err := io.ReadFull(conn, methods); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x02})
+				var verAndULen [2]byte
+				if _, err := io.ReadFull(conn, verAndULen[:]); err != nil {
+					return
+				}
+				ub := make([]byte, verAndULen[1])
+				_, _ = io.ReadFull(conn, ub)
+				var plen [1]byte
+				_, _ = io.ReadFull(conn, plen[:])
+				pb := make([]byte, plen[0])
+				_, _ = io.ReadFull(conn, pb)
+				if string(ub) != socksUser || string(pb) != socksVal {
+					_, _ = conn.Write([]byte{0x01, 0x01})
+					return
+				}
+				_, _ = conn.Write([]byte{0x01, 0x00})
+
+				var req [4]byte
+				if _, err := io.ReadFull(conn, req[:]); err != nil {
+					return
+				}
+				var host string
+				switch req[3] {
+				case 0x01:
+					var ip4 [4]byte
+					_, _ = io.ReadFull(conn, ip4[:])
+					host = net.IP(ip4[:]).String()
+				case 0x03:
+					var dl [1]byte
+					_, _ = io.ReadFull(conn, dl[:])
+					db := make([]byte, dl[0])
+					_, _ = io.ReadFull(conn, db)
+					host = string(db)
+				}
+				var portB [2]byte
+				_, _ = io.ReadFull(conn, portB[:])
+				port := binary.BigEndian.Uint16(portB[:])
+				dst, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+				if err != nil {
+					_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+					return
+				}
+				defer dst.Close()
+				_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
+				go func() { _, _ = io.Copy(dst, conn) }()
+				_, _ = io.Copy(conn, dst)
+			}(c)
+		}
+	}()
+
+	tunAddr := tunLn.Addr().String()
+	relay := NewRelayServer(UpstreamConfig{
+		Protocol: UpstreamProtoAuto,
+		Host:     "gate.isp.example",
+		Port:     10001,
+		Username: socksUser,
+		Password: socksVal,
+		DialMode: DialDirect,
+	}, nil)
+	relay.lookupIPFn = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("198.18.0.42")}}, nil
+	}
+	relay.dialDirectFn = func(ctx context.Context, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", tunAddr)
+	}
+	rPort, err := relay.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Stop()
+
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", rPort))
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   5 * time.Second,
+	}
+	resp, err := client.Get(targetSrv.URL)
+	if err != nil {
+		t.Fatalf("GET via Fake-IP TUN SOCKS5-first relay failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "FAKEIP_TUN_SOCKS5_OK" {
+		t.Fatalf("unexpected body %q", string(body))
+	}
+	if httpConnectHits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP CONNECT attempts on 198.18.0.0/15 Fake-IP TUN, got %d", httpConnectHits.Load())
+	}
+	if socksHits.Load() != 1 {
+		t.Fatalf("expected 1 SOCKS5 handshake on Fake-IP TUN, got %d", socksHits.Load())
+	}
+}
+
+func TestProbeExitIPWhoFallbackAndExpandedCommonPorts(t *testing.T) {
+	requiredPorts := []int{10809, 10808, 7890, 7897, 7892, 7891, 6152, 2080, 20171, 20172, 1080, 10800, 1087}
+	for _, p := range requiredPorts {
+		if !slices.Contains(CommonProxyPorts, p) {
+			t.Fatalf("CommonProxyPorts missing required port %d: %v", p, CommonProxyPorts)
+		}
+	}
+	if slices.Index(CommonProxyPorts, 10809) > slices.Index(CommonProxyPorts, 10808) {
+		t.Fatalf("expected HTTP port 10809 before SOCKS port 10808 in CommonProxyPorts: %v", CommonProxyPorts)
+	}
+
+	geoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ipinfo":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":"rate limit"}`)
+		case "/ipwho":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"success":true,"ip":"198.51.100.67","country_code":"US","connection":{"asn":701,"org":"Verizon Business"},"timezone":{"id":"America/New_York"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer geoSrv.Close()
+
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		outReq, err := http.NewRequestWithContext(r.Context(), r.Method, r.RequestURI, nil)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		resp, err := http.DefaultClient.Do(outReq)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxySrv.Close()
+	proxyPort := proxySrv.Listener.Addr().(*net.TCPAddr).Port
+
+	origInfo, origWho := probeIPInfoURL, probeIPWhoURL
+	probeIPInfoURL = geoSrv.URL + "/ipinfo"
+	probeIPWhoURL = geoSrv.URL + "/ipwho"
+	defer func() {
+		probeIPInfoURL = origInfo
+		probeIPWhoURL = origWho
+	}()
+
+	info := probeExit(context.Background(), proxyPort, ProtoHTTP, true)
+	if !info.Reachable || info.RawIP != "198.51.100.67" || info.DisplayIP() != "198.51.100.67" {
+		t.Fatalf("expected full unmasked exit IP 198.51.100.67 from ipwho.is fallback, got %+v", info)
+	}
+	if info.Timezone != "America/New_York" || info.CountryCode != "US" || info.NodeType != "isp" || info.NodeLabel != "ISP 住宅" {
+		t.Fatalf("expected exact city timezone America/New_York and ISP classification from ipwho.is, got %+v", info)
 	}
 }

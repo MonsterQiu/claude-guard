@@ -109,14 +109,18 @@ func FormatSupportDiagReport(snap StatusSnapshot, purity *PurityResult, recentEv
 	}
 
 	var exitLine string
-	if !snap.ExitReachable && strings.TrimSpace(snap.ExitCountry) == "" && strings.TrimSpace(snap.ExitIPMasked) == "" {
+	rawExitIPField := strings.TrimSpace(snap.ExitIPMasked)
+	if rawExitIPField == "" {
+		rawExitIPField = strings.TrimSpace(snap.ExitIP)
+	}
+	if !snap.ExitReachable && strings.TrimSpace(snap.ExitCountry) == "" && rawExitIPField == "" {
 		note := strings.TrimSpace(snap.StatusNote)
 		if note == "" {
 			note = "出口不可达"
 		}
 		exitLine = fmt.Sprintf("出口特征: 不可达 · 备注=%s", SanitizeDiagText(note))
 	} else {
-		maskedIP := sanitizeMaskedIPField(snap.ExitIPMasked)
+		maskedIP := sanitizeMaskedIPField(rawExitIPField)
 		cCode := strings.ToUpper(strings.TrimSpace(snap.ExitCountry))
 		if cCode == "" {
 			cCode = "--"

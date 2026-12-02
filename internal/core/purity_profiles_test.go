@@ -363,6 +363,7 @@ func TestFormatSupportDiagReportRedactionAndLineBudget(t *testing.T) {
 		TunInterface:      "utun4",
 		TunActive:         true,
 		ExitReachable:     true,
+		ExitIP:            rawIPv4A, // Full unmasked ExitIP on StatusSnapshot must still be redacted in support tickets!
 		ExitIPMasked:      rawIPv4A, // Intentionally unmasked to verify report self-sanitizes!
 		ExitCountry:       "US",
 		ExitCountryName:   "美国",

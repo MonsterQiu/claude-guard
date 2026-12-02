@@ -27,9 +27,9 @@ const (
 	// purity probing was not performed on a reachable, compliant exit.
 	BaselineUncheckedPurityScore = 75
 
-	defaultCandidateProbeTimeout = 10 * time.Second
-	defaultExitStepTimeout       = 5 * time.Second
-	defaultPurityStepTimeout     = 4 * time.Second
+	defaultCandidateProbeTimeout = 13 * time.Second
+	defaultExitStepTimeout       = 8 * time.Second
+	defaultPurityStepTimeout     = 5 * time.Second
 )
 
 // Indirection hooks kept package-internal so offline tests can exercise real RelayServer +
@@ -611,6 +611,9 @@ func formatCandidateSummary(
 		cc = "未知"
 	}
 	kind := purityKindShortLabel(exit, purity)
+	if ip := exit.DisplayIP(); ip != "" {
+		return fmt.Sprintf("%s · %s · %s · %d分 · %dms", cc, kind, ip, score, latMs)
+	}
 	return fmt.Sprintf("%s · %s · %d分 · %dms", cc, kind, score, latMs)
 }
 

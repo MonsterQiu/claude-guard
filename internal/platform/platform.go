@@ -2,7 +2,9 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"runtime"
 	"strings"
@@ -449,10 +451,44 @@ func (c *Controller) TestUpstreamCandidate(ctx context.Context, u core.UpstreamC
 	}
 	defer tmpRelay.Stop()
 
-	probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	info := core.ProbeExitViaProxy(probeCtx, port)
-	return info, tmpRelay.LastChainPort(), nil
+	chainPort := tmpRelay.LastChainPort()
+	if !info.Reachable {
+		dialMode := strings.ToLower(strings.TrimSpace(u.DialMode))
+		if dialMode == "" {
+			dialMode = core.DialAuto
+		}
+		lastErr := tmpRelay.LastDialError()
+		switch {
+		case lastErr != nil && (strings.Contains(lastErr.Error(), "407") || strings.Contains(lastErr.Error(), "账号或密码")):
+			info.Message = lastErr.Error()
+		case dialMode != core.DialDirect && chainPort == 0 && (probeCtx.Err() != nil || isDialTimeoutOrUnreachable(lastErr) || dialMode == core.DialChain):
+			info.Message = "无法直连海外上游，请先开启本地代理软件（如 Clash / v2rayN / 小火箭）供借道穿墙"
+		}
+	}
+	return info, chainPort, nil
+}
+
+func isDialTimeoutOrUnreachable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	for _, kw := range []string{"timeout", "deadline exceeded", "unreachable", "connection reset", "no route to host", "无法借道"} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Controller) UpdatePortPreference(ctx context.Context, customPort int, autoPort bool) (core.StatusSnapshot, error) {
@@ -848,7 +884,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 
 	var exitInfo core.ExitInfo
 	if portOpen {
-		probeCtx, cancel := context.WithTimeout(ctx, 4800*time.Millisecond)
+		probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		exitInfo = core.ProbeExitViaProxy(probeCtx, port)
 		cancel()
 		if exitInfo.Reachable && !exitInfo.Restricted {
@@ -942,6 +978,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		TunInterface:           tunIface,
 		TunActive:              tunActive,
 		ExitReachable:          exitInfo.Reachable,
+		ExitIP:                 exitInfo.RawIP,
 		ExitIPMasked:           exitInfo.MaskedIP,
 		ExitCountry:            exitInfo.CountryCode,
 		ExitCountryName:        exitInfo.CountryName,
@@ -1032,7 +1069,7 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 		return res
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	exitInfo := core.ProbeExitViaProxy(probeCtx, port)
 	cancel()
 
@@ -1047,6 +1084,7 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 	effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
 	res.ExitCountry = exitInfo.CountryCode
 	res.ExitCountryName = exitInfo.CountryName
+	res.ExitIP = exitInfo.RawIP
 	res.ExitIPMasked = exitInfo.MaskedIP
 	res.ExitNodeLabel = exitInfo.NodeLabel
 	res.EffectiveTimezone = effectiveTZ
@@ -1061,7 +1099,7 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 		return res
 	}
 
-	routeCtx, cancelRoute := context.WithTimeout(ctx, 4*time.Second)
+	routeCtx, cancelRoute := context.WithTimeout(ctx, 6*time.Second)
 	claudeIP, claudeCC, traceOK := core.ProbeDomainExitTrace(routeCtx, port, exitInfo.Protocol, "https://claude.ai/cdn-cgi/trace")
 	cancelRoute()
 
@@ -1070,17 +1108,17 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 			core.ClearVerifiedExit()
 			res.ProxyPassOK = false
 			res.RouteConsistent = false
-			res.RouteDetail = fmt.Sprintf("分流危险：常规出口为 %s，但 claude.ai 实际走向受限区 %s (%s)！", exitInfo.CountryCode, rName, core.MaskIP(claudeIP))
+			res.RouteDetail = fmt.Sprintf("分流危险：常规出口为 %s，但 claude.ai 实际走向受限区 %s (%s)！", exitInfo.CountryCode, rName, claudeIP)
 			res.ProxyDetail = res.RouteDetail
 			core.AppendEvent("block", "自检发现分流规则漏配", res.RouteDetail)
 			return res
 		}
 		if !strings.EqualFold(claudeCC, exitInfo.CountryCode) {
 			res.RouteConsistent = true
-			res.RouteDetail = fmt.Sprintf("常规出口 %s，claude.ai 独立走向 %s (%s)", exitInfo.CountryCode, core.CountryDisplayName(claudeCC), core.MaskIP(claudeIP))
+			res.RouteDetail = fmt.Sprintf("常规出口 %s，claude.ai 独立走向 %s (%s)", exitInfo.CountryCode, core.CountryDisplayName(claudeCC), claudeIP)
 		} else if claudeIP != "" && exitInfo.RawIP != "" && claudeIP != exitInfo.RawIP {
 			res.RouteConsistent = true
-			res.RouteDetail = fmt.Sprintf("claude.ai 已独立分流至 %s (%s)", core.CountryDisplayName(claudeCC), core.MaskIP(claudeIP))
+			res.RouteDetail = fmt.Sprintf("claude.ai 已独立分流至 %s (%s)", core.CountryDisplayName(claudeCC), claudeIP)
 		} else {
 			res.RouteConsistent = true
 			res.RouteDetail = "claude.ai 路由出口与主节点一致"
@@ -1089,7 +1127,7 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 		res.RouteDetail = "未能读取边缘路由回执（出口国家校验已通过）"
 	}
 
-	purityCtx, cancelPurity := context.WithTimeout(ctx, 4*time.Second)
+	purityCtx, cancelPurity := context.WithTimeout(ctx, 6*time.Second)
 	purity := core.ProbeIPPurity(purityCtx, port, exitInfo.Protocol, exitInfo)
 	cancelPurity()
 	res.Purity = &purity
@@ -1108,7 +1146,7 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 	if effectiveTZ != "" {
 		tzTag = " · " + effectiveTZ
 	}
-	res.ProxyDetail = fmt.Sprintf("经 127.0.0.1:%d → %s (%s%s)%s", port, exitInfo.CountryName, exitInfo.MaskedIP, nodeTag, tzTag)
+	res.ProxyDetail = fmt.Sprintf("经 127.0.0.1:%d → %s (%s%s)%s", port, exitInfo.CountryName, exitInfo.DisplayIP(), nodeTag, tzTag)
 	core.AppendEvent("info", "防漏自检完成", res.ProxyDetail)
 	return res
 }
@@ -1244,8 +1282,8 @@ func (c *Controller) LaunchProfile(ctx context.Context, id string) error {
 		if !usingProfileUpstream {
 			core.ClearVerifiedExit()
 		}
-		core.AppendEvent("block", "地域红线拦截分身", fmt.Sprintf("%s · %s (%s)", prof.Name, exitInfo.CountryName, exitInfo.MaskedIP))
-		return fmt.Errorf("分身「%s」当前出口位于受限高危地区 [%s · %s]，请更换节点后再启动", prof.Name, exitInfo.CountryName, exitInfo.MaskedIP)
+		core.AppendEvent("block", "地域红线拦截分身", fmt.Sprintf("%s · %s (%s)", prof.Name, exitInfo.CountryName, exitInfo.DisplayIP()))
+		return fmt.Errorf("分身「%s」当前出口位于受限高危地区 [%s · %s]，请更换节点后再启动", prof.Name, exitInfo.CountryName, exitInfo.DisplayIP())
 	}
 	if !usingProfileUpstream && !exitInfo.Restricted {
 		_ = core.SaveVerifiedExit(cfg, port, exitInfo)
@@ -1262,7 +1300,7 @@ func (c *Controller) LaunchProfile(ctx context.Context, id string) error {
 
 	prof.LastUsedAt = time.Now().Format("2006-01-02 15:04")
 	_, _ = core.UpsertProfile(*prof)
-	core.AppendEvent("info", "启动独立账号分身", fmt.Sprintf("%s · %s (%s)", prof.Name, exitInfo.CountryName, exitInfo.MaskedIP))
+	core.AppendEvent("info", "启动独立账号分身", fmt.Sprintf("%s · %s (%s)", prof.Name, exitInfo.CountryName, exitInfo.DisplayIP()))
 	return nil
 }
 
@@ -1289,7 +1327,7 @@ func (c *Controller) OpenClaudeDesktop(ctx context.Context) error {
 		return fmt.Errorf("未检测到运行中的代理软件，已阻止启动 Claude 防止真实 IP 直连暴露")
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 4800*time.Millisecond)
+	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	exitInfo := core.ProbeExitViaProxy(probeCtx, port)
 	cancel()
 
@@ -1300,8 +1338,8 @@ func (c *Controller) OpenClaudeDesktop(ctx context.Context) error {
 	}
 	if cfg.BlockRestrictedRegions && exitInfo.Restricted {
 		core.ClearVerifiedExit()
-		core.AppendEvent("block", "地域红线拦截桌面端", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.MaskedIP))
-		return fmt.Errorf("当前节点位于受限高危地区 [%s · %s]，请切换至美/日/新等支持地区后再启动", exitInfo.CountryName, exitInfo.MaskedIP)
+		core.AppendEvent("block", "地域红线拦截桌面端", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.DisplayIP()))
+		return fmt.Errorf("当前节点位于受限高危地区 [%s · %s]，请切换至美/日/新等支持地区后再启动", exitInfo.CountryName, exitInfo.DisplayIP())
 	}
 	if !exitInfo.Restricted {
 		_ = core.SaveVerifiedExit(cfg, port, exitInfo)
@@ -1391,7 +1429,7 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 		}
 	}
 	if !usedFastCache {
-		ctx, cancel := context.WithTimeout(context.Background(), 4800*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		exitInfo = cliProbeExitFn(ctx, port)
 		cancel()
 	}
@@ -1405,8 +1443,8 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 
 	if cfg.BlockRestrictedRegions && exitInfo.Restricted {
 		core.ClearVerifiedExit()
-		core.AppendEvent("block", "地域红线拦截 Claude Code", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.MaskedIP))
-		fmt.Fprintf(os.Stderr, "\n⛔ [Claude Guard 地域红线拦截] %s (%s)\n   Anthropic 严禁从中国大陆/香港/澳门等受限地区访问，请切换至美/日/新等支持地区节点！\n\n", exitInfo.Message, exitInfo.MaskedIP)
+		core.AppendEvent("block", "地域红线拦截 Claude Code", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.DisplayIP()))
+		fmt.Fprintf(os.Stderr, "\n⛔ [Claude Guard 地域红线拦截] %s (%s)\n   Anthropic 严禁从中国大陆/香港/澳门等受限地区访问，请切换至美/日/新等支持地区节点！\n\n", exitInfo.Message, exitInfo.DisplayIP())
 		return 78
 	}
 
@@ -1431,7 +1469,7 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 		if cfg.ChannelMode == core.ChannelUpstream {
 			modeTag = "专属IP"
 		}
-		fmt.Fprintf(os.Stderr, "🛡️ [Claude Guard] 防直连已锁定(%s) · 出口 %s (%s) · 时区 %s · 通道 http://127.0.0.1:%d\n", modeTag, exitInfo.CountryCode, exitInfo.MaskedIP, tzHint, port)
+		fmt.Fprintf(os.Stderr, "🛡️ [Claude Guard] 防直连已锁定(%s) · 出口 %s (%s) · 时区 %s · 通道 http://127.0.0.1:%d\n", modeTag, exitInfo.CountryCode, exitInfo.DisplayIP(), tzHint, port)
 	}
 	return c.adapter.ExecProtectedClaudeCLI(targetBin, args, port, effectiveTZ, cfg.LocaleAlign, keepAliveRelay)
 }
@@ -1616,7 +1654,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 					core.ClearVerifiedExit()
 					if c.adapter.FreezeClaudeDesktop() {
 						c.markFrozen("受限地区急停")
-						core.AppendEvent("block", "阻止受限地区裸开桌面端", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.MaskedIP))
+						core.AppendEvent("block", "阻止受限地区裸开桌面端", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.DisplayIP()))
 						if c.notify != nil {
 							c.notify("Claude 地域红线急停", fmt.Sprintf("检测到当前节点位于 %s，已冻结桌面端防止封号。", exitInfo.CountryName))
 						}
@@ -1648,7 +1686,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		// 3. Mid-session region drift check (on network change event or every 30s while Claude is running)
 		if !currentlyFrozen && (full || time.Since(lastRegionProbe) >= 30*time.Second) {
 			lastRegionProbe = time.Now()
-			probeCtx, cancel := context.WithTimeout(ctx, 3800*time.Millisecond)
+			probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 			exitInfo := core.ProbeExitCountryViaProxy(probeCtx, st.port)
 			cancel()
 			if !exitInfo.Reachable || (cfg.BlockRestrictedRegions && exitInfo.Restricted) {
@@ -1659,7 +1697,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 					body := "检测到代理出口不可达，已暂停 Claude 桌面端。"
 					if exitInfo.Restricted {
 						title = "误切受限地区节点急停"
-						body = fmt.Sprintf("检测到出口切换至 %s (%s)，已紧急冻结 Claude 防止账号受限，切回合规节点后自动恢复。", exitInfo.CountryName, exitInfo.MaskedIP)
+						body = fmt.Sprintf("检测到出口切换至 %s (%s)，已紧急冻结 Claude 防止账号受限，切回合规节点后自动恢复。", exitInfo.CountryName, exitInfo.DisplayIP())
 					}
 					core.AppendEvent("block", title, body)
 					if c.notify != nil {
@@ -1676,7 +1714,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 
 		// 4. Automatic thaw once a compliant non-restricted exit is restored
 		if currentlyFrozen {
-			probeCtx, cancel := context.WithTimeout(ctx, 3800*time.Millisecond)
+			probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 			exitInfo := core.ProbeExitCountryViaProxy(probeCtx, st.port)
 			cancel()
 			if exitInfo.Reachable && (!cfg.BlockRestrictedRegions || !exitInfo.Restricted) {
@@ -1685,7 +1723,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 				if !exitInfo.Restricted {
 					_ = core.SaveVerifiedExit(cfg, st.port, exitInfo)
 				}
-				core.AppendEvent("info", "安全出口恢复解冻", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.MaskedIP))
+				core.AppendEvent("info", "安全出口恢复解冻", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.DisplayIP()))
 				if c.notify != nil {
 					c.notify("Claude 防直连已恢复", fmt.Sprintf("检测到安全代理出口恢复 (%s)，已自动解除 Claude 桌面端暂停。", exitInfo.CountryName))
 				}

@@ -101,9 +101,15 @@ func (d *DesktopUI) exitTile() (value, caption string, tn tone) {
 	s := d.snap
 	switch {
 	case s.ExitReachable && s.ExitRestricted:
+		if ip := s.DisplayExitIP(); ip != "" {
+			return s.ExitCountryName, ip + " · 受限已阻止", toneBad
+		}
 		return s.ExitCountryName, "受限地区 · 已阻止", toneBad
 	case s.ExitReachable:
-		parts := []string{s.ExitIPMasked}
+		var parts []string
+		if ip := s.DisplayExitIP(); ip != "" {
+			parts = append(parts, ip)
+		}
 		if s.ExitNodeLabel != "" {
 			parts = append(parts, s.ExitNodeLabel)
 		}
@@ -279,7 +285,7 @@ func (d *DesktopUI) networkPage(c *ui.Context, p palette) {
 			case !d.snap.ExitReachable:
 				valueText(c, p, "未探测", false, p.tertiary)
 			default:
-				valueText(c, p, fmt.Sprintf("%s · %s", d.snap.ExitCountryName, d.snap.ExitIPMasked), false, p.secondary)
+				valueText(c, p, fmt.Sprintf("%s · %s", d.snap.ExitCountryName, d.snap.DisplayExitIP()), false, p.secondary)
 				if d.snap.ExitRestricted {
 					badge(c, p, toneBad, "受限地区")
 				} else if d.snap.ExitNodeLabel != "" {

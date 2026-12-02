@@ -729,7 +729,7 @@ func printOutput(snap core.StatusSnapshot, asJSON bool) {
 	}
 	fmt.Printf("Claude Guard v%s [%s] 模式=%s\n", snap.Version, state, snap.ChannelMode)
 	fmt.Printf("  本地通道 : 127.0.0.1:%d (就绪=%v)\n", snap.ProxyPort, snap.ProxyPortOpen)
-	fmt.Printf("  出口地区 : %s (%s %s) — %s\n", snap.ExitCountryName, snap.ExitIPMasked, snap.ExitNodeLabel, snap.StatusNote)
+	fmt.Printf("  出口地区 : %s (%s %s) — %s\n", snap.ExitCountryName, snap.DisplayExitIP(), snap.ExitNodeLabel, snap.StatusNote)
 }
 
 func renderPreviewFiles(outDir string) int {
@@ -763,6 +763,7 @@ func renderPreviewFiles(outDir string) int {
 		TunInterface:         "utun5",
 		TunActive:            true,
 		ExitReachable:        true,
+		ExitIP:               "198.51.100.24",
 		ExitIPMasked:         "198.51.*.*",
 		ExitCountry:          "US",
 		ExitCountryName:      "美国",
@@ -813,7 +814,7 @@ func renderPreviewFiles(outDir string) int {
 	snapElevate.KernelAutoTask = true
 
 	snapUpdateAvail := snapOn
-	snapUpdateAvail.UpdateAvailableVersion = "1.4.1"
+	snapUpdateAvail.UpdateAvailableVersion = "1.5.0"
 
 	snapBlocked := snapLocal
 	snapBlocked.ProxyPortOpen = false
@@ -841,7 +842,7 @@ func renderPreviewFiles(outDir string) int {
 		ProxyPort:         17890,
 		DirectDetail:      "Seatbelt 内核已拒绝沙盒内直连 1.1.1.1:443 (operation not permitted)",
 		IPv6Detail:        "Seatbelt 内核已拒绝沙盒内直连 IPv6 [2606:4700:4700::1111]:443 (operation not permitted)",
-		ProxyDetail:       "经 127.0.0.1:17890 → 美国 (198.51.*.* · ISP 住宅) · America/Los_Angeles",
+		ProxyDetail:       "经 127.0.0.1:17890 → 美国 (198.51.100.24 · ISP 住宅) · America/Los_Angeles",
 		RouteDetail:       "claude.ai 路由出口与主节点一致",
 		Purity:            purityGood,
 	}
@@ -853,7 +854,7 @@ func renderPreviewFiles(outDir string) int {
 		ProxyPort:       7890,
 		DirectDetail:    "未启用 WFP 内核拦截，仅依靠代理参数与启动预检，无法验证裸连阻断（以管理员身份运行可启用 WFP）",
 		IPv6Detail:      "未启用 WFP 内核拦截（以管理员身份运行可激活 ALEConnectV6 内核级封锁）",
-		ProxyDetail:     "经 127.0.0.1:7890 → 美国 (198.51.*.* · ISP 住宅)",
+		ProxyDetail:     "经 127.0.0.1:7890 → 美国 (198.51.100.24 · ISP 住宅)",
 		RouteDetail:     "claude.ai 路由出口与主节点一致",
 		Purity:          purityGood,
 	}
@@ -888,7 +889,7 @@ func renderPreviewFiles(outDir string) int {
 		{"19:12:04", "ok", "已开启防直连保护，终端、桌面端与编辑器插件即刻生效"},
 		{"19:14:37", "warn", "拦截非 Claude 域名旁路请求，保护专属静态 IP 流量"},
 		{"19:16:02", "ok", "已加载加密预置节点（主备容灾就绪 · 凭证已脱敏保护）"},
-		{"19:18:00", "ok", "五合一自检通过 · 原生住宅 96/100 · 经 127.0.0.1:17890 → 美国 (198.51.*.*)"},
+		{"19:18:00", "ok", "五合一自检通过 · 原生住宅 96/100 · 经 127.0.0.1:17890 → 美国 (198.51.100.24)"},
 	}
 	okMsg := "自检通过，直连已阻断"
 	history := []core.SelfTestRecord{
