@@ -5,7 +5,7 @@ import "strings"
 // Version is the dev-build fallback; release builds inject the version via
 // -ldflags "-X claude-guard-desktop/internal/core.Version=…" (scripts/package.sh),
 // taken from the git tag or mygo.json.
-var Version = "1.4.4"
+var Version = "1.4.5"
 
 const (
 	TimezoneAuto   = "auto"
