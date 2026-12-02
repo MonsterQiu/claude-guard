@@ -1,5 +1,15 @@
 name: Build Desktop Releases
 
+# Automatic updates (docs/UPDATES.md): when the repository's variables name where updates are
+# published, every build gets that update source and public key built in, and every v* tag is
+# signed and published there, which installed apps then update to by themselves.
+#   Variables: UPDATE_PUBLIC_KEY, and UPDATE_GITHUB_REPO (a public repository for releases) or
+#              UPDATE_S3_BUCKET + UPDATE_PUBLIC_BASE_URL [+ UPDATE_S3_ENDPOINT, UPDATE_S3_PREFIX,
+#              UPDATE_S3_REGION] (S3, Cloudflare R2 or another S3-compatible store)
+#   Secrets:   UPDATE_PRIVATE_KEY, and UPDATE_GITHUB_TOKEN or UPDATE_S3_ACCESS_KEY_ID +
+#              UPDATE_S3_SECRET_ACCESS_KEY
+# Without them builds and releases work as before, without automatic updates.
+
 on:
   workflow_dispatch:
   push:
@@ -12,6 +22,9 @@ permissions:
 jobs:
   build:
     runs-on: macos-latest
+    outputs:
+      update_mode: ${{ steps.feed.outputs.mode }}
+      asset_base: ${{ steps.feed.outputs.asset_base }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,6 +32,42 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.27.x"
+      - name: Resolve the update source
+        id: feed
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+          UPDATE_GITHUB_REPO: ${{ vars.UPDATE_GITHUB_REPO }}
+          UPDATE_S3_BUCKET: ${{ vars.UPDATE_S3_BUCKET }}
+          UPDATE_PUBLIC_BASE_URL: ${{ vars.UPDATE_PUBLIC_BASE_URL }}
+        run: |
+          mode="" manifest_url="" asset_base=""
+          if [[ -n "$UPDATE_GITHUB_REPO" ]]; then
+            mode=github
+            manifest_url="https://github.com/${UPDATE_GITHUB_REPO}/releases/latest/download/latest.json"
+            asset_base="https://github.com/${UPDATE_GITHUB_REPO}/releases/download/${GITHUB_REF_NAME}"
+          elif [[ -n "$UPDATE_S3_BUCKET" ]]; then
+            if [[ "$UPDATE_PUBLIC_BASE_URL" != https://* ]]; then
+              echo "::error::使用 UPDATE_S3_BUCKET 时须设置仓库变量 UPDATE_PUBLIC_BASE_URL（存储桶对外的 https:// 地址）"
+              exit 1
+            fi
+            mode=s3
+            base="${UPDATE_PUBLIC_BASE_URL%/}"
+            manifest_url="$base/latest.json"
+            asset_base="$base/releases/${GITHUB_REF_NAME}"
+          fi
+          if [[ -z "$mode" ]]; then
+            echo "::notice::未配置自动更新的发布位置，本次构建不含内置更新源（见 docs/UPDATES.md）"
+          elif [[ -z "$UPDATE_PUBLIC_KEY" ]]; then
+            echo "::error::已配置更新发布位置，但缺少仓库变量 UPDATE_PUBLIC_KEY"
+            exit 1
+          else
+            # package.sh builds both into the apps.
+            echo "UPDATE_MANIFEST_URL=$manifest_url" >> "$GITHUB_ENV"
+            echo "UPDATE_PUBLIC_KEY=$UPDATE_PUBLIC_KEY" >> "$GITHUB_ENV"
+            echo "::notice::内置更新源 $manifest_url"
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "asset_base=$asset_base" >> "$GITHUB_OUTPUT"
       - name: Run unit tests
         run: go test -v ./...
       - name: Package macOS Universal & Windows x64
@@ -66,3 +115,94 @@ jobs:
               --title "Claude Guard ${GITHUB_REF_NAME}" \
               --generate-notes
           fi
+
+  # Signs the release and publishes it where installed apps look for updates. A job of its own:
+  # the signing key never reaches the job that runs the tests and builds the apps.
+  publish-update:
+    name: Publish signed update
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && needs.build.outputs.update_mode != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Fetch the tag with its message
+        # actions/checkout leaves an annotated tag without its message.
+        run: git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+      - uses: actions/download-artifact@v4
+        with:
+          name: claude-guard-packages
+          path: dist
+      - name: Sign the update manifest
+        env:
+          CLAUDE_GUARD_UPDATE_PRIVKEY: ${{ secrets.UPDATE_PRIVATE_KEY }}
+          CLAUDE_GUARD_UPDATE_PUBKEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+          ASSET_BASE: ${{ needs.build.outputs.asset_base }}
+        run: |
+          if [[ -z "$CLAUDE_GUARD_UPDATE_PRIVKEY" ]]; then
+            echo "::error::缺少仓库密钥 UPDATE_PRIVATE_KEY，无法签名更新"
+            exit 1
+          fi
+          # The release notes the apps show: the tag's message (git tag -a v1.4.3 -m "…"), or the
+          # subject of the tagged commit.
+          git tag -l --format='%(contents:subject)%0a%0a%(contents:body)' "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.txt"
+          go run ./cmd/sign-release --version "${GITHUB_REF_NAME#v}" --dist dist \
+            --base-url "$ASSET_BASE" --notes-file "$RUNNER_TEMP/notes.txt" --out dist/latest.json
+          cat dist/latest.json
+      - name: Publish to the public release repository
+        if: needs.build.outputs.update_mode == 'github'
+        env:
+          GH_TOKEN: ${{ secrets.UPDATE_GITHUB_TOKEN }}
+          REPO: ${{ vars.UPDATE_GITHUB_REPO }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::缺少仓库密钥 UPDATE_GITHUB_TOKEN（对 $REPO 有 Contents 读写权限的令牌）"
+            exit 1
+          fi
+          files=(dist/ClaudeGuard-macOS-Universal.dmg dist/ClaudeGuard-macOS-Universal.zip
+                 dist/ClaudeGuard-Windows-x64.zip dist/SHA256SUMS.txt)
+          if gh release view "$GITHUB_REF_NAME" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --repo "$REPO" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$REPO" --draft \
+              --title "Claude Guard $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.txt"
+          fi
+          # The manifest last, and the release made the latest only then: apps never see a
+          # manifest whose packages are not all there.
+          gh release upload "$GITHUB_REF_NAME" dist/latest.json --repo "$REPO" --clobber
+          gh release edit "$GITHUB_REF_NAME" --repo "$REPO" --draft=false --latest
+      - name: Publish to S3 / R2
+        if: needs.build.outputs.update_mode == 's3'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.UPDATE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.UPDATE_S3_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ vars.UPDATE_S3_REGION || 'auto' }}
+          # Newer AWS CLIs add checksums that some S3-compatible stores reject.
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          BUCKET: ${{ vars.UPDATE_S3_BUCKET }}
+          PREFIX: ${{ vars.UPDATE_S3_PREFIX }}
+          ENDPOINT: ${{ vars.UPDATE_S3_ENDPOINT }}
+        run: |
+          if [[ -z "$AWS_ACCESS_KEY_ID" || -z "$AWS_SECRET_ACCESS_KEY" ]]; then
+            echo "::error::缺少仓库密钥 UPDATE_S3_ACCESS_KEY_ID / UPDATE_S3_SECRET_ACCESS_KEY"
+            exit 1
+          fi
+          args=()
+          if [[ -n "$ENDPOINT" ]]; then args+=(--endpoint-url "$ENDPOINT"); fi
+          dest="s3://$BUCKET/"
+          if [[ -n "$PREFIX" ]]; then dest+="${PREFIX%/}/"; fi
+          for f in ClaudeGuard-macOS-Universal.dmg ClaudeGuard-macOS-Universal.zip ClaudeGuard-Windows-x64.zip SHA256SUMS.txt; do
+            aws s3 cp "dist/$f" "${dest}releases/${GITHUB_REF_NAME}/$f" "${args[@]}"
+          done
+          # The manifest last: apps never see a manifest whose packages are not all there.
+          aws s3 cp dist/latest.json "${dest}latest.json" "${args[@]}" \
+            --cache-control no-cache --content-type application/json
+      - name: Attach the manifest to this repository's release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/latest.json --repo "$GITHUB_REPOSITORY" --clobber

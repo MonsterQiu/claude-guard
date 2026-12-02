@@ -242,7 +242,7 @@ func runCLI(selfExe, sub string, args []string) int {
 	case "gen-update-key":
 		return generateUpdateKeyCLI(jsonMode, outFile)
 	case "sign-release":
-		return signReleaseCLI(relVersion, distDir, baseURL, relNotes, privKey, outFile, jsonMode)
+		return signReleaseCLI(relVersion, distDir, baseURL, relNotes, privKey, updatePubKey, outFile, jsonMode)
 	}
 
 	ctrl := platform.NewController(selfExe, nil)
@@ -686,31 +686,31 @@ func generateUpdateKeyCLI(asJSON bool, outFile string) int {
 	return 0
 }
 
-func signReleaseCLI(version, distDir, baseURL, notes, privKey, outFile string, asJSON bool) int {
+// signReleaseCLI signs the packages in distDir into an update manifest (core.SignRelease). With
+// expectedPub (or CLAUDE_GUARD_UPDATE_PUBKEY), the public key built into the apps, it refuses a
+// private key that does not match it.
+func signReleaseCLI(version, distDir, baseURL, notes, privKey, expectedPub, outFile string, asJSON bool) int {
 	if strings.TrimSpace(privKey) == "" {
 		privKey = strings.TrimSpace(os.Getenv(core.EnvUpdatePrivKey))
+	}
+	if strings.TrimSpace(expectedPub) == "" {
+		expectedPub = strings.TrimSpace(os.Getenv(core.EnvUpdatePubKey))
 	}
 	if strings.TrimSpace(distDir) == "" {
 		distDir = "dist"
 	}
-	manifest, err := core.BuildSignedManifest(version, distDir, baseURL, notes, privKey)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "生成签名更新清单失败:", err)
-		return 1
-	}
-	if strings.TrimSpace(outFile) == "-" {
-		enc, _ := json.MarshalIndent(manifest, "", "  ")
-		fmt.Println(string(enc))
-		return 0
-	}
-	if strings.TrimSpace(outFile) == "" {
+	toStdout := strings.TrimSpace(outFile) == "-"
+	if toStdout {
+		outFile = ""
+	} else if strings.TrimSpace(outFile) == "" {
 		outFile = filepath.Join(distDir, "latest.json")
 	}
-	if err := core.WriteSignedManifestFile(outFile, manifest); err != nil {
-		fmt.Fprintln(os.Stderr, "写入签名更新清单失败:", err)
+	manifest, err := core.SignRelease(version, distDir, baseURL, notes, privKey, expectedPub, outFile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	if asJSON {
+	if toStdout || asJSON {
 		enc, _ := json.MarshalIndent(manifest, "", "  ")
 		fmt.Println(string(enc))
 	}
@@ -779,6 +779,9 @@ func renderPreviewFiles(outDir string) int {
 		FastTerminalLaunch:   true,
 		PoolCount:            3,
 		UpdateURL:            "https://updates.claude-guard.example/latest.json",
+		UpdateConfigured:     true,
+		AutoUpdate:           true,
+		UpdateStatus:         "已是最新版本（12-02 09:30 检查）",
 		ProtectedIDEs:        []string{"Cursor", "VS Code"},
 		ExitRestricted:       false,
 		ExitLatencyMs:        118,
@@ -814,7 +817,15 @@ func renderPreviewFiles(outDir string) int {
 	snapElevate.KernelAutoTask = true
 
 	snapUpdateAvail := snapOn
+	snapUpdateAvail.AutoUpdate = false
 	snapUpdateAvail.UpdateAvailableVersion = "1.5.0"
+	snapUpdateAvail.UpdateNotes = "· 新增：后台自动更新，重启后生效\n· 修复：Windows 上同一次运行中第二次更新失败"
+	snapUpdateAvail.UpdateStatus = "已通过签名校验（12-02 09:30 检查）"
+
+	snapUpdateReady := snapOn
+	snapUpdateReady.UpdateReadyVersion = "1.5.0"
+	snapUpdateReady.UpdateNotes = snapUpdateAvail.UpdateNotes
+	snapUpdateReady.UpdateStatus = "已下载并通过签名校验，重启后生效"
 
 	snapBlocked := snapLocal
 	snapBlocked.ProxyPortOpen = false
@@ -919,7 +930,9 @@ func renderPreviewFiles(outDir string) int {
 		{"diagnostics_unverified", uiapp.Preview{Snap: snapLocal, Page: "diagnostics", Test: unverified, Events: events,
 			Feedback: "裸连阻断未验证 · " + unverified.DirectDetail, Tone: 2}},
 		{"system", uiapp.Preview{Snap: snapOn, Page: "system"}},
-		{"system_update", uiapp.Preview{Snap: snapUpdateAvail, Page: "system", Feedback: "发现新版本 v1.4.1（签名校验通过）", Tone: 1}},
+		{"system_update", uiapp.Preview{Snap: snapUpdateAvail, Page: "system", Feedback: "发现新版本 v1.5.0（签名校验通过）", Tone: 1}},
+		{"system_update_ready", uiapp.Preview{Snap: snapUpdateReady, Page: "system"}},
+		{"system_update_ready_dark", uiapp.Preview{Snap: snapUpdateReady, Page: "system", Dark: true}},
 	}
 	for _, p := range previews {
 		if err := savePNG(outDir+"/"+p.name+".png", uiapp.RenderPreview(p.pv)); err != nil {

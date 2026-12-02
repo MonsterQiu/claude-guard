@@ -501,6 +501,14 @@ func (r *RelayServer) dialUpstreamTarget(ctx context.Context, targetAddr string)
 	return nil, err
 }
 
+// DialUpstream connects to addr through the dedicated IP, with the relay's failover and protocol
+// detection, but without its Claude-only domain lock: that keeps other apps off the dedicated IP,
+// and this is for the guard's own requests (its updates), never handed to other apps. Its
+// signature is http.Transport's DialContext; network is always TCP.
+func (r *RelayServer) DialUpstream(ctx context.Context, _ string, addr string) (net.Conn, error) {
+	return r.dialUpstreamTarget(ctx, addr)
+}
+
 func (r *RelayServer) dialSingleNode(ctx context.Context, u UpstreamConfig, isBackup bool, selfPort int, targetAddr string) (net.Conn, error) {
 	r.mu.RLock()
 	cachedProto := r.detectedProto

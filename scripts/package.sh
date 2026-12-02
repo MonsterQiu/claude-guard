@@ -41,6 +41,25 @@ fi
 LDFLAGS="-s -w -X claude-guard-desktop/internal/core.Version=$VERSION"
 print "==> 版本 $VERSION"
 
+# 自动更新（可选）：UPDATE_MANIFEST_URL 为签名清单 latest.json 的 HTTPS 地址，UPDATE_PUBLIC_KEY 为
+# `claude-guard gen-update-key` 生成的公钥。两者都设置时写入二进制，应用即可后台自动更新；
+# 都不设置时应用没有内置更新源。详见 docs/UPDATES.md。
+if [[ -n "${UPDATE_MANIFEST_URL:-}" || -n "${UPDATE_PUBLIC_KEY:-}" ]]; then
+  if [[ -z "${UPDATE_MANIFEST_URL:-}" || -z "${UPDATE_PUBLIC_KEY:-}" ]]; then
+    print -u2 "UPDATE_MANIFEST_URL 与 UPDATE_PUBLIC_KEY 需要同时设置"
+    exit 1
+  fi
+  if [[ "$UPDATE_MANIFEST_URL" != https://* || "$UPDATE_MANIFEST_URL$UPDATE_PUBLIC_KEY" == *[[:space:]\'\"]* ]]; then
+    print -u2 "更新源地址须以 https:// 开头，且地址和公钥里不能有空格或引号"
+    exit 1
+  fi
+  LDFLAGS="$LDFLAGS -X claude-guard-desktop/internal/core.BuiltinUpdateURL=$UPDATE_MANIFEST_URL"
+  LDFLAGS="$LDFLAGS -X claude-guard-desktop/internal/core.BuiltinUpdatePublicKey=$UPDATE_PUBLIC_KEY"
+  print "==> 内置更新源 $UPDATE_MANIFEST_URL"
+else
+  print "==> 未设置 UPDATE_MANIFEST_URL / UPDATE_PUBLIC_KEY，此版本不含内置更新源"
+fi
+
 mkdir -p dist
 APP_BUNDLE="dist/Claude Guard.app"
 rm -rf "$APP_BUNDLE"

@@ -14,7 +14,7 @@
 2. **Claude 专属域名锁、凭证密文保护与 Ed25519 签名更新**
    - **Claude 域名白名单锁（防跑流量）**：启用后本地中转仅放行 `claude.ai`、`anthropic.com`、登录鉴权与连通探测等 Claude 生态必需域名，拦截无关流量，并持久化统计今日流量、累计流量与拦截请求数。
    - **`cg1://` 加密激活码与全量落盘密文**：支持 `AES-256-GCM` 加密的 `cg1://` 激活码（含主备与候选节点池）签发与导入；所有预置节点在 `config.json` 与 `preset.json` 中均以 `enc1:` 密文存储（`sealedSecret`），界面不回显真实上游主机与密码。
-   - **到期提醒、远程订阅续期与签名自动更新**：专属 IP 模式下定时拉取远程订阅（续费仅更新到期日、不中断连接）；支持自有 HTTPS / S3 / Cloudflare R2 更新源的 `Ed25519` 清单验签与 `SHA-256` 安装包校验更新。
+   - **到期提醒、远程订阅续期与签名自动更新**：专属 IP 模式下定时拉取远程订阅（续费仅更新到期日、不中断连接）；后台自动检查并下载新版本（`Ed25519` 双层签名 + `SHA-256` 校验，验证不通过一律拒绝），重启后生效，更新包可发布到 GitHub 公开仓库或 S3 / Cloudflare R2（见 `docs/UPDATES.md`）。
 3. **多账号独立分身（Isolated Profiles）**
    - 支持创建多个互不干扰的 Claude 桌面端分身，每个分身拥有独立的本地用户数据目录、独立时区策略，并可单独绑定专属静态 IP 或 `cg1://` 激活码，启动前自动校验出口合规性。
 4. **全链路防直连急停、终端秒级启动与 Windows 免弹窗内核守护**
@@ -34,7 +34,7 @@
 | 分身 (`⌘3`) | 多账号独立 Claude 桌面端分身列表、新建 / 编辑 / 删除（删除前确认）、一键启动 |
 | 防护 (`⌘4`) | 防护总开关、急停守护与开机自启、Windows 管理员启用 WFP 内核拦截与开机免弹窗计划任务、终端 claude 快速启动与编辑器插件、桌面端直接打开接管 |
 | 诊断 (`⌘5`) | 五项自检清单（通过项只显示结论，异常项附原因）、自检历史（最近 7 次的通过项、延迟与纯净度）、复制脱敏诊断单、事件日志 |
-| 系统 (`⌘6`) | 软件更新（当前版本、更新源地址、检查与下载更新）、关于、受限地区清单、还原卸载与退出 |
+| 系统 (`⌘6`) | 软件更新（当前版本、最近一次检查结果、更新内容、自动更新开关、重启并更新、更新源地址）、关于、受限地区清单、还原卸载与退出 |
 
 界面中文使用系统自带的界面字体（macOS 苹方 PingFang SC、Windows 微软雅黑 Microsoft YaHei UI），与主流软件一致、不占安装包体积；英文、数字与西文标点使用内置的圆体 **Guard Rounded**（有爱圆体 CN 的西文子集，三档字重合计约 75 KB，SIL OFL 1.1，许可见 `internal/ui/fonts/OFL.txt`），端口、IP 与时间为等宽数字。字体仅在打开控制面板时注册，终端 `claude` 包装器不受影响；重新生成见 `scripts/build-ui-font.py`（需 `pip install fonttools`）。
 
@@ -72,10 +72,9 @@ chmod +x ./scripts/bundle-ip.sh
   --expires 2026-12-31
 ./dist/claude-guard-darwin-arm64 import-token "cg1://..."
 
-# 5. 生成 Ed25519 更新密钥并对构建产物签名输出 dist/latest.json
-./dist/claude-guard-darwin-arm64 gen-update-key
-./scripts/sign-release.sh \
-  --version 1.4.2 \
-  --base-url "https://updates.claude-guard.example/releases/v1.4.2" \
-  --privkey "$CLAUDE_GUARD_UPDATE_PRIVKEY"
+# 5. 自动更新：生成 Ed25519 更新密钥（一次性），之后推送 v* tag 由 GitHub Actions 自动构建、签名并发布
+go run ./cmd/claude-guard gen-update-key
+git tag -a v1.4.3 -m "更新说明" && git push origin v1.4.3
+# 本地构建时内置更新源：UPDATE_MANIFEST_URL=... UPDATE_PUBLIC_KEY=... ./scripts/package.sh
+# 完整步骤（发布位置、仓库变量与密钥、老版本过渡）见 docs/UPDATES.md
 ```

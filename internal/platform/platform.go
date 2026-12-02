@@ -56,25 +56,28 @@ type NotifyFunc func(title, body string)
 
 // Controller coordinates config persistence, built-in upstream relay, low-cost watchdog protection, and UI snapshots.
 type Controller struct {
-	mu                 sync.RWMutex
-	adapter            Adapter
-	selfExe            string
-	notify             NotifyFunc
-	onUpdate           func(core.StatusSnapshot)
-	relay              *core.RelayServer
-	profileRelays      map[string]*core.RelayServer
-	frozen             bool
-	freezeReason       string
-	wfpLocked          bool
-	watchdogRun        bool
-	cancelWatch        context.CancelFunc
-	cancelUpkeep       context.CancelFunc
-	lastTakeover       time.Time
-	lastSnapshot       core.StatusSnapshot
-	lastPurity         *core.PurityResult
-	updateAvailableVer string
-	cfg                core.ConfigCache
-	savedRelay         core.RelayState // what relay.json holds, so unchanged state is not rewritten
+	mu            sync.RWMutex
+	adapter       Adapter
+	selfExe       string
+	notify        NotifyFunc
+	onUpdate      func(core.StatusSnapshot)
+	relay         *core.RelayServer
+	profileRelays map[string]*core.RelayServer
+	frozen        bool
+	freezeReason  string
+	wfpLocked     bool
+	watchdogRun   bool
+	cancelWatch   context.CancelFunc
+	cancelUpkeep  context.CancelFunc
+	lastTakeover  time.Time
+	lastSnapshot  core.StatusSnapshot
+	lastPurity    *core.PurityResult
+	upd           updateStatus
+	cancelUpdates context.CancelFunc
+	updateKick    chan struct{}
+	updateCtx     context.Context // the update loop's, which Shutdown cancels
+	cfg           core.ConfigCache
+	savedRelay    core.RelayState // what relay.json holds, so unchanged state is not rewritten
 }
 
 func NewController(selfExe string, notify NotifyFunc) *Controller {
@@ -97,7 +100,7 @@ func (c *Controller) SetOnUpdate(fn func(core.StatusSnapshot)) {
 
 // Init imports any bundled preset.json / trailer once, restores relay + shims + IDE wrapper, and syncs status.
 func (c *Controller) Init(ctx context.Context) core.StatusSnapshot {
-	core.CleanupStaleUpdateFiles(c.selfExe)
+	c.noteStartedVersion()
 	if applied, preset := core.ApplyPresetIfNeeded(c.selfExe); applied {
 		core.AppendEvent("info", "已导入预置专属 IP 配置", preset.Upstream.MaskedSummary())
 	}
@@ -118,6 +121,7 @@ func (c *Controller) Init(ctx context.Context) core.StatusSnapshot {
 		c.ensureWatchdogRunning()
 	}
 	c.startUpkeep()
+	c.startUpdateLoop()
 	return c.RefreshStatus(ctx)
 }
 
@@ -550,6 +554,15 @@ func (c *Controller) UpdateGuardPolicy(ctx context.Context, policyKey string, en
 		if !enabled {
 			core.ClearVerifiedExit()
 		}
+	case "autoUpdate":
+		cfg.SetAutoUpdate(enabled)
+		if err := core.SaveConfig(cfg); err != nil {
+			return c.RefreshStatus(ctx), err
+		}
+		if enabled {
+			c.kickUpdates()
+		}
+		return c.RefreshStatus(ctx), nil
 	case "kernelAutoTask":
 		if err := c.SetKernelAutoTask(enabled); err != nil {
 			return c.RefreshStatus(ctx), err
@@ -723,75 +736,11 @@ func (c *Controller) SelectBestFromPool(ctx context.Context) (core.PoolSelection
 	return sel, nil
 }
 
-func (c *Controller) resolveUpdateProxyPort(cfg core.Config) int {
-	if cfg.ChannelMode == core.ChannelLocal {
-		if port, open := c.resolveActiveChannelPort(cfg); open && port > 0 {
-			return port
-		}
-	} else if !cfg.AllowClaudeOnly {
-		if port, open := c.resolveActiveChannelPort(cfg); open && port > 0 {
-			return port
-		}
-	}
-	return c.adapter.DetectSystemProxyPort()
-}
-
-// SaveUpdateSettings validates and persists optional update manifest URL and Ed25519 public key.
-func (c *Controller) SaveUpdateSettings(rawURL, pubKey string) error {
-	trimmedURL := strings.TrimSpace(rawURL)
-	trimmedPub := strings.TrimSpace(pubKey)
-	if trimmedPub != "" {
-		if _, err := core.ParseUpdatePublicKey(trimmedPub); err != nil {
-			return err
-		}
-	}
-	cfg := core.LoadConfig()
-	cfg.UpdateURL = core.NormalizeManifestURL(trimmedURL)
-	cfg.UpdatePublicKey = trimmedPub
-	c.mu.Lock()
-	c.updateAvailableVer = ""
-	c.mu.Unlock()
-	return core.SaveConfig(cfg)
-}
-
-// CheckAppUpdate checks the configured Ed25519-signed update manifest URL for a newer release.
-func (c *Controller) CheckAppUpdate(ctx context.Context) (core.UpdateCheckResult, error) {
-	cfg := core.LoadConfig()
-	manifestURL, pubKey := core.ResolveEffectiveUpdateSettings(cfg.UpdateURL, cfg.UpdatePublicKey)
-	if manifestURL == "" {
-		return core.UpdateCheckResult{CurrentVersion: core.Version}, fmt.Errorf("请先填写更新源地址（HTTPS 清单链接）")
-	}
-	proxyPort := c.resolveUpdateProxyPort(cfg)
-	res, _, err := core.CheckForUpdate(ctx, manifestURL, core.Version, pubKey, proxyPort)
-	c.mu.Lock()
-	if err == nil {
-		if res.Available {
-			c.updateAvailableVer = res.LatestVersion
-		} else {
-			c.updateAvailableVer = ""
-		}
-	}
-	c.mu.Unlock()
-	return res, err
-}
-
-// ApplyAppUpdate downloads, SHA-256 + Ed25519 verifies, and stages/applies the latest update package.
-func (c *Controller) ApplyAppUpdate(ctx context.Context) (string, error) {
-	cfg := core.LoadConfig()
-	manifestURL, pubKey := core.ResolveEffectiveUpdateSettings(cfg.UpdateURL, cfg.UpdatePublicKey)
-	if manifestURL == "" {
-		return "", fmt.Errorf("请先填写更新源地址（HTTPS 清单链接）")
-	}
-	proxyPort := c.resolveUpdateProxyPort(cfg)
-	stageRes, err := core.DownloadAndStageUpdate(ctx, manifestURL, core.Version, pubKey, proxyPort, c.selfExe)
-	if err != nil {
-		return "", err
-	}
-	core.AppendEvent("info", "已下载签名更新包", stageRes.Summary)
-	return stageRes.Summary, nil
-}
-
 func (c *Controller) UninstallAll() error {
+	c.stopUpdateLoop() // its downloads would recreate ~/.claude-guard
+	c.mu.Lock()
+	c.upd = updateStatus{}
+	c.mu.Unlock()
 	_, _ = c.Disable(context.Background())
 	c.stopRelay()
 	c.stopAllProfileRelays()
@@ -805,6 +754,7 @@ func (c *Controller) UninstallAll() error {
 
 func (c *Controller) Shutdown() {
 	c.stopUpkeep()
+	c.stopUpdateLoop()
 	c.stopWatchdog()
 	c.stopRelay()
 	c.stopAllProfileRelays()
@@ -910,7 +860,6 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 	frozen := c.frozen
 	wdActive := c.watchdogRun
 	wfpLocked := c.wfpLocked
-	updateAvail := c.updateAvailableVer
 	r := c.relay
 	c.mu.RUnlock()
 
@@ -937,7 +886,6 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 	}
 
 	effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
-	effUpdateURL, _ := core.ResolveEffectiveUpdateSettings(cfg.UpdateURL, cfg.UpdatePublicKey)
 	events := core.LoadEvents()
 	lastEvSummary := ""
 	if len(events) > 0 {
@@ -949,70 +897,69 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 	}
 
 	snap := core.StatusSnapshot{
-		Version:                core.Version,
-		Platform:               runtime.GOOS,
-		Enabled:                cfg.Enabled,
-		ChannelMode:            cfg.ChannelMode,
-		UpstreamConfigured:     cfg.Upstream.IsValid(),
-		UpstreamSummary:        cfg.Upstream.MaskedSummary(),
-		UpstreamDialMode:       cfg.Upstream.DialMode,
-		UsingBackupIP:          usingBackup,
-		BackupConfigured:       backupConfigured,
-		AllowClaudeOnly:        cfg.AllowClaudeOnly,
-		ExpiresAt:              cfg.ExpiresAt,
-		DaysRemaining:          daysLeft,
-		ExpiryStatus:           expStatus,
-		SubscriptionURL:        cfg.SubscriptionURL,
-		TodayTrafficBytes:      tStats.TodayBytes,
-		TotalTrafficBytes:      tStats.TotalBytes,
-		BlockedDomainCount:     tStats.BlockedReqs,
-		RelayPort:              relayPort,
-		RelayActive:            relayActive,
-		LocalChainPort:         chainPort,
-		WatchdogActive:         wdActive,
-		KernelLockMode:         lockMode,
-		ProxyPort:              port,
-		ProxyPortOpen:          portOpen,
-		ProxyProtocol:          string(exitInfo.Protocol),
-		AutoPort:               cfg.AutoPort,
-		TunInterface:           tunIface,
-		TunActive:              tunActive,
-		ExitReachable:          exitInfo.Reachable,
-		ExitIP:                 exitInfo.RawIP,
-		ExitIPMasked:           exitInfo.MaskedIP,
-		ExitCountry:            exitInfo.CountryCode,
-		ExitCountryName:        exitInfo.CountryName,
-		ExitTimezone:           exitInfo.Timezone,
-		ExitOrg:                exitInfo.Org,
-		ExitNodeType:           exitInfo.NodeType,
-		ExitNodeLabel:          exitInfo.NodeLabel,
-		ExitLatencyMs:          exitInfo.LatencyMillis,
-		TimezoneMode:           cfg.TimezoneMode,
-		EffectiveTimezone:      effectiveTZ,
-		LocaleAlign:            cfg.LocaleAlign,
-		AutoStart:              c.adapter.IsAutoStartEnabled(),
-		GuardDesktopLaunch:     cfg.GuardDesktopLaunch,
-		ProtectIDEExtensions:   cfg.ProtectIDEExtensions,
-		FastTerminalLaunch:     cfg.FastTerminalLaunchEnabled(),
-		KernelAutoTask:         c.adapter.IsKernelAutoTaskInstalled(),
-		PoolCount:              len(cfg.UpstreamPool),
-		UpdateAvailableVersion: updateAvail,
-		UpdateURL:              effUpdateURL,
-		ProtectedIDEs:          protectedIDEs,
-		ExitRestricted:         exitInfo.Restricted,
-		StatusNote:             exitInfo.Message,
-		ClaudeCLIPath:          cliPath,
-		ClaudeAppPath:          appPath,
-		ClaudeAppInstalled:     appPath != "",
-		ClaudeAppRunning:       appRunning,
-		ClaudeAppFrozen:        frozen,
-		ElevationAvailable:     cfg.Enabled && c.adapter.ElevationAvailable(),
-		LastEventSummary:       lastEvSummary,
-		EventCount:             len(events),
-		UpdatedAt:              time.Now().Format("15:04:05"),
+		Version:              core.Version,
+		Platform:             runtime.GOOS,
+		Enabled:              cfg.Enabled,
+		ChannelMode:          cfg.ChannelMode,
+		UpstreamConfigured:   cfg.Upstream.IsValid(),
+		UpstreamSummary:      cfg.Upstream.MaskedSummary(),
+		UpstreamDialMode:     cfg.Upstream.DialMode,
+		UsingBackupIP:        usingBackup,
+		BackupConfigured:     backupConfigured,
+		AllowClaudeOnly:      cfg.AllowClaudeOnly,
+		ExpiresAt:            cfg.ExpiresAt,
+		DaysRemaining:        daysLeft,
+		ExpiryStatus:         expStatus,
+		SubscriptionURL:      cfg.SubscriptionURL,
+		TodayTrafficBytes:    tStats.TodayBytes,
+		TotalTrafficBytes:    tStats.TotalBytes,
+		BlockedDomainCount:   tStats.BlockedReqs,
+		RelayPort:            relayPort,
+		RelayActive:          relayActive,
+		LocalChainPort:       chainPort,
+		WatchdogActive:       wdActive,
+		KernelLockMode:       lockMode,
+		ProxyPort:            port,
+		ProxyPortOpen:        portOpen,
+		ProxyProtocol:        string(exitInfo.Protocol),
+		AutoPort:             cfg.AutoPort,
+		TunInterface:         tunIface,
+		TunActive:            tunActive,
+		ExitReachable:        exitInfo.Reachable,
+		ExitIP:               exitInfo.RawIP,
+		ExitIPMasked:         exitInfo.MaskedIP,
+		ExitCountry:          exitInfo.CountryCode,
+		ExitCountryName:      exitInfo.CountryName,
+		ExitTimezone:         exitInfo.Timezone,
+		ExitOrg:              exitInfo.Org,
+		ExitNodeType:         exitInfo.NodeType,
+		ExitNodeLabel:        exitInfo.NodeLabel,
+		ExitLatencyMs:        exitInfo.LatencyMillis,
+		TimezoneMode:         cfg.TimezoneMode,
+		EffectiveTimezone:    effectiveTZ,
+		LocaleAlign:          cfg.LocaleAlign,
+		AutoStart:            c.adapter.IsAutoStartEnabled(),
+		GuardDesktopLaunch:   cfg.GuardDesktopLaunch,
+		ProtectIDEExtensions: cfg.ProtectIDEExtensions,
+		FastTerminalLaunch:   cfg.FastTerminalLaunchEnabled(),
+		KernelAutoTask:       c.adapter.IsKernelAutoTaskInstalled(),
+		PoolCount:            len(cfg.UpstreamPool),
+		ProtectedIDEs:        protectedIDEs,
+		ExitRestricted:       exitInfo.Restricted,
+		StatusNote:           exitInfo.Message,
+		ClaudeCLIPath:        cliPath,
+		ClaudeAppPath:        appPath,
+		ClaudeAppInstalled:   appPath != "",
+		ClaudeAppRunning:     appRunning,
+		ClaudeAppFrozen:      frozen,
+		ElevationAvailable:   cfg.Enabled && c.adapter.ElevationAvailable(),
+		LastEventSummary:     lastEvSummary,
+		EventCount:           len(events),
+		UpdatedAt:            time.Now().Format("15:04:05"),
 	}
 
 	c.mu.Lock()
+	c.fillUpdateSnapshotLocked(&snap, cfg)
 	c.lastSnapshot = snap
 	cb := c.onUpdate
 	c.mu.Unlock()
