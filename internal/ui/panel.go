@@ -1286,7 +1286,7 @@ func (d *DesktopUI) triggerToggle(enable bool) {
 	auto := d.portMode == 0
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		var snap core.StatusSnapshot
 		var err error
@@ -1316,7 +1316,7 @@ func (d *DesktopUI) triggerChannelChange(mode string) {
 	d.busy = true
 	d.progress("正在切换通道…")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		snap, err := d.ctrl.SetChannelMode(ctx, mode)
 		d.dispatchUI(func() {
@@ -1689,7 +1689,7 @@ func (d *DesktopUI) triggerPortSave(port int, auto bool) {
 	d.busy = true
 	d.progress("正在检测端口…")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		snap, err := d.ctrl.UpdatePortPreference(ctx, port, auto)
 		d.dispatchUI(func() {
@@ -1714,7 +1714,7 @@ func (d *DesktopUI) triggerTimezoneChange(mode string) {
 	d.busy = true
 	d.progress("正在切换时区…")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		snap, err := d.ctrl.UpdateTimezoneMode(ctx, mode)
 		d.dispatchUI(func() {
@@ -1740,7 +1740,7 @@ func (d *DesktopUI) triggerPolicyToggle(key string, enabled bool) {
 	d.busy = true
 	d.progress("正在保存设置…")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		snap, err := d.ctrl.UpdateGuardPolicy(ctx, key, enabled)
 		d.dispatchUI(func() {
@@ -1811,7 +1811,7 @@ func (d *DesktopUI) triggerRefresh() {
 	d.busy = true
 	d.progress("正在刷新…")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		snap := d.ctrl.RefreshStatus(ctx)
 		d.dispatchUI(func() {

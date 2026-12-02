@@ -51,6 +51,11 @@ type Adapter interface {
 // cliProbeExitFn is overridden in unit tests to verify CLI fast-cache hits and fallback probes offline.
 var cliProbeExitFn = core.ProbeExitViaProxy
 
+const (
+	watchdogFreezeStrikeThreshold = 3
+	goodExitSmoothWindow          = 90 * time.Second
+)
+
 // NotifyFunc delivers OS desktop notifications when emergency freeze/resume or bare-launch takeover triggers.
 type NotifyFunc func(title, body string)
 
@@ -78,6 +83,43 @@ type Controller struct {
 	updateCtx     context.Context // the update loop's, which Shutdown cancels
 	cfg           core.ConfigCache
 	savedRelay    core.RelayState // what relay.json holds, so unchanged state is not rewritten
+
+	lastGoodExit    core.ExitInfo
+	lastGoodExitAt  time.Time
+	lastGoodExitKey string
+
+	nowFn          func() time.Time
+	probeExitFn    func(context.Context, int) core.ExitInfo
+	countryProbeFn func(context.Context, int) core.ExitInfo
+}
+
+func (c *Controller) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
+func (c *Controller) probeExit(ctx context.Context, port int) core.ExitInfo {
+	if c.probeExitFn != nil {
+		return c.probeExitFn(ctx, port)
+	}
+	return core.ProbeExitViaProxy(ctx, port)
+}
+
+func (c *Controller) probeCountry(ctx context.Context, port int) core.ExitInfo {
+	if c.countryProbeFn != nil {
+		return c.countryProbeFn(ctx, port)
+	}
+	return core.ProbeExitCountryViaProxy(ctx, port)
+}
+
+func goodExitCacheKey(cfg core.Config, proxyPort int) string {
+	mode := strings.TrimSpace(cfg.ChannelMode)
+	if mode == "" {
+		mode = core.ChannelLocal
+	}
+	return fmt.Sprintf("%s|%d|%s", mode, proxyPort, cfg.Upstream.Key())
 }
 
 func NewController(selfExe string, notify NotifyFunc) *Controller {
@@ -834,12 +876,37 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 
 	var exitInfo core.ExitInfo
 	if portOpen {
+		currentKey := goodExitCacheKey(cfg, port)
 		probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		exitInfo = core.ProbeExitViaProxy(probeCtx, port)
+		exitInfo = c.probeExit(probeCtx, port)
 		cancel()
+		now := c.now()
 		if exitInfo.Reachable && !exitInfo.Restricted {
+			c.mu.Lock()
+			c.lastGoodExit = exitInfo
+			c.lastGoodExitAt = now
+			c.lastGoodExitKey = currentKey
+			c.mu.Unlock()
 			_ = core.SaveVerifiedExit(cfg, port, exitInfo)
+		} else if !exitInfo.Reachable && !exitInfo.Restricted && !c.isFrozen() {
+			smoothed := false
+			c.mu.RLock()
+			if c.lastGoodExitKey == currentKey && !c.lastGoodExitAt.IsZero() && now.Sub(c.lastGoodExitAt) <= goodExitSmoothWindow {
+				exitInfo = c.lastGoodExit
+				smoothed = true
+			}
+			c.mu.RUnlock()
+			if !smoothed {
+				core.ClearVerifiedExit()
+			}
 		} else {
+			if exitInfo.Restricted {
+				c.mu.Lock()
+				c.lastGoodExit = core.ExitInfo{}
+				c.lastGoodExitAt = time.Time{}
+				c.lastGoodExitKey = ""
+				c.mu.Unlock()
+			}
 			core.ClearVerifiedExit()
 		}
 	} else if cfg.ChannelMode == core.ChannelUpstream && !cfg.Upstream.IsValid() {
@@ -1493,6 +1560,147 @@ func (c *Controller) stopWatchdog() {
 
 // watchdogLoop combines zero-subprocess 2s stat/sysctl checks, 400ms debounced OS network
 // notifications, bare-launch safe takeover, proxy drop freeze, and mid-session restricted-region freeze.
+func watchdogCfgSignature(cfg core.Config) string {
+	return fmt.Sprint(cfg.ChannelMode, cfg.AutoPort, cfg.CustomPort, cfg.Upstream.Key(), cfg.BackupUpstream.Key(), cfg.AllowClaudeOnly)
+}
+
+func syncWatchdogCfgSig(prevSig, nextSig string, consecutiveProbeFails *int) string {
+	if prevSig != nextSig {
+		*consecutiveProbeFails = 0
+	}
+	return nextSig
+}
+
+func (c *Controller) freezeOnWatchdogExit(ctx context.Context, exitInfo core.ExitInfo) {
+	core.ClearVerifiedExit()
+	if exitInfo.Restricted {
+		c.mu.Lock()
+		c.lastGoodExit = core.ExitInfo{}
+		c.lastGoodExitAt = time.Time{}
+		c.lastGoodExitKey = ""
+		c.mu.Unlock()
+	}
+	if c.adapter.FreezeClaudeDesktop() {
+		c.markFrozen(exitInfo.Message)
+		title := "节点异常触发急停"
+		body := "检测到代理出口不可达，已暂停 Claude 桌面端。"
+		if exitInfo.Restricted {
+			title = "误切受限地区节点急停"
+			body = fmt.Sprintf("检测到出口切换至 %s (%s)，已紧急冻结 Claude 防止账号受限，切回合规节点后自动恢复。", exitInfo.CountryName, exitInfo.DisplayIP())
+		}
+		core.AppendEvent("block", title, body)
+		if c.notify != nil {
+			c.notify(title, body)
+		}
+		c.RefreshStatus(ctx)
+	}
+}
+
+// evaluateWatchdogProbe evaluates local channel health and outbound region/reachability for the watchdog.
+// Safety invariants:
+//   - !channelHealthy: freeze immediately on the 1st check.
+//   - exitInfo.Restricted && cfg.BlockRestrictedRegions: freeze immediately on the 1st detection and reset consecutiveProbeFails.
+//   - channelHealthy && !exitInfo.Reachable && !exitInfo.Restricted: debounce transient cross-border probe timeouts;
+//     strikes 1 and 2 do not freeze; strike >= 3 performs one immediate full ProbeExitViaProxy retry before freezing.
+func (c *Controller) evaluateWatchdogProbe(
+	ctx context.Context,
+	cfg core.Config,
+	port int,
+	channelHealthy bool,
+	probeDue bool,
+	consecutiveProbeFails *int,
+) {
+	// 1. Instant freeze on proxy/relay disconnect
+	if !channelHealthy {
+		*consecutiveProbeFails = 0
+		core.ClearVerifiedExit()
+		if !c.isFrozen() {
+			if c.adapter.FreezeClaudeDesktop() {
+				c.markFrozen("代理断开急停")
+				core.AppendEvent("block", "代理断开触发急停", "已暂停 Claude 桌面端发包，恢复代理后自动解冻")
+				if c.notify != nil {
+					c.notify("Claude 防直连急停已触发", "检测到代理通道断开，已暂停 Claude 桌面端发包防止真实 IP 暴露。")
+				}
+				c.RefreshStatus(ctx)
+			}
+		}
+		return
+	}
+
+	// 2. Automatic thaw once a compliant non-restricted exit is restored
+	if c.isFrozen() {
+		probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		exitInfo := c.probeCountry(probeCtx, port)
+		cancel()
+		if exitInfo.Reachable && (!cfg.BlockRestrictedRegions || !exitInfo.Restricted) {
+			*consecutiveProbeFails = 0
+			c.adapter.ThawClaudeDesktop()
+			c.clearFrozen()
+			if !exitInfo.Restricted {
+				_ = core.SaveVerifiedExit(cfg, port, exitInfo)
+			}
+			core.AppendEvent("info", "安全出口恢复解冻", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.DisplayIP()))
+			if c.notify != nil {
+				c.notify("Claude 防直连已恢复", fmt.Sprintf("检测到安全代理出口恢复 (%s)，已自动解除 Claude 桌面端暂停。", exitInfo.CountryName))
+			}
+			c.RefreshStatus(ctx)
+		} else {
+			core.ClearVerifiedExit()
+		}
+		return
+	}
+
+	// 3. Mid-session region drift & consecutive-timeout debounced check
+	if !probeDue {
+		return
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	exitInfo := c.probeCountry(probeCtx, port)
+	cancel()
+
+	if cfg.BlockRestrictedRegions && exitInfo.Restricted {
+		*consecutiveProbeFails = 0
+		c.freezeOnWatchdogExit(ctx, exitInfo)
+		return
+	}
+
+	if exitInfo.Reachable {
+		*consecutiveProbeFails = 0
+		if !exitInfo.Restricted {
+			_ = core.SaveVerifiedExit(cfg, port, exitInfo)
+		}
+		return
+	}
+
+	*consecutiveProbeFails++
+	if *consecutiveProbeFails < watchdogFreezeStrikeThreshold {
+		return
+	}
+
+	retryCtx, cancelRetry := context.WithTimeout(ctx, 8*time.Second)
+	retryInfo := c.probeExit(retryCtx, port)
+	cancelRetry()
+
+	if cfg.BlockRestrictedRegions && retryInfo.Restricted {
+		*consecutiveProbeFails = 0
+		c.freezeOnWatchdogExit(ctx, retryInfo)
+		return
+	}
+	if retryInfo.Reachable {
+		*consecutiveProbeFails = 0
+		if !retryInfo.Restricted {
+			_ = core.SaveVerifiedExit(cfg, port, retryInfo)
+		}
+		return
+	}
+
+	if retryInfo.Message != "" {
+		exitInfo = retryInfo
+	}
+	c.freezeOnWatchdogExit(ctx, exitInfo)
+}
+
 func (c *Controller) watchdogLoop(ctx context.Context) {
 	netEvents := make(chan struct{}, 1)
 	go c.adapter.WatchNetworkChanges(ctx, netEvents)
@@ -1514,10 +1722,12 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 	}
 	var st netState
 	var lastRegionProbe time.Time
+	var consecutiveProbeFails int
 
 	checkNow := func(full bool) {
 		cfg := c.cfg.Get()
 		if !cfg.Enabled {
+			consecutiveProbeFails = 0
 			return
 		}
 		if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
@@ -1532,10 +1742,14 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		appRunning := c.adapter.IsClaudeDesktopRunning()
 		if !currentlyFrozen && !appRunning {
 			st = netState{}
+			consecutiveProbeFails = 0
 			return
 		}
 
-		cfgSig := fmt.Sprint(cfg.ChannelMode, cfg.AutoPort, cfg.CustomPort, cfg.Upstream.Key(), cfg.BackupUpstream.Key(), cfg.AllowClaudeOnly)
+		cfgSig := watchdogCfgSignature(cfg)
+		if st.cfgSig != cfgSig {
+			syncWatchdogCfgSig(st.cfgSig, cfgSig, &consecutiveProbeFails)
+		}
 		channelHealthy := st.open
 		if cfg.ChannelMode == core.ChannelLocal {
 			channelHealthy = st.open && (st.tun || st.sysPort > 0)
@@ -1584,7 +1798,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 				}
 
 				probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-				exitInfo := core.ProbeExitViaProxy(probeCtx, st.port)
+				exitInfo := c.probeExit(probeCtx, st.port)
 				cancel()
 				if exitInfo.Reachable && (!cfg.BlockRestrictedRegions || !exitInfo.Restricted) {
 					if !exitInfo.Restricted {
@@ -1619,71 +1833,11 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 			}
 		}
 
-		// 2. Instant freeze on proxy/relay disconnect
-		if !channelHealthy {
-			core.ClearVerifiedExit()
-			if !currentlyFrozen {
-				if c.adapter.FreezeClaudeDesktop() {
-					c.markFrozen("代理断开急停")
-					core.AppendEvent("block", "代理断开触发急停", "已暂停 Claude 桌面端发包，恢复代理后自动解冻")
-					if c.notify != nil {
-						c.notify("Claude 防直连急停已触发", "检测到代理通道断开，已暂停 Claude 桌面端发包防止真实 IP 暴露。")
-					}
-					c.RefreshStatus(ctx)
-				}
-			}
-			return
-		}
-
-		// 3. Mid-session region drift check (on network change event or every 30s while Claude is running)
-		if !currentlyFrozen && (full || time.Since(lastRegionProbe) >= 30*time.Second) {
+		probeDue := !currentlyFrozen && (full || time.Since(lastRegionProbe) >= 30*time.Second)
+		if probeDue {
 			lastRegionProbe = time.Now()
-			probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-			exitInfo := core.ProbeExitCountryViaProxy(probeCtx, st.port)
-			cancel()
-			if !exitInfo.Reachable || (cfg.BlockRestrictedRegions && exitInfo.Restricted) {
-				core.ClearVerifiedExit()
-				if c.adapter.FreezeClaudeDesktop() {
-					c.markFrozen(exitInfo.Message)
-					title := "节点异常触发急停"
-					body := "检测到代理出口不可达，已暂停 Claude 桌面端。"
-					if exitInfo.Restricted {
-						title = "误切受限地区节点急停"
-						body = fmt.Sprintf("检测到出口切换至 %s (%s)，已紧急冻结 Claude 防止账号受限，切回合规节点后自动恢复。", exitInfo.CountryName, exitInfo.DisplayIP())
-					}
-					core.AppendEvent("block", title, body)
-					if c.notify != nil {
-						c.notify(title, body)
-					}
-					c.RefreshStatus(ctx)
-				}
-				return
-			}
-			if !exitInfo.Restricted {
-				_ = core.SaveVerifiedExit(cfg, st.port, exitInfo)
-			}
 		}
-
-		// 4. Automatic thaw once a compliant non-restricted exit is restored
-		if currentlyFrozen {
-			probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-			exitInfo := core.ProbeExitCountryViaProxy(probeCtx, st.port)
-			cancel()
-			if exitInfo.Reachable && (!cfg.BlockRestrictedRegions || !exitInfo.Restricted) {
-				c.adapter.ThawClaudeDesktop()
-				c.clearFrozen()
-				if !exitInfo.Restricted {
-					_ = core.SaveVerifiedExit(cfg, st.port, exitInfo)
-				}
-				core.AppendEvent("info", "安全出口恢复解冻", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.DisplayIP()))
-				if c.notify != nil {
-					c.notify("Claude 防直连已恢复", fmt.Sprintf("检测到安全代理出口恢复 (%s)，已自动解除 Claude 桌面端暂停。", exitInfo.CountryName))
-				}
-				c.RefreshStatus(ctx)
-			} else {
-				core.ClearVerifiedExit()
-			}
-		}
+		c.evaluateWatchdogProbe(ctx, cfg, st.port, channelHealthy, probeDue, &consecutiveProbeFails)
 	}
 
 	for {

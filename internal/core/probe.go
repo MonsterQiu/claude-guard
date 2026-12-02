@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,14 +18,126 @@ import (
 // (Shadowrocket, Clash Verge Rev, Mihomo Party, Surge, Stash, v2rayN, v2rayA, Sing-box, NekoRay).
 var CommonProxyPorts = []int{7890, 7897, 7892, 7891, 10809, 10808, 6152, 2080, 20171, 20172, 10800, 1087, 1080}
 
+const (
+	ipinfoRateLimitCooldown = 30 * time.Minute
+	ipMetaCacheTTL          = 6 * time.Hour
+	ipMetaCacheMaxEntries   = 128
+)
+
+type cachedIPMeta struct {
+	CountryCode string
+	Timezone    string
+	Org         string
+	NodeType    string
+	NodeLabel   string
+	CachedAt    time.Time
+}
+
 var (
 	probeIPInfoURL = "https://ipinfo.io/json"
 	probeIPWhoURL  = "https://ipwho.is/"
 	probeTraceURLs = []string{
-		"https://www.cloudflare.com/cdn-cgi/trace",
 		"https://1.1.1.1/cdn-cgi/trace",
+		"https://www.cloudflare.com/cdn-cgi/trace",
 	}
+
+	probeStateMu        sync.RWMutex
+	ipinfoCooldownUntil time.Time
+	probeMetaCache      = make(map[string]cachedIPMeta)
+	probeNow            = time.Now
 )
+
+func resetProbeCacheForTest() {
+	probeStateMu.Lock()
+	ipinfoCooldownUntil = time.Time{}
+	probeMetaCache = make(map[string]cachedIPMeta)
+	probeNow = time.Now
+	probeStateMu.Unlock()
+}
+
+func setProbeNowForTest(fn func() time.Time) {
+	probeStateMu.Lock()
+	if fn == nil {
+		probeNow = time.Now
+	} else {
+		probeNow = fn
+	}
+	probeStateMu.Unlock()
+}
+
+func currentProbeTime() time.Time {
+	probeStateMu.RLock()
+	fn := probeNow
+	probeStateMu.RUnlock()
+	return fn()
+}
+
+func isIPInfoCoolingDown(now time.Time) bool {
+	probeStateMu.RLock()
+	until := ipinfoCooldownUntil
+	probeStateMu.RUnlock()
+	return !until.IsZero() && now.Before(until)
+}
+
+func markIPInfoRateLimited(now time.Time) {
+	probeStateMu.Lock()
+	ipinfoCooldownUntil = now.Add(ipinfoRateLimitCooldown)
+	probeStateMu.Unlock()
+}
+
+func storeCachedIPMeta(info ExitInfo, now time.Time) {
+	ip := strings.TrimSpace(info.RawIP)
+	cc := strings.ToUpper(strings.TrimSpace(info.CountryCode))
+	if ip == "" || cc == "" {
+		return
+	}
+	probeStateMu.Lock()
+	defer probeStateMu.Unlock()
+
+	if _, exists := probeMetaCache[ip]; !exists && len(probeMetaCache) >= ipMetaCacheMaxEntries {
+		for k, v := range probeMetaCache {
+			if now.Sub(v.CachedAt) > ipMetaCacheTTL {
+				delete(probeMetaCache, k)
+			}
+		}
+		if len(probeMetaCache) >= ipMetaCacheMaxEntries {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, v := range probeMetaCache {
+				if oldestKey == "" || v.CachedAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = v.CachedAt
+				}
+			}
+			if oldestKey != "" {
+				delete(probeMetaCache, oldestKey)
+			}
+		}
+	}
+
+	probeMetaCache[ip] = cachedIPMeta{
+		CountryCode: cc,
+		Timezone:    strings.TrimSpace(info.Timezone),
+		Org:         strings.TrimSpace(info.Org),
+		NodeType:    info.NodeType,
+		NodeLabel:   info.NodeLabel,
+		CachedAt:    now,
+	}
+}
+
+func lookupCachedIPMeta(rawIP string, now time.Time) (cachedIPMeta, bool) {
+	ip := strings.TrimSpace(rawIP)
+	if ip == "" {
+		return cachedIPMeta{}, false
+	}
+	probeStateMu.RLock()
+	meta, ok := probeMetaCache[ip]
+	probeStateMu.RUnlock()
+	if !ok || now.Sub(meta.CachedAt) > ipMetaCacheTTL {
+		return cachedIPMeta{}, false
+	}
+	return meta, true
+}
 
 // IsLocalPortOpen checks if 127.0.0.1:port accepts TCP connections within timeout.
 func IsLocalPortOpen(port int, timeout time.Duration) bool {
@@ -227,8 +340,9 @@ func TimezoneOptionLabel(mode string) string {
 }
 
 // ProbeExitViaProxy queries non-Anthropic public endpoints strictly through 127.0.0.1:port,
-// speaking SOCKS5h when the port only supports SOCKS5. Prefers ipinfo.io/json for city-level
-// IANA timezone and ASN/ISP metadata, falling back to Cloudflare cdn-cgi/trace.
+// speaking SOCKS5h when the port only supports SOCKS5. Prefers ipinfo.io/json (or ipwho.is while
+// ipinfo.io cools down after HTTP 429) for city-level IANA timezone and ASN/ISP metadata, falling
+// back to Cloudflare cdn-cgi/trace enriched with cached per-IP metadata.
 func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 	if !IsLocalPortOpen(port, 300*time.Millisecond) {
 		return ExitInfo{
@@ -237,7 +351,10 @@ func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 		}
 	}
 
-	proto := DetectProxyProtocol(port)
+	proto := ProtoHTTP
+	if !IsGuardRelayPort(port) {
+		proto = DetectProxyProtocol(port)
+	}
 	info := probeExit(ctx, port, proto, true)
 	info.Protocol = proto
 	return info
@@ -245,8 +362,8 @@ func ProbeExitViaProxy(ctx context.Context, port int) ExitInfo {
 
 // ProbeExitCountryViaProxy is ProbeExitViaProxy without the ipinfo.io lookup:
 // it reads the exit IP and country from Cloudflare's trace alone, which has
-// no rate limit, for the watchdog's frequent checks of where Claude exits.
-// Its timezone is the country's default and it carries no ASN.
+// no rate limit, for the watchdog's frequent checks of where Claude exits,
+// enriching timezone and ASN metadata from the in-memory per-IP cache when available.
 func ProbeExitCountryViaProxy(ctx context.Context, port int) ExitInfo {
 	if !IsLocalPortOpen(port, 300*time.Millisecond) {
 		return ExitInfo{
@@ -254,7 +371,10 @@ func ProbeExitCountryViaProxy(ctx context.Context, port int) ExitInfo {
 			Message:   "未检测到本地代理监听端口",
 		}
 	}
-	proto := DetectProxyProtocol(port)
+	proto := ProtoHTTP
+	if !IsGuardRelayPort(port) {
+		proto = DetectProxyProtocol(port)
+	}
 	info := probeExit(ctx, port, proto, false)
 	info.Protocol = proto
 	return info
@@ -269,102 +389,148 @@ func probeExit(ctx context.Context, port int, proto ProxyProtocol, details bool)
 	transport := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DisableKeepAlives:     true,
-		TLSHandshakeTimeout:   5000 * time.Millisecond,
-		ResponseHeaderTimeout: 5500 * time.Millisecond,
+		TLSHandshakeTimeout:   4000 * time.Millisecond,
+		ResponseHeaderTimeout: 4500 * time.Millisecond,
 	}
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   7500 * time.Millisecond,
 	}
 	defer transport.CloseIdleConnections()
 
 	start := time.Now()
 
-	// 1. Try ipinfo.io/json first to capture exact city-level IANA timezone and ASN org
+	// 1. Try ipinfo.io/json first to capture exact city-level IANA timezone and ASN org,
+	// unless ipinfo.io returned HTTP 429 within the last 30 minutes.
 	if details {
-		ipinfoCtx, cancelIpinfo := context.WithTimeout(ctx, 4500*time.Millisecond)
-		req, err := http.NewRequestWithContext(ipinfoCtx, http.MethodGet, probeIPInfoURL, nil)
-		if err == nil {
-			req.Header.Set("User-Agent", "curl/8.7.1")
-			if resp, err := client.Do(req); err == nil {
-				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					var parsed struct {
-						IP       string `json:"ip"`
-						Country  string `json:"country"`
-						Timezone string `json:"timezone"`
-						Org      string `json:"org"`
-					}
-					if json.Unmarshal(body, &parsed) == nil && parsed.IP != "" {
-						cancelIpinfo()
-						return buildExitInfo(parsed.IP, parsed.Country, parsed.Timezone, parsed.Org, time.Since(start))
+		if !isIPInfoCoolingDown(currentProbeTime()) {
+			ipinfoCtx, cancelIpinfo := context.WithTimeout(ctx, 3500*time.Millisecond)
+			req, err := http.NewRequestWithContext(ipinfoCtx, http.MethodGet, probeIPInfoURL, nil)
+			if err == nil {
+				req.Header.Set("User-Agent", "curl/8.7.1")
+				if resp, err := client.Do(req); err == nil {
+					body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+					_ = resp.Body.Close()
+					switch resp.StatusCode {
+					case http.StatusTooManyRequests:
+						markIPInfoRateLimited(currentProbeTime())
+					case http.StatusOK:
+						var parsed struct {
+							IP       string `json:"ip"`
+							Country  string `json:"country"`
+							Timezone string `json:"timezone"`
+							Org      string `json:"org"`
+						}
+						if json.Unmarshal(body, &parsed) == nil && strings.TrimSpace(parsed.IP) != "" {
+							info := buildExitInfo(parsed.IP, parsed.Country, parsed.Timezone, parsed.Org, time.Since(start))
+							storeCachedIPMeta(info, currentProbeTime())
+							cancelIpinfo()
+							return info
+						}
 					}
 				}
 			}
+			cancelIpinfo()
 		}
-		cancelIpinfo()
 
-		// 1b. Secondary city-level fallback via ipwho.is when ipinfo.io rate-limits (HTTP 429) or times out
-		ipwhoCtx, cancelIpwho := context.WithTimeout(ctx, 4500*time.Millisecond)
-		wReq, wErr := http.NewRequestWithContext(ipwhoCtx, http.MethodGet, probeIPWhoURL, nil)
-		if wErr == nil {
-			wReq.Header.Set("User-Agent", "curl/8.7.1")
-			wReq.Header.Set("Accept", "application/json")
-			if resp, err := client.Do(wReq); err == nil {
-				body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					var parsed struct {
-						Success     *bool  `json:"success"`
-						IP          string `json:"ip"`
-						CountryCode string `json:"country_code"`
-						Connection  struct {
-							ASN int    `json:"asn"`
-							Org string `json:"org"`
-							ISP string `json:"isp"`
-						} `json:"connection"`
-						Timezone struct {
-							ID string `json:"id"`
-						} `json:"timezone"`
-					}
-					if json.Unmarshal(body, &parsed) == nil &&
-						(parsed.Success == nil || *parsed.Success) &&
-						strings.TrimSpace(parsed.IP) != "" &&
-						strings.TrimSpace(parsed.CountryCode) != "" {
-						org := strings.TrimSpace(parsed.Connection.Org)
-						if org == "" {
-							org = strings.TrimSpace(parsed.Connection.ISP)
+		// 1b. Secondary city-level fallback via ipwho.is when ipinfo.io is cooling down (HTTP 429) or fails.
+		ipwhoTimeout := 4000 * time.Millisecond
+		if time.Since(start) >= 2500*time.Millisecond {
+			ipwhoTimeout = 2500 * time.Millisecond
+		}
+		if dl, ok := ctx.Deadline(); ok {
+			if rem := time.Until(dl) - 2200*time.Millisecond; rem < ipwhoTimeout {
+				ipwhoTimeout = rem
+			}
+		}
+		if ipwhoTimeout >= 400*time.Millisecond {
+			ipwhoCtx, cancelIpwho := context.WithTimeout(ctx, ipwhoTimeout)
+			wReq, wErr := http.NewRequestWithContext(ipwhoCtx, http.MethodGet, probeIPWhoURL, nil)
+			if wErr == nil {
+				wReq.Header.Set("User-Agent", "curl/8.7.1")
+				wReq.Header.Set("Accept", "application/json")
+				if resp, err := client.Do(wReq); err == nil {
+					body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+					_ = resp.Body.Close()
+					if resp.StatusCode == http.StatusOK {
+						var parsed struct {
+							Success     *bool  `json:"success"`
+							IP          string `json:"ip"`
+							CountryCode string `json:"country_code"`
+							Connection  struct {
+								ASN int    `json:"asn"`
+								Org string `json:"org"`
+								ISP string `json:"isp"`
+							} `json:"connection"`
+							Timezone struct {
+								ID string `json:"id"`
+							} `json:"timezone"`
 						}
-						if parsed.Connection.ASN > 0 && org != "" && !strings.HasPrefix(strings.ToUpper(org), "AS") {
-							org = fmt.Sprintf("AS%d %s", parsed.Connection.ASN, org)
+						if json.Unmarshal(body, &parsed) == nil &&
+							(parsed.Success == nil || *parsed.Success) &&
+							strings.TrimSpace(parsed.IP) != "" &&
+							strings.TrimSpace(parsed.CountryCode) != "" {
+							org := strings.TrimSpace(parsed.Connection.Org)
+							if org == "" {
+								org = strings.TrimSpace(parsed.Connection.ISP)
+							}
+							if parsed.Connection.ASN > 0 && org != "" && !strings.HasPrefix(strings.ToUpper(org), "AS") {
+								org = fmt.Sprintf("AS%d %s", parsed.Connection.ASN, org)
+							}
+							info := buildExitInfo(parsed.IP, parsed.CountryCode, parsed.Timezone.ID, org, time.Since(start))
+							storeCachedIPMeta(info, currentProbeTime())
+							cancelIpwho()
+							return info
 						}
-						cancelIpwho()
-						return buildExitInfo(parsed.IP, parsed.CountryCode, parsed.Timezone.ID, org, time.Since(start))
 					}
 				}
 			}
+			cancelIpwho()
 		}
-		cancelIpwho()
 	}
 
-	// 2. Fallback to Cloudflare cdn-cgi/trace + country-to-timezone mapping
+	// 2. Fallback to Cloudflare cdn-cgi/trace (1.1.1.1 DNS-free first) + per-IP metadata cache enrichment
 	for _, ep := range probeTraceURLs {
-		tReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ep, nil)
+		traceCtx, cancelTrace := context.WithTimeout(ctx, 3500*time.Millisecond)
+		tReq, err := http.NewRequestWithContext(traceCtx, http.MethodGet, ep, nil)
 		if err != nil {
+			cancelTrace()
 			continue
 		}
 		tReq.Header.Set("User-Agent", "curl/8.7.1")
 		resp, err := client.Do(tReq)
 		if err != nil {
+			cancelTrace()
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
+		cancelTrace()
 		if resp.StatusCode == http.StatusOK {
 			ip, cc := parseCdnCgiTrace(string(body))
 			if ip != "" {
-				return buildExitInfo(ip, cc, DefaultTimezoneForCountry(cc), "", time.Since(start))
+				tz := ""
+				org := ""
+				var cachedNodeType, cachedNodeLabel string
+				if meta, ok := lookupCachedIPMeta(ip, currentProbeTime()); ok {
+					if cc == "" {
+						cc = meta.CountryCode
+					}
+					if strings.EqualFold(cc, meta.CountryCode) {
+						tz = meta.Timezone
+						org = meta.Org
+						cachedNodeType = meta.NodeType
+						cachedNodeLabel = meta.NodeLabel
+					}
+				}
+				if tz == "" {
+					tz = DefaultTimezoneForCountry(cc)
+				}
+				info := buildExitInfo(ip, cc, tz, org, time.Since(start))
+				if info.NodeType == "" && cachedNodeType != "" {
+					info.NodeType = cachedNodeType
+					info.NodeLabel = cachedNodeLabel
+				}
+				return info
 			}
 		}
 	}

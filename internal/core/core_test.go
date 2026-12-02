@@ -590,11 +590,13 @@ func TestProbeExitIPWhoFallbackAndExpandedCommonPorts(t *testing.T) {
 	proxyPort := proxySrv.Listener.Addr().(*net.TCPAddr).Port
 
 	origInfo, origWho := probeIPInfoURL, probeIPWhoURL
+	resetProbeCacheForTest()
 	probeIPInfoURL = geoSrv.URL + "/ipinfo"
 	probeIPWhoURL = geoSrv.URL + "/ipwho"
 	defer func() {
 		probeIPInfoURL = origInfo
 		probeIPWhoURL = origWho
+		resetProbeCacheForTest()
 	}()
 
 	info := probeExit(context.Background(), proxyPort, ProtoHTTP, true)
