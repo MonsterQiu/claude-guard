@@ -864,7 +864,7 @@ func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 			}
 		})
 		rowSeparator(c, p)
-		descRow(c, p, "自动更新", "在后台下载并验证新版本，重启 Claude Guard 后生效", func() {
+		descRow(c, p, "自动更新", "在后台下载并验证新版本，重启 Furci 后生效", func() {
 			if toggleSwitch(c, p, &d.autoUpdateOn, "自动更新", d.busy).Changed() {
 				d.triggerPolicyToggle("autoUpdate", d.autoUpdateOn)
 			}
@@ -923,7 +923,7 @@ func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 			}
 		})
 		rowSeparator(c, p)
-		row(c, p, "退出 Claude Guard", func() {
+		row(c, p, "退出 Furci", func() {
 			if button(c, p, buttonPlain, nil, "退出", false).Clicked() {
 				d.quitting = true
 				mygo.App.Quit()

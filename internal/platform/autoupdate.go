@@ -110,7 +110,7 @@ func (c *Controller) autoUpdateOnce(ctx context.Context) time.Duration {
 	}
 	if !cfg.AutoUpdateEnabled() {
 		ver := core.NormalizeSemver(res.LatestVersion)
-		c.announce("available", ver, "发现 Claude Guard 新版本 v"+ver, "在「系统」页下载更新。")
+		c.announce("available", ver, "发现 Furci 新版本 v"+ver, "在「系统」页下载更新。")
 		return updateCheckEvery
 	}
 	if _, err := c.installUpdate(ctx, cfg, *manifest, pubKey); err != nil {
@@ -196,11 +196,11 @@ func (c *Controller) installUpdate(ctx context.Context, cfg core.Config, m core.
 		c.upd.ready, c.upd.manual, c.upd.manualNote, c.upd.failLogged = ver, "", "", ""
 		c.upd.status = "已下载并通过签名校验，重启后生效" // the badge names the version
 		res.Summary = readyText(ver)
-		kind, title, body = "ready", "Claude Guard 新版本已就绪", readyText(ver)+"。"
+		kind, title, body = "ready", "Furci 新版本已就绪", readyText(ver)+"。"
 	default:
 		c.upd.manual, c.upd.manualNote, c.upd.failLogged = ver, res.Summary, ""
 		c.upd.status = res.Summary
-		kind, title, body = "manual", "Claude Guard v"+ver+" 需要手动安装", res.Summary
+		kind, title, body = "manual", "Furci v"+ver+" 需要手动安装", res.Summary
 	}
 	c.mu.Unlock()
 	c.publishUpdate()
@@ -217,7 +217,7 @@ func (c *Controller) installUpdate(ctx context.Context, cfg core.Config, m core.
 }
 
 func readyText(ver string) string {
-	return "v" + ver + " 已下载并通过签名校验，重启 Claude Guard 后生效"
+	return "v" + ver + " 已下载并通过签名校验，重启 Furci 后生效"
 }
 
 // announce notifies title and body once for each kind of news ("available", "ready", "manual")
@@ -416,6 +416,6 @@ func (c *Controller) noteStartedVersion() {
 	}
 	core.AppendEvent("info", "已更新至 v"+core.Version, "上一版本 v"+prev)
 	if c.notify != nil {
-		c.notify("Claude Guard 已更新", fmt.Sprintf("已从 v%s 更新到 v%s。", prev, core.Version))
+		c.notify("Furci 已更新", fmt.Sprintf("已从 v%s 更新到 v%s。", prev, core.Version))
 	}
 }

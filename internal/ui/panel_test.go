@@ -371,18 +371,18 @@ func TestFullExitIPDisplayInTilesAndTray(t *testing.T) {
 	if val != "美国" || tn != toneGood || !strings.Contains(capStr, "198.51.100.127") || strings.Contains(capStr, "*.*") {
 		t.Fatalf("exitTile must show full unmasked IP, got val=%q cap=%q tn=%v", val, capStr, tn)
 	}
-	if got := d.trayStatusLine(); got != "Claude Guard：保护中 · 美国 (198.51.100.127)" {
+	if got := d.trayStatusLine(); got != "Furci：保护中 · 美国 (198.51.100.127)" {
 		t.Fatalf("unexpected trayStatusLine: %q", got)
 	}
 
 	d.snap.ChannelMode = core.ChannelUpstream
-	if got := d.trayStatusLine(); got != "Claude Guard：专属IP · 美国 (198.51.100.127)" {
+	if got := d.trayStatusLine(); got != "Furci：专属IP · 美国 (198.51.100.127)" {
 		t.Fatalf("unexpected upstream trayStatusLine: %q", got)
 	}
 
 	// Fallback to ExitIPMasked only when ExitIP is empty
 	d.snap.ExitIP = ""
-	if got := d.trayStatusLine(); got != "Claude Guard：专属IP · 美国 (198.51.*.*)" {
+	if got := d.trayStatusLine(); got != "Furci：专属IP · 美国 (198.51.*.*)" {
 		t.Fatalf("expected fallback to ExitIPMasked when ExitIP empty, got %q", got)
 	}
 }

@@ -54,11 +54,17 @@ func main() {
 			}
 			os.Exit(renderPreviewFiles(outDir))
 		case "--render-icon":
-			outPath := "icon.png"
+			// --render-icon [out.png] [size]: the app icon, 1024 px unless a size is given.
+			outPath, size := "icon.png", 1024
 			if len(rest) > 0 {
 				outPath = rest[0]
 			}
-			if err := os.WriteFile(outPath, uiapp.AppIconPNG(512), 0o644); err != nil {
+			if len(rest) > 1 {
+				if n, err := strconv.Atoi(rest[1]); err == nil && n > 0 {
+					size = n
+				}
+			}
+			if err := os.WriteFile(outPath, uiapp.AppIconPNG(size), 0o644); err != nil {
 				log.Fatal(err)
 			}
 			os.Exit(0)
@@ -81,7 +87,7 @@ func main() {
 	ctrl := platform.NewController(selfExe, notifyFn)
 	desktop := uiapp.NewDesktopUI(ctrl, showOnLaunch)
 
-	mygo.App.SetName("Claude Guard")
+	mygo.App.SetName("Furci")
 	mygo.App.SetVersion(core.Version)
 
 	if !mygo.App.RequestSingleInstanceLock() {
@@ -377,7 +383,7 @@ func runCLI(selfExe, sub string, args []string) int {
 			fmt.Fprintln(os.Stderr, "卸载失败:", err)
 			return 1
 		}
-		fmt.Println("已彻底还原并清理 Claude Guard 配置。")
+		fmt.Println("已彻底还原并清理 Furci 配置。")
 	default:
 		fmt.Println("用法: claude-guard [on|off|status|test|uninstall|gen-preset|gen-token|import-token|gen-update-key|sign-release] [--proxy LINE] [--backup-proxy LINE] [--pool-proxy LINE]... [--expires YYYY-MM-DD] [--sub-url URL] [--update-url URL] [--update-pubkey KEY] [--port PORT] [--tz MODE] [--json]")
 	}
@@ -727,7 +733,7 @@ func printOutput(snap core.StatusSnapshot, asJSON bool) {
 	if snap.Enabled {
 		state = "ON (防直连保护中)"
 	}
-	fmt.Printf("Claude Guard v%s [%s] 模式=%s\n", snap.Version, state, snap.ChannelMode)
+	fmt.Printf("Furci v%s [%s] 模式=%s\n", snap.Version, state, snap.ChannelMode)
 	fmt.Printf("  本地通道 : 127.0.0.1:%d (就绪=%v)\n", snap.ProxyPort, snap.ProxyPortOpen)
 	fmt.Printf("  出口地区 : %s (%s %s) — %s\n", snap.ExitCountryName, snap.DisplayExitIP(), snap.ExitNodeLabel, snap.StatusNote)
 }

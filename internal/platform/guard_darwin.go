@@ -533,7 +533,7 @@ func (d *darwinAdapter) ExecProtectedClaudeCLI(realClaude string, args []string,
 	if !keepAliveProcess {
 		sbArgs := append([]string{"sandbox-exec", "-p", darwinSeatbeltProfile, realClaude}, args...)
 		if err := syscall.Exec("/usr/bin/sandbox-exec", sbArgs, env); err != nil {
-			fmt.Fprintf(os.Stderr, "⛔ [Claude Guard] 启动内核防直连沙盒失败: %v\n", err)
+			fmt.Fprintf(os.Stderr, "⛔ [Furci] 启动内核防直连沙盒失败: %v\n", err)
 			return 1
 		}
 		return 0
@@ -546,7 +546,7 @@ func (d *darwinAdapter) ExecProtectedClaudeCLI(realClaude string, args []string,
 	cmd.Stderr = os.Stderr
 	cmd.Env = env
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "⛔ [Claude Guard] 启动内核防直连沙盒失败: %v\n", err)
+		fmt.Fprintf(os.Stderr, "⛔ [Furci] 启动内核防直连沙盒失败: %v\n", err)
 		return 1
 	}
 

@@ -238,7 +238,7 @@ func TestControllerActivationSubscriptionProfilesAndDiagReport(t *testing.T) {
 	}
 
 	report := ctrl.BuildSupportReport()
-	if !strings.Contains(report, "Claude Guard 诊断摘要") {
+	if !strings.Contains(report, "Furci 诊断摘要") {
 		t.Fatalf("unexpected support report: %s", report)
 	}
 	for _, secret := range []string{dynA, dynB, dynSub, dynProf, "renewed.isp.example"} {

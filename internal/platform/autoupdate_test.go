@@ -139,7 +139,7 @@ func TestAutoUpdate_InstallsOnceAndAnnouncesOnce(t *testing.T) {
 		snap.UpdateBusy || !snap.UpdateConfigured || !snap.AutoUpdate || snap.UpdateNotes == "" {
 		t.Fatalf("snapshot after the install: %+v", snap)
 	}
-	if len(notices) != 1 || notices[0] != "Claude Guard 新版本已就绪" {
+	if len(notices) != 1 || notices[0] != "Furci 新版本已就绪" {
 		t.Fatalf("notifications = %q", notices)
 	}
 
@@ -168,7 +168,7 @@ func TestAutoUpdate_OffAnnouncesAndWaitsForTheUser(t *testing.T) {
 	if feed.downloads.Load() != 0 || exe != "exe-old" {
 		t.Fatalf("automatic updates off, yet %d downloads and exe %q", feed.downloads.Load(), exe)
 	}
-	if len(notices) != 1 || notices[0] != "发现 Claude Guard 新版本 v9.9.9" {
+	if len(notices) != 1 || notices[0] != "发现 Furci 新版本 v9.9.9" {
 		t.Fatalf("notifications = %q", notices)
 	}
 	if snap.UpdateAvailableVersion != "9.9.9" || snap.AutoUpdate || snap.UpdateReadyVersion != "" {
@@ -184,7 +184,7 @@ func TestAutoUpdate_OffAnnouncesAndWaitsForTheUser(t *testing.T) {
 		t.Fatalf("after the manual download: exe %q, snapshot %+v", exe, snap)
 	}
 	// Announcing the release earlier does not keep its "ready" notification back.
-	if len(notices) != 2 || notices[1] != "Claude Guard 新版本已就绪" {
+	if len(notices) != 2 || notices[1] != "Furci 新版本已就绪" {
 		t.Fatalf("notifications = %q", notices)
 	}
 }

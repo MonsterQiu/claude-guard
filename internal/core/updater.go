@@ -1476,7 +1476,7 @@ func stageOrApplyMacBundle(downloadedPath, normVer, bundlePath string, isSelfRun
 			StagedPath:   downloadedPath,
 			TargetPath:   bundlePath,
 			NeedsRestart: true,
-			Summary:      fmt.Sprintf("v%s 已完成签名验证并就绪，重启 Claude Guard 后自动生效", normVer),
+			Summary:      fmt.Sprintf("v%s 已完成签名验证并就绪，重启 Furci 后自动生效", normVer),
 		}, nil
 	}
 
@@ -1584,7 +1584,7 @@ func stageOrApplyWindowsExe(downloadedPath, normVer, exePath string, isSelfRunni
 
 	summary := fmt.Sprintf("已将 %s 更新至 v%s", filepath.Base(exePath), normVer)
 	if isSelfRunning {
-		summary = fmt.Sprintf("v%s 已就地替换完成，重启 Claude Guard 后生效", normVer)
+		summary = fmt.Sprintf("v%s 已就地替换完成，重启 Furci 后生效", normVer)
 	}
 	return UpdateStageResult{
 		Applied:      true,

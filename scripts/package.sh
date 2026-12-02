@@ -72,19 +72,19 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 /usr/bin/lipo -create -output "$APP_BUNDLE/Contents/MacOS/Claude Guard" \
   dist/claude-guard-darwin-arm64 dist/claude-guard-darwin-amd64
 
-# 应用图标（用宿主机架构运行，Apple Silicon 与 Intel Mac 都可打包）
-ICON_PNG="dist/icon-512.png"
-go run ./cmd/claude-guard --render-icon "$ICON_PNG"
+# 应用图标（用宿主机架构运行，Apple Silicon 与 Intel Mac 都可打包）：每个尺寸都从矢量直接绘制，
+# 小尺寸会加粗线条，不靠缩小 1024 的图
+ICON_PNG="dist/icon-1024.png"
+go build -o dist/render-icon ./cmd/claude-guard
+dist/render-icon --render-icon "$ICON_PNG" 1024
 
 ICONSET_DIR="dist/AppIcon.iconset"
 rm -rf "$ICONSET_DIR" && mkdir -p "$ICONSET_DIR"
-cp "$ICON_PNG" "$ICONSET_DIR/icon_512x512.png"
-for sz in 16 32 128 256; do
-  /usr/bin/sips -z $sz $sz "$ICON_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
-  sz2=$(( sz * 2 ))
-  /usr/bin/sips -z $sz2 $sz2 "$ICON_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
+for sz in 16 32 128 256 512; do
+  dist/render-icon --render-icon "$ICONSET_DIR/icon_${sz}x${sz}.png" $sz
+  dist/render-icon --render-icon "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" $(( sz * 2 ))
 done
-cp "$ICON_PNG" "$ICONSET_DIR/icon_512x512@2x.png"
+rm -f dist/render-icon
 /usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSET_DIR"
 
@@ -94,9 +94,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>Claude Guard</string>
+  <string>Furci</string>
   <key>CFBundleDisplayName</key>
-  <string>Claude Guard</string>
+  <string>Furci</string>
   <key>CFBundleIdentifier</key>
   <string>com.claudeguard.desktop</string>
   <key>CFBundleVersion</key>
@@ -131,7 +131,7 @@ print "==> [3/5] 交叉编译 Windows 64 位桌面版 (.exe，内嵌图标、版
 SYSO="cmd/claude-guard/rsrc_windows_amd64.syso"
 go run github.com/tc-hib/go-winres@v0.3.3 simply \
   --arch amd64 --manifest gui --icon "$ICON_PNG" \
-  --product-name "Claude Guard" --file-description "Claude Guard 防直连保护" \
+  --product-name "Furci" --file-description "Furci 防直连保护" \
   --product-version "$VERSION" --file-version "$VERSION" \
   --original-filename "ClaudeGuard-windows-amd64.exe" \
   --out cmd/claude-guard/rsrc
@@ -155,7 +155,7 @@ fi
 DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/cg-dmg.XXXXXX")"
 cp -R "$APP_BUNDLE" "$DMG_STAGE/Claude Guard.app"
 ln -s /Applications "$DMG_STAGE/Applications"
-/usr/bin/hdiutil create -volname "Claude Guard" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/ClaudeGuard-macOS-Universal.dmg" >/dev/null
+/usr/bin/hdiutil create -volname "Furci" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/ClaudeGuard-macOS-Universal.dmg" >/dev/null
 rm -rf "$DMG_STAGE"
 DMG_STAGE=""
 
