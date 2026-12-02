@@ -1,7 +1,7 @@
 {
   "name": "Claude Guard",
   "identifier": "com.claudeguard.desktop",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "out": "dist",
   "macos": {
     "minimumSystemVersion": "13.0",
