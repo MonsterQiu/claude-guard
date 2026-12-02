@@ -1,11 +1,11 @@
 # Claude Guard Desktop (`Go + MyGo`)
 
-仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude` 及 VS Code / Cursor / Windsurf 内置 Claude Code 插件）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.4.2`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
+仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude` 及 VS Code / Cursor / Windsurf 内置 Claude Code 插件）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.4.3`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
 基于 `Go 1.27 + egoist/mygo` 原生 GPU 视图与系统托盘构建（`CGO_ENABLED=0`，无 WebView 进程；后台守护由系统网络事件驱动，不修改系统全局代理或路由，与本机代理工具零冲突）。
 
 ---
 
-## 一、核心能力（v1.4.2）
+## 一、核心能力（v1.4.3）
 
 1. **双通道零冲突架构 + 多节点池测速择优与同国容灾**
    - **专属静态 IP 模式**：支持粘贴 `gate.isp.example:10002:<账号>:<密码>` 等格式静态住宅/ISP 节点或 `cg1://` 加密激活码，由本地隔离回环中转（`127.0.0.1:17890+`）单独供给 Claude，不改系统代理、不开虚拟网卡。
