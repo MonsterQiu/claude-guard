@@ -508,7 +508,9 @@ func (c *Controller) TestUpstreamCandidate(ctx context.Context, u core.UpstreamC
 		}
 		lastErr := tmpRelay.LastDialError()
 		switch {
-		case lastErr != nil && (strings.Contains(lastErr.Error(), "407") || strings.Contains(lastErr.Error(), "账号或密码")):
+		// Every credentials error says 账号或密码 (the 407 one too); a bare "407" would also
+		// match a port number in a network error.
+		case lastErr != nil && strings.Contains(lastErr.Error(), "账号或密码"):
 			info.Message = lastErr.Error()
 		case dialMode != core.DialDirect && chainPort == 0 && (probeCtx.Err() != nil || isDialTimeoutOrUnreachable(lastErr) || dialMode == core.DialChain):
 			info.Message = "无法直连海外上游，请先开启本地代理软件（如 Clash / v2rayN / 小火箭）供借道穿墙"
