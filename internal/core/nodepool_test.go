@@ -442,22 +442,40 @@ func serveMockSOCKS5Conn(conn net.Conn, wantUser, wantPass string, rejectAuth bo
 	_, _ = io.Copy(conn, dst)
 }
 
-func installOfflinePoolProbeHooks(t *testing.T, probeEndpointURL string) {
+// installOfflinePoolProbeHooks makes EvaluateUpstreamPool fully offline and deterministic.
+// It returns a counter of the purity probes that ran.
+//
+// The exit probe still goes through each candidate's temporary RelayServer -> mock SOCKS5/HTTP
+// upstream -> mock backend. That keeps the relay chain, the upstream auth (407 / RFC 1929
+// rejects) and the probe concurrency bound under test for real.
+//
+// The purity probe does not touch the network. The real ProbeIPPurity samples /ipwho and
+// /trace: one failed /ipwho drops a native node to "standard" purity (98 -> 84), and the
+// /trace RTT feeds the jitter term (98 -> 92). On a loaded CI runner either one can reorder
+// candidates whose composite scores are only a few points apart. Instead, purity comes from
+// the real ComputePurityScore with fixed inputs: both geo sources agree, and the RTT sample
+// matches the reported latency (jitter 0). ProbeIPPurity itself is covered by
+// TestProbeIPPurityOfflineWithMockProxy.
+func installOfflinePoolProbeHooks(t *testing.T, probeEndpointURL string) *atomic.Int32 {
 	t.Helper()
 	origExitFn := poolProbeExitFn
-	origWhoURL := purityIPWhoURL
-	origTraceURL := purityTraceURL
+	origPurityFn := poolProbePurityFn
 	t.Cleanup(func() {
 		poolProbeExitFn = origExitFn
-		purityIPWhoURL = origWhoURL
-		purityTraceURL = origTraceURL
+		poolProbePurityFn = origPurityFn
 	})
 
-	// Route real ProbeIPPurity through each temporary RelayServer -> mock SOCKS5/HTTP upstream -> mock backend!
-	purityIPWhoURL = probeEndpointURL + "/ipwho"
-	purityTraceURL = probeEndpointURL + "/trace"
+	purityCalls := new(atomic.Int32)
+	poolProbePurityFn = func(_ context.Context, port int, proto ProxyProtocol, exit ExitInfo) PurityResult {
+		purityCalls.Add(1)
+		if port <= 0 || proto != ProtoHTTP || !exit.Reachable || exit.Restricted {
+			t.Errorf("purity probe got port=%d proto=%q exit=%+v, want the live relay port and a reachable compliant exit",
+				port, proto, exit)
+		}
+		return ComputePurityScore(exit, exit.CountryCode, 0)
+	}
 
-	poolProbeExitFn = func(ctx context.Context, port int) ExitInfo {
+	probeExitOnce := func(ctx context.Context, port int) ExitInfo {
 		proxyURL, err := url.Parse(ProxyURL(port, ProtoHTTP))
 		if err != nil {
 			return ExitInfo{Reachable: false, Message: err.Error()}
@@ -494,6 +512,28 @@ func installOfflinePoolProbeHooks(t *testing.T, probeEndpointURL string) {
 		info.Protocol = ProtoHTTP
 		return info
 	}
+
+	// A dead or bad-credential upstream fails the same way on every attempt, so the retry
+	// cannot turn a broken node into a reachable one. It only absorbs a one-off loopback
+	// hiccup on a loaded runner. Retries stay inside the candidate's semaphore slot, so they
+	// do not affect the observed probe concurrency.
+	poolProbeExitFn = func(ctx context.Context, port int) ExitInfo {
+		var info ExitInfo
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				select {
+				case <-ctx.Done():
+					return info
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+			if info = probeExitOnce(ctx, port); info.Reachable {
+				return info
+			}
+		}
+		return info
+	}
+	return purityCalls
 }
 
 func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
@@ -507,6 +547,11 @@ func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
 	passUS1 := randomFixtureVal(t)
 	passUS2 := randomFixtureVal(t)
 	passBad := randomFixtureVal(t)
+
+	// Expected composite scores = (purity*70 + latency score*30 + 50) / 100 (ScorePoolCandidate).
+	// Purity comes from the deterministic hook in installOfflinePoolProbeHooks (geo sources agree,
+	// jitter 0): native residential 98, datacenter hosting 58. Latency score: <=120ms 100,
+	// <=250ms 85, <=450ms 65.
 
 	// 0: Dead closed port
 	deadPort := closedPort(t)
@@ -525,7 +570,7 @@ func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
 		exitIP:       "203.0.113.10",
 	}, &inFlight, &maxConcurrent)
 
-	// 2: SG Datacenter Hosting (HTTP) -> fast 50ms, purity 58 => composite ~71
+	// 2: SG Datacenter Hosting (HTTP) -> 50ms (latency 100), purity 58 => composite 71
 	sgPort, _ := startMockPoolNode(t, mockPoolNodeSpec{
 		proto:        UpstreamProtoHTTP,
 		authUser:     "u_sg",
@@ -539,8 +584,8 @@ func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
 		exitIP:       "198.51.100.22",
 	}, &inFlight, &maxConcurrent)
 
-	// 3: JP Native Residential (SOCKS5) -> 95ms, purity 98 => composite 99 (different country from US!)
-	// Wait: make JP slightly higher latency (130ms -> lScore 85, purity 98 => composite 94) so US#1 (99) is #1, JP (94) is #2, US#2 (88) is #3!
+	// 3: JP Native Residential (SOCKS5) -> 135ms (latency 85), purity 98 => composite 94.
+	// #2 overall, ahead of US#2 (88), but in a different country from US#1.
 	jpPort, _ := startMockPoolNode(t, mockPoolNodeSpec{
 		proto:        UpstreamProtoSOCKS5,
 		authUser:     "u_jp",
@@ -554,7 +599,7 @@ func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
 		exitIP:       "192.0.2.33",
 	}, &inFlight, &maxConcurrent)
 
-	// 4: US Native Residential #1 (SOCKS5, Sealed Bundled) -> 8ms (<=120 -> 100), purity 98 => composite 99 (#1 overall!)
+	// 4: US Native Residential #1 (SOCKS5, Sealed Bundled) -> 8ms (latency 100), purity 98 => composite 99 (#1 overall)
 	us1Port, _ := startMockPoolNode(t, mockPoolNodeSpec{
 		proto:        UpstreamProtoSOCKS5,
 		authUser:     "u_us1",
@@ -568,7 +613,7 @@ func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
 		exitIP:       "198.51.100.101",
 	}, &inFlight, &maxConcurrent)
 
-	// 5: US Native Residential #2 (HTTP) -> 310ms (<=450 -> 65), purity 98 => composite 88 (#3 overall, SAME country US as #1!)
+	// 5: US Native Residential #2 (HTTP) -> 310ms (latency 65), purity 98 => composite 88 (#3 overall, SAME country US as #1)
 	us2Port, _ := startMockPoolNode(t, mockPoolNodeSpec{
 		proto:        UpstreamProtoHTTP,
 		authUser:     "u_us2",
@@ -597,7 +642,7 @@ func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
 
 	// All mock upstream nodes forward whatever HTTP request they receive to their own backend,
 	// so any valid HTTP URL (like probeSrv.URL) works identically across all mock upstream ports.
-	installOfflinePoolProbeHooks(t, probeSrv.URL)
+	purityCalls := installOfflinePoolProbeHooks(t, probeSrv.URL)
 
 	sealedUS1, err := SealBundledUpstream(UpstreamConfig{
 		Protocol: UpstreamProtoSOCKS5,
@@ -630,10 +675,15 @@ func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
 	if maxObs := maxConcurrent.Load(); maxObs > DefaultPoolProbeConcurrency {
 		t.Fatalf("expected concurrency <= %d, observed %d concurrent probes", DefaultPoolProbeConcurrency, maxObs)
 	}
+	// Purity is probed once per reachable compliant candidate (SG, JP, US#1, US#2): never for
+	// restricted HK, and never for the dead or bad-credential nodes.
+	if got := purityCalls.Load(); got != 4 {
+		t.Fatalf("expected 4 purity probes (SG, JP, US#1, US#2), got %d", got)
+	}
 	if sel.PrimaryIndex != 4 {
 		t.Fatalf("expected US#1 (index 4) as PrimaryIndex, got %d (results=%+v)", sel.PrimaryIndex, sel.Results)
 	}
-	// Crucial check: JP (index 3, ~94分) outranks US#2 (index 5, ~88分), YET BackupIndex MUST pick US#2 (index 5)
+	// Crucial check: JP (index 3, 94) outranks US#2 (index 5, 88), YET BackupIndex MUST pick US#2 (index 5)
 	// because US#2 shares the SAME country ("US") as Primary US#1!
 	if sel.BackupIndex != 5 {
 		t.Fatalf("expected same-country US#2 (index 5) as BackupIndex instead of cross-country JP (index 3), got %d", sel.BackupIndex)
@@ -673,15 +723,17 @@ func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
 		t.Fatalf("HK candidate missing from Results")
 	}
 
-	// Verify best-first ordering of compliant candidates: 4 (US#1) -> 3 (JP) -> 5 (US#2) -> 2 (SG hosting)
-	wantOrder := []int{4, 3, 5, 2}
-	for pos, wantIdx := range wantOrder {
-		if sel.Results[pos].Index != wantIdx {
-			t.Fatalf("Results[%d].Index = %d (score=%d), want %d", pos, sel.Results[pos].Index, sel.Results[pos].CompositeScore, wantIdx)
+	// Verify best-first ordering and exact scores of compliant candidates:
+	// 4 (US#1, 99) -> 3 (JP, 94) -> 5 (US#2, 88) -> 2 (SG hosting, 71)
+	wantOrder := []struct{ index, score int }{{4, 99}, {3, 94}, {5, 88}, {2, 71}}
+	for pos, want := range wantOrder {
+		if got := sel.Results[pos]; got.Index != want.index || got.CompositeScore != want.score {
+			t.Fatalf("Results[%d] = index %d score %d (%s), want index %d score %d",
+				pos, got.Index, got.CompositeScore, got.Purity.Summary, want.index, want.score)
 		}
 	}
 
-	// Case 2: Sticky Primary Hysteresis — current is US#2 (score ~88) vs best US#1 (score ~99), delta ~11 < 18 -> DO NOT SWITCH!
+	// Case 2: Sticky Primary Hysteresis — current is US#2 (88) vs best US#1 (99), delta 11 < 18 -> DO NOT SWITCH
 	currUS2 := candidates[5]
 	selSticky, err := EvaluateUpstreamPool(context.Background(), candidates, &currUS2, nil)
 	if err != nil {
@@ -695,7 +747,7 @@ func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
 		t.Fatalf("expected same-country US#1 (index 4) as backup when US#2 is sticky primary, got %d", selSticky.BackupIndex)
 	}
 
-	// Case 3: Large quality gap (>=18) — current is SG Hosting (score ~71) vs US#1 (score ~99), delta ~28 >= 18 -> SWITCH!
+	// Case 3: Large quality gap (>=18) — current is SG Hosting (71) vs US#1 (99), delta 28 >= 18 -> SWITCH
 	currSG := candidates[2]
 	selSwitch, err := EvaluateUpstreamPool(context.Background(), candidates, &currSG, nil)
 	if err != nil {
@@ -706,7 +758,8 @@ func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
 			selSwitch.Switched, selSwitch.PrimaryIndex, selSwitch.BackupIndex)
 	}
 
-	// Case 4: Cross-country backup fallback when no same-country peer exists (only US#1 + JP + HK)
+	// Case 4: Cross-country backup fallback when no same-country peer exists (only HK + JP + US#1):
+	// US#1 (99) is primary, JP (94) the backup, restricted HK (0) never.
 	crossPool := []UpstreamConfig{candidates[1], candidates[3], candidates[4]}
 	selCross, err := EvaluateUpstreamPool(context.Background(), crossPool, nil, nil)
 	if err != nil {
