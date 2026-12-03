@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 // thawCounter is an Adapter that counts thaws; any other call panics.
@@ -44,7 +44,7 @@ func (m *mockWatchdogAdapter) ThawClaudeDesktop() bool            { m.thaws++; r
 // does with Claude Desktop frozen by its predecessor: thaw it when protection
 // is off, and take the freeze over (no blind thaw) when it is on.
 func TestRecoverFreezeLeftByACrash(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	t.Setenv("FURCI_HOME", t.TempDir())
 
 	// No freeze on record: nothing happens.
 	a := &thawCounter{}
@@ -89,8 +89,8 @@ func listenLoopback(t *testing.T) int {
 }
 
 func TestWatchdogExitDebounceAndRestrictedImmediateFreeze(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	port := listenLoopback(t)
 	cfg := core.DefaultConfig()
@@ -232,8 +232,8 @@ func TestWatchdogExitDebounceAndRestrictedImmediateFreeze(t *testing.T) {
 }
 
 func TestRefreshStatusTransientSpikeSmoothing(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	port := listenLoopback(t)
 	cfg := core.DefaultConfig()

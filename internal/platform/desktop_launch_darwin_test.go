@@ -16,8 +16,8 @@ import (
 )
 
 func TestDarwinLaunchClaudeDesktopSafeFocusesExistingAndVerifiesFreshLaunch(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	const appPath = "/Applications/Claude.app"
 
@@ -152,8 +152,8 @@ func TestDarwinLaunchClaudeDesktopSafeFocusesExistingAndVerifiesFreshLaunch(t *t
 }
 
 func TestRealDarwinAppBundleOpenAndFocusIsolation(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	tmp := t.TempDir()
 	srcFile := filepath.Join(tmp, "fakeapp.go")
@@ -198,7 +198,7 @@ func main() {
 	plist := `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>com.claudeguard.launchprobe.test</string>
+  <key>CFBundleIdentifier</key><string>com.furci.launchprobe.test</string>
   <key>CFBundleExecutable</key><string>CGLaunchProbe</string>
   <key>CFBundleName</key><string>CGLaunchProbe</string>
   <key>CFBundlePackageType</key><string>APPL</string>

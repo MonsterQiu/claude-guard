@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 // noSystemProxy is an Adapter with no OS proxy; any other call panics.
@@ -37,7 +37,7 @@ func nonce(t *testing.T) string {
 // open connections survive), keeps the dial mode the user chose, and that
 // only a new node restarts the relay.
 func TestSubscriptionRenewalKeepsTheRelay(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	t.Setenv("FURCI_HOME", t.TempDir())
 
 	node := core.UpstreamConfig{
 		Protocol: core.UpstreamProtoHTTP, Host: "gate.isp.example", Port: 10002,
@@ -122,7 +122,7 @@ func TestSubscriptionRenewalKeepsTheRelay(t *testing.T) {
 // TestUpkeepNotifiesExpiryOncePerDay checks the expiry reminder: once a day
 // while the node expires within days, and never on the local proxy channel.
 func TestUpkeepNotifiesExpiryOncePerDay(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	t.Setenv("FURCI_HOME", t.TempDir())
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.Local)
 
 	cfg := core.DefaultConfig()
@@ -178,8 +178,8 @@ func TestSubscriptionRefreshDue(t *testing.T) {
 
 func TestBundledPoolSealingInTokenAndPreset(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", home)
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", home)
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	u1 := "u1-" + nonce(t)
 	p1 := "p1-" + nonce(t)
@@ -253,9 +253,9 @@ func TestBundledPoolSealingInTokenAndPreset(t *testing.T) {
 
 	// Verify PresetBundle roundtrip also seals pool + preserves update settings.
 	home2 := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", home2)
+	t.Setenv("FURCI_HOME", home2)
 	exeDir := t.TempDir()
-	fakeExe := filepath.Join(exeDir, "claude-guard")
+	fakeExe := filepath.Join(exeDir, "furci")
 	if err := os.WriteFile(fakeExe, []byte("bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +277,7 @@ func TestBundledPoolSealingInTokenAndPreset(t *testing.T) {
 		ChannelMode:     core.ChannelUpstream,
 		Upstream:        sealedPri,
 		UpstreamPool:    sealedPool,
-		UpdateURL:       "https://updates.claude-guard.example/latest.json",
+		UpdateURL:       "https://updates.furci.example/latest.json",
 		UpdatePublicKey: pubKey,
 		AllowClaudeOnly: true,
 	}
@@ -306,15 +306,15 @@ func TestBundledPoolSealingInTokenAndPreset(t *testing.T) {
 		}
 	}
 	loaded2 := core.LoadConfig()
-	if len(loaded2.UpstreamPool) != 3 || loaded2.UpdateURL != "https://updates.claude-guard.example/latest.json" || loaded2.UpdatePublicKey != pubKey {
+	if len(loaded2.UpstreamPool) != 3 || loaded2.UpdateURL != "https://updates.furci.example/latest.json" || loaded2.UpdatePublicKey != pubKey {
 		t.Fatalf("unexpected preset config: pool=%d url=%q pub=%q", len(loaded2.UpstreamPool), loaded2.UpdateURL, loaded2.UpdatePublicKey)
 	}
 }
 
 func TestControllerCheckAndApplyAppUpdate(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", home)
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", home)
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	pubKey, privKey, err := core.GenerateUpdateKeypair()
 	if err != nil {
@@ -322,13 +322,13 @@ func TestControllerCheckAndApplyAppUpdate(t *testing.T) {
 	}
 
 	distDir := t.TempDir()
-	zipPath := filepath.Join(distDir, "ClaudeGuard-macOS-Universal.zip")
+	zipPath := filepath.Join(distDir, "Furci-macOS-Universal.zip")
 	zf, err := os.Create(zipPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	zw := zip.NewWriter(zf)
-	w, err := zw.Create("Claude Guard.app/Contents/MacOS/claude-guard")
+	w, err := zw.Create("Furci.app/Contents/MacOS/furci")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,13 +336,13 @@ func TestControllerCheckAndApplyAppUpdate(t *testing.T) {
 	_ = zw.Close()
 	_ = zf.Close()
 
-	winZipPath := filepath.Join(distDir, "ClaudeGuard-Windows-x64.zip")
+	winZipPath := filepath.Join(distDir, "Furci-Windows-x64.zip")
 	wzf, err := os.Create(winZipPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wzw := zip.NewWriter(wzf)
-	ww, err := wzw.Create("ClaudeGuard.exe")
+	ww, err := wzw.Create("Furci.exe")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,9 +355,9 @@ func TestControllerCheckAndApplyAppUpdate(t *testing.T) {
 		switch r.URL.Path {
 		case "/latest.json":
 			http.ServeFile(rw, r, filepath.Join(distDir, "latest.json"))
-		case "/ClaudeGuard-macOS-Universal.zip":
+		case "/Furci-macOS-Universal.zip":
 			http.ServeFile(rw, r, zipPath)
-		case "/ClaudeGuard-Windows-x64.zip":
+		case "/Furci-Windows-x64.zip":
 			http.ServeFile(rw, r, winZipPath)
 		default:
 			http.NotFound(rw, r)
@@ -373,7 +373,7 @@ func TestControllerCheckAndApplyAppUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fakeDevExe := filepath.Join(t.TempDir(), "claude-guard-dev")
+	fakeDevExe := filepath.Join(t.TempDir(), "furci-dev")
 	if err := os.WriteFile(fakeDevExe, []byte("dev"), 0o755); err != nil {
 		t.Fatal(err)
 	}

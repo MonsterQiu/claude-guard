@@ -17,11 +17,11 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 func TestBuildWFPScheduledTaskXMLStructureAndEscaping(t *testing.T) {
-	exePath := `c:/Program Files/R&D Apps/Claude Guard/./claude-guard.exe`
+	exePath := `c:/Program Files/R&D Apps/Furci/./furci.exe`
 	user := `CORP\alice&bob`
 
 	doc, err := BuildWFPScheduledTaskXML(exePath, user)
@@ -151,7 +151,7 @@ func TestBuildWFPScheduledTaskXMLStructureAndEscaping(t *testing.T) {
 		!parsed.Settings.Hidden {
 		t.Fatalf("unexpected Settings: %+v", parsed.Settings)
 	}
-	wantCmd := `"C:\Program Files\R&D Apps\Claude Guard\claude-guard.exe"`
+	wantCmd := `"C:\Program Files\R&D Apps\Furci\furci.exe"`
 	if parsed.Actions.Exec.Command != wantCmd || parsed.Actions.Exec.Arguments != "__wfp-daemon" {
 		t.Fatalf("Exec = (%q, %q), want (%q, %q)", parsed.Actions.Exec.Command, parsed.Actions.Exec.Arguments, wantCmd, "__wfp-daemon")
 	}
@@ -164,14 +164,14 @@ func TestBuildWFPScheduledTaskXMLRejectsUnsafeInputs(t *testing.T) {
 		user string
 	}{
 		{"empty_exe", "", "S-1-5-21-1000-1001"},
-		{"relative_exe", `claude-guard.exe`, "S-1-5-21-1000-1001"},
-		{"unc_path", `\\192.0.2.10\share\claude-guard.exe`, "S-1-5-21-1000-1001"},
+		{"relative_exe", `furci.exe`, "S-1-5-21-1000-1001"},
+		{"unc_path", `\\192.0.2.10\share\furci.exe`, "S-1-5-21-1000-1001"},
 		{"root_escape", `C:\App\..\..\evil.exe`, "S-1-5-21-1000-1001"},
-		{"script_cmd", `C:\Program Files\Claude Guard\claude.cmd`, "S-1-5-21-1000-1001"},
-		{"embedded_quote", `C:\Program Files\"evil\claude-guard.exe`, "S-1-5-21-1000-1001"},
-		{"nul_in_exe", "C:\\Claude\x00Guard\\claude-guard.exe", "S-1-5-21-1000-1001"},
-		{"empty_user", `C:\Program Files\Claude Guard\claude-guard.exe`, "   "},
-		{"newline_in_user", `C:\Program Files\Claude Guard\claude-guard.exe`, "CORP\\user\nadmin"},
+		{"script_cmd", `C:\Program Files\Furci\claude.cmd`, "S-1-5-21-1000-1001"},
+		{"embedded_quote", `C:\Program Files\"evil\furci.exe`, "S-1-5-21-1000-1001"},
+		{"nul_in_exe", "C:\\Claude\x00Guard\\furci.exe", "S-1-5-21-1000-1001"},
+		{"empty_user", `C:\Program Files\Furci\furci.exe`, "   "},
+		{"newline_in_user", `C:\Program Files\Furci\furci.exe`, "CORP\\user\nadmin"},
 	}
 	for _, tc := range badCases {
 		if got, err := BuildWFPScheduledTaskXML(tc.exe, tc.user); err == nil {
@@ -181,7 +181,7 @@ func TestBuildWFPScheduledTaskXMLRejectsUnsafeInputs(t *testing.T) {
 }
 
 func TestEncodeTaskXMLUTF16LEAndSchtasksArgs(t *testing.T) {
-	doc, err := BuildWFPScheduledTaskXML(`C:\Program Files\Claude Guard\claude-guard.exe`, `S-1-5-21-3623811015-3361044348-30300820-1013`)
+	doc, err := BuildWFPScheduledTaskXML(`C:\Program Files\Furci\furci.exe`, `S-1-5-21-3623811015-3361044348-30300820-1013`)
 	if err != nil {
 		t.Fatalf("BuildWFPScheduledTaskXML: %v", err)
 	}
@@ -198,24 +198,24 @@ func TestEncodeTaskXMLUTF16LEAndSchtasksArgs(t *testing.T) {
 		t.Fatalf("UTF-16LE decoded mismatch:\ngot:\n%s\nwant:\n%s", decoded, doc)
 	}
 
-	if WFPTaskName != "ClaudeGuardWFPHelper" {
-		t.Fatalf("WFPTaskName = %q, want ClaudeGuardWFPHelper", WFPTaskName)
+	if WFPTaskName != "FurciWFPHelper" {
+		t.Fatalf("WFPTaskName = %q, want FurciWFPHelper", WFPTaskName)
 	}
-	if got := schtasksCreateArgs(`C:\Temp\task.xml`); !reflect.DeepEqual(got, []string{"/Create", "/TN", "ClaudeGuardWFPHelper", "/XML", `C:\Temp\task.xml`, "/F"}) {
+	if got := schtasksCreateArgs(`C:\Temp\task.xml`); !reflect.DeepEqual(got, []string{"/Create", "/TN", "FurciWFPHelper", "/XML", `C:\Temp\task.xml`, "/F"}) {
 		t.Fatalf("unexpected schtasksCreateArgs: %v", got)
 	}
-	if got := schtasksDeleteArgs(); !reflect.DeepEqual(got, []string{"/Delete", "/TN", "ClaudeGuardWFPHelper", "/F"}) {
+	if got := schtasksDeleteArgs(); !reflect.DeepEqual(got, []string{"/Delete", "/TN", "FurciWFPHelper", "/F"}) {
 		t.Fatalf("unexpected schtasksDeleteArgs: %v", got)
 	}
-	if got := schtasksQueryArgs(); !reflect.DeepEqual(got, []string{"/Query", "/TN", "ClaudeGuardWFPHelper"}) {
+	if got := schtasksQueryArgs(); !reflect.DeepEqual(got, []string{"/Query", "/TN", "FurciWFPHelper"}) {
 		t.Fatalf("unexpected schtasksQueryArgs: %v", got)
 	}
 }
 
 func TestWFPDesiredStateValidationAndMissingHomeSafety(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing-home")
-	t.Setenv("CLAUDE_GUARD_HOME", missing)
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", missing)
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	if err := SaveWFPDesiredState(WFPDesiredState{Enabled: true, ClaudePaths: []string{`C:\Claude\Claude.exe`}}); err != nil {
 		t.Fatalf("SaveWFPDesiredState on missing dir: %v", err)
@@ -225,7 +225,7 @@ func TestWFPDesiredStateValidationAndMissingHomeSafety(t *testing.T) {
 	}
 
 	tmp := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", tmp)
+	t.Setenv("FURCI_HOME", tmp)
 
 	rawPaths := []string{
 		`c:/Users/alice/AppData/Local/AnthropicClaude/app-1.0.0/Claude.exe`,
@@ -278,8 +278,8 @@ func (a *fastCLITestAdapter) ExecProtectedClaudeCLI(_ string, _ []string, proxyP
 
 func TestFastTerminalLaunchPreflightAndInvalidationHooks(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", tmp)
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", tmp)
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -318,7 +318,7 @@ func TestFastTerminalLaunchPreflightAndInvalidationHooks(t *testing.T) {
 	adp := &fastCLITestAdapter{sysPort: port}
 	ctrl := &Controller{
 		adapter:       adp,
-		selfExe:       "/tmp/fake-claude-guard",
+		selfExe:       "/tmp/fake-furci",
 		profileRelays: make(map[string]*core.RelayServer),
 	}
 

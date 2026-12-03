@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 // Adapter abstracts OS-specific anti-leak enforcement across macOS and Windows.
@@ -634,7 +634,7 @@ func (c *Controller) IsKernelAutoTaskInstalled() bool {
 	return c.adapter.IsKernelAutoTaskInstalled()
 }
 
-// SetKernelAutoTask registers or removes the Windows logon scheduled task ("ClaudeGuardWFPHelper")
+// SetKernelAutoTask registers or removes the Windows logon scheduled task ("FurciWFPHelper")
 // that holds dynamic WFP filters without repeated UAC prompts across reboots.
 func (c *Controller) SetKernelAutoTask(enabled bool) error {
 	cfg := core.LoadConfig()
@@ -781,7 +781,7 @@ func (c *Controller) SelectBestFromPool(ctx context.Context) (core.PoolSelection
 }
 
 func (c *Controller) UninstallAll() error {
-	c.stopUpdateLoop() // its downloads would recreate ~/.claude-guard
+	c.stopUpdateLoop() // its downloads would recreate ~/.furci
 	c.mu.Lock()
 	c.upd = updateStatus{}
 	c.mu.Unlock()
@@ -1377,7 +1377,7 @@ func (c *Controller) OpenClaudeDesktop(ctx context.Context) error {
 func (c *Controller) RunCLIShim(args []string) int {
 	realClaude := c.adapter.FindRealClaudeCLI(core.BinDir())
 	if realClaude == "" {
-		fmt.Fprintln(os.Stderr, "⛔ [Claude Guard] 未在系统中找到已安装的 claude (Claude Code) 命令。")
+		fmt.Fprintln(os.Stderr, "⛔ [Furci] 未在系统中找到已安装的 claude (Claude Code) 命令。")
 		return 127
 	}
 	return c.runProtectedBinary(realClaude, args, true)
@@ -1385,7 +1385,7 @@ func (c *Controller) RunCLIShim(args []string) int {
 
 func (c *Controller) RunIDEWrapper(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "⛔ [Claude Guard] IDE wrapper missing target executable.")
+		fmt.Fprintln(os.Stderr, "⛔ [Furci] IDE wrapper missing target executable.")
 		return 127
 	}
 	return c.runProtectedBinary(args[0], args[1:], false)
@@ -1430,10 +1430,10 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 		core.AppendEvent("block", "拦截 Claude Code 裸连启动", "未检测到运行中的本地代理或专属 IP 通道")
 		fmt.Fprintln(os.Stderr, "")
 		if cfg.ChannelMode == core.ChannelUpstream {
-			fmt.Fprintln(os.Stderr, "⛔ [Claude Guard 防直连拦截] 尚未配置可用的专属静态 IP！")
-			fmt.Fprintln(os.Stderr, "   请先在 Claude Guard 面板中粘贴添加专属 IP，或切换回「本地代理」模式。")
+			fmt.Fprintln(os.Stderr, "⛔ [Furci 防直连拦截] 尚未配置可用的专属静态 IP！")
+			fmt.Fprintln(os.Stderr, "   请先在 Furci 面板中粘贴添加专属 IP，或切换回「本地代理」模式。")
 		} else {
-			fmt.Fprintln(os.Stderr, "⛔ [Claude Guard 防直连拦截] 未检测到运行中的代理软件！")
+			fmt.Fprintln(os.Stderr, "⛔ [Furci 防直连拦截] 未检测到运行中的代理软件！")
 			fmt.Fprintln(os.Stderr, "   当前本地代理端口未开启，已阻止启动 Claude Code 以防暴露国内真实 IP。")
 			fmt.Fprintln(os.Stderr, "   👉 请先打开代理软件（小火箭 / Clash / Surge / v2rayN 等）连稳节点后再试。")
 		}
@@ -1458,21 +1458,21 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 	if !exitInfo.Reachable {
 		core.ClearVerifiedExit()
 		core.AppendEvent("block", "拦截 Claude Code 启动", exitInfo.Message)
-		fmt.Fprintf(os.Stderr, "\n⛔ [Claude Guard 防直连拦截] %s (127.0.0.1:%d)\n   已阻止启动 Claude Code，请检查专属 IP 或代理节点状态后再试。\n\n", exitInfo.Message, port)
+		fmt.Fprintf(os.Stderr, "\n⛔ [Furci 防直连拦截] %s (127.0.0.1:%d)\n   已阻止启动 Claude Code，请检查专属 IP 或代理节点状态后再试。\n\n", exitInfo.Message, port)
 		return 78
 	}
 
 	if cfg.BlockRestrictedRegions && exitInfo.Restricted {
 		core.ClearVerifiedExit()
 		core.AppendEvent("block", "地域红线拦截 Claude Code", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.DisplayIP()))
-		fmt.Fprintf(os.Stderr, "\n⛔ [Claude Guard 地域红线拦截] %s (%s)\n   Anthropic 严禁从中国大陆/香港/澳门等受限地区访问，请切换至美/日/新等支持地区节点！\n\n", exitInfo.Message, exitInfo.DisplayIP())
+		fmt.Fprintf(os.Stderr, "\n⛔ [Furci 地域红线拦截] %s (%s)\n   Anthropic 严禁从中国大陆/香港/澳门等受限地区访问，请切换至美/日/新等支持地区节点！\n\n", exitInfo.Message, exitInfo.DisplayIP())
 		return 78
 	}
 
 	if cfg.ChannelMode == core.ChannelLocal && !exitInfo.Protocol.SupportsHTTP() {
 		core.ClearVerifiedExit()
 		core.AppendEvent("block", "拦截纯 SOCKS5 端口 CLI 启动", fmt.Sprintf("127.0.0.1:%d 仅支持 SOCKS5", port))
-		fmt.Fprintf(os.Stderr, "\n⛔ [Claude Guard 防直连拦截] 本地端口 127.0.0.1:%d 只支持 SOCKS5，Claude Code 需要 HTTP 代理。\n   请在代理软件中改用 mixed / HTTP 端口，或在 Claude Guard「网络」页配置专属静态 IP。\n\n", port)
+		fmt.Fprintf(os.Stderr, "\n⛔ [Furci 防直连拦截] 本地端口 127.0.0.1:%d 只支持 SOCKS5，Claude Code 需要 HTTP 代理。\n   请在代理软件中改用 mixed / HTTP 端口，或在 Furci「网络」页配置专属静态 IP。\n\n", port)
 		return 78
 	}
 
@@ -1490,7 +1490,7 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 		if cfg.ChannelMode == core.ChannelUpstream {
 			modeTag = "专属IP"
 		}
-		fmt.Fprintf(os.Stderr, "🛡️ [Claude Guard] 防直连已锁定(%s) · 出口 %s (%s) · 时区 %s · 通道 http://127.0.0.1:%d\n", modeTag, exitInfo.CountryCode, exitInfo.DisplayIP(), tzHint, port)
+		fmt.Fprintf(os.Stderr, "🛡️ [Furci] 防直连已锁定(%s) · 出口 %s (%s) · 时区 %s · 通道 http://127.0.0.1:%d\n", modeTag, exitInfo.CountryCode, exitInfo.DisplayIP(), tzHint, port)
 	}
 	return c.adapter.ExecProtectedClaudeCLI(targetBin, args, port, effectiveTZ, cfg.LocaleAlign, keepAliveRelay)
 }

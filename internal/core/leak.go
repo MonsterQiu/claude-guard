@@ -23,7 +23,7 @@ const (
 	LeakOpen
 )
 
-// Exit codes of the in-sandbox probe (`claude-guard __leakprobe [-6]`).
+// Exit codes of the in-sandbox probe (`furci __leakprobe [-6]`).
 const (
 	LeakProbeConnected  = 0
 	LeakProbeDenied     = 10

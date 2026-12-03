@@ -54,7 +54,7 @@ var claudeEcosystemDomains = []string{
 }
 
 // IsClaudeEcosystemHost reports whether host (with or without :port) belongs to Claude's
-// required login/API/payment/MCP/telemetry ecosystem or Claude Guard's exit probe hosts.
+// required login/API/payment/MCP/telemetry ecosystem or Furci's exit probe hosts.
 func IsClaudeEcosystemHost(host string) bool {
 	h := strings.TrimSpace(host)
 	if h == "" {
@@ -91,12 +91,12 @@ func IsClaudeEcosystemHost(host string) bool {
 	return false
 }
 
-// TrafficPath returns the path to ~/.claude-guard/traffic.json.
+// TrafficPath returns the path to ~/.furci/traffic.json.
 func TrafficPath() string {
 	return filepath.Join(HomeDir(), "traffic.json")
 }
 
-// TrafficStats tracks daily and cumulative bytes relayed through Claude Guard's upstream channel.
+// TrafficStats tracks daily and cumulative bytes relayed through Furci's upstream channel.
 type TrafficStats struct {
 	Date        string `json:"date"`
 	TodayBytes  int64  `json:"todayBytes"`
@@ -207,7 +207,7 @@ func (m *TrafficMeter) viewLocked() TrafficStats {
 
 // writeTrafficFile saves stats to path atomically, and reports whether it did.
 func writeTrafficFile(path string, stats TrafficStats) bool {
-	// Never recreate HomeDir() if missing (e.g. after "还原并卸载" deleted ~/.claude-guard)
+	// Never recreate HomeDir() if missing (e.g. after "还原并卸载" deleted ~/.furci)
 	dir := filepath.Dir(path)
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		return false

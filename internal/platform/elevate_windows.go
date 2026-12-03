@@ -16,16 +16,16 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 // The WFP kernel filters need administrator rights, which the guard usually
 // runs without. Rather than run the whole guard elevated, which would start
 // Claude Desktop elevated too, the guard supports two safe elevated helper modes:
 //   1. "__wfp-hold": single-session elevated helper tied to the current guard PID.
-//   2. "__wfp-daemon": Windows Logon Scheduled Task ("ClaudeGuardWFPHelper") running
+//   2. "__wfp-daemon": Windows Logon Scheduled Task ("FurciWFPHelper") running
 //      silently in the user's interactive session with HighestAvailable privileges,
-//      watching ~/.claude-guard/config.json + Local\ClaudeGuardWFPDesired to mount
+//      watching ~/.furci/config.json + Local\FurciWFPDesired to mount
 //      dynamic WFP filters whenever Enabled == true and drop them immediately when
 //      Enabled == false or uninstalled — eliminating repeated UAC prompts across reboots.
 
@@ -41,9 +41,9 @@ const (
 	errorCancelled        = syscall.Errno(1223) // the user declined UAC
 
 	// Named kernel objects in the interactive user's session namespace ("Local\").
-	WFPDesiredEventName = `Local\ClaudeGuardWFPDesired`
-	WFPActiveEventName  = `Local\ClaudeGuardWFPActive`
-	wfpDaemonMutexName  = `Local\ClaudeGuardWFPDaemonMutex`
+	WFPDesiredEventName = `Local\FurciWFPDesired`
+	WFPActiveEventName  = `Local\FurciWFPActive`
+	wfpDaemonMutexName  = `Local\FurciWFPDaemonMutex`
 
 	// SDDL allowing Interactive Users (medium integrity) to signal WFPDesiredEventName,
 	// while keeping WFPActiveEventName read-only (SYNCHRONIZE) to unelevated processes.
@@ -73,7 +73,7 @@ type shellExecuteInfo struct {
 }
 
 func helperStopEventName(guardPID int) string {
-	return fmt.Sprintf(`Local\ClaudeGuard-WFP-Stop-%d`, guardPID)
+	return fmt.Sprintf(`Local\Furci-WFP-Stop-%d`, guardPID)
 }
 
 func isLocalDrivePath(p string) bool {
@@ -253,9 +253,9 @@ func (w *windowsAdapter) invalidateTaskCache() {
 }
 
 // IsKernelAutoTaskInstalled reports whether the Windows logon scheduled task
-// ("ClaudeGuardWFPHelper") is registered.
+// ("FurciWFPHelper") is registered.
 func (w *windowsAdapter) IsKernelAutoTaskInstalled() bool {
-	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return core.LoadConfig().KernelAutoTask
 	}
 	w.taskMu.Lock()
@@ -332,10 +332,10 @@ func runElevatedOneShot(exePath string, args []string, timeout time.Duration) er
 	return nil
 }
 
-// SetKernelAutoTask installs or removes the Windows logon scheduled task ("ClaudeGuardWFPHelper").
+// SetKernelAutoTask installs or removes the Windows logon scheduled task ("FurciWFPHelper").
 func (w *windowsAdapter) SetKernelAutoTask(enabled bool) error {
 	defer w.invalidateTaskCache()
-	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return nil
 	}
 
@@ -573,7 +573,7 @@ func RunWFPHolder(args []string) int {
 	}
 	defer windows.CloseHandle(stop)
 
-	if installUser != "" && os.Getenv("CLAUDE_GUARD_SKIP_RC") != "1" {
+	if installUser != "" && os.Getenv("FURCI_SKIP_RC") != "1" {
 		if selfExe := resolveWindowsSelfExe(""); selfExe != "" {
 			_ = installWFPScheduledTask(selfExe, installUser)
 		}
@@ -694,7 +694,7 @@ func RunWFPDaemon(args []string) int {
 		if homeExists {
 			sawHomeDir = true
 		} else if sawHomeDir {
-			// ~/.claude-guard was removed by UninstallAll(): drop WFP filters, delete logon task, and exit.
+			// ~/.furci was removed by UninstallAll(): drop WFP filters, delete logon task, and exit.
 			dropFilters()
 			_ = deleteWFPScheduledTask()
 			return 0

@@ -155,7 +155,7 @@ func IsLocalPortOpen(port int, timeout time.Duration) bool {
 	return true
 }
 
-// DetectProxyPort finds the active local proxy port (excluding Claude Guard's own relay port range)
+// DetectProxyPort finds the active local proxy port (excluding Furci's own relay port range)
 // using user settings, OS proxy config, and common ports. Candidates are dialed concurrently so
 // an offline machine answers in one dial timeout (~300ms) instead of N serial timeouts.
 func DetectProxyPort(cfg Config, sysPortFn func() int) (int, bool) {

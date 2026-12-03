@@ -38,12 +38,12 @@ const (
 	// MaxUpdateAssetBytes caps update archive/binary downloads at 512 MiB.
 	MaxUpdateAssetBytes = 512 << 20
 
-	updateAssetSigDomain    = "claude-guard-update-asset:v1"
-	updateManifestSigDomain = "claude-guard-update-manifest:v1"
+	updateAssetSigDomain    = "furci-update-asset:v1"
+	updateManifestSigDomain = "furci-update-manifest:v1"
 
-	EnvUpdateURL     = "CLAUDE_GUARD_UPDATE_URL"
-	EnvUpdatePubKey  = "CLAUDE_GUARD_UPDATE_PUBKEY"
-	EnvUpdatePrivKey = "CLAUDE_GUARD_UPDATE_PRIVKEY"
+	EnvUpdateURL     = "FURCI_UPDATE_URL"
+	EnvUpdatePubKey  = "FURCI_UPDATE_PUBKEY"
+	EnvUpdatePrivKey = "FURCI_UPDATE_PRIVKEY"
 )
 
 // BuiltinUpdateURL and BuiltinUpdatePublicKey can be injected at release build time via -ldflags -X.
@@ -57,7 +57,7 @@ var (
 // Canonical Signature Format (UpdateAsset.Signature):
 //
 //	Standard Base64 (RFC 4648, matching mygo's Ed25519 key/signature encoding) over:
-//	  "claude-guard-update-asset:v1\n<normalized_version>\n<platform>\n<lower_sha256>\n<size_decimal>\n<url>"
+//	  "furci-update-asset:v1\n<normalized_version>\n<platform>\n<lower_sha256>\n<size_decimal>\n<url>"
 type UpdateAsset struct {
 	URL       string `json:"url"`
 	SHA256    string `json:"sha256"`
@@ -71,7 +71,7 @@ type UpdateAsset struct {
 // Canonical Signature Format (UpdateManifest.Signature):
 //
 //	Standard Base64 (RFC 4648) Ed25519 signature over:
-//	  "claude-guard-update-manifest:v1\n"
+//	  "furci-update-manifest:v1\n"
 //	  "version=<normalized_version>\n"
 //	  "publishedAt=<trimmed_rfc3339>\n"
 //	  "notes_sha256=<sha256_hex_of_notes>\n"
@@ -608,11 +608,11 @@ func discoverDistPlatformFiles(distDir string) (map[string]string, error) {
 
 	// 1. macOS Universal (.zip preferred for seamless .app bundle extraction, fallback to .tar.gz / .dmg)
 	if u := pickFirst(
-		"ClaudeGuard-macOS-Universal.zip",
-		"ClaudeGuard-darwin-universal.zip",
-		"ClaudeGuard-macOS-Universal.tar.gz",
-		"ClaudeGuard-darwin-universal.tar.gz",
-		"ClaudeGuard-macOS-Universal.dmg",
+		"Furci-macOS-Universal.zip",
+		"Furci-darwin-universal.zip",
+		"Furci-macOS-Universal.tar.gz",
+		"Furci-darwin-universal.tar.gz",
+		"Furci-macOS-Universal.dmg",
 	); u != "" {
 		out["darwin/universal"] = u
 	}
@@ -620,45 +620,45 @@ func discoverDistPlatformFiles(distDir string) (map[string]string, error) {
 	// 2. macOS arm64 & amd64 (prefer packaged archives; if Universal archive exists, map arm64/amd64 to it
 	// rather than unarchived intermediate Mach-O binaries that aren't uploaded to release buckets)
 	if arm := pickFirst(
-		"ClaudeGuard-macOS-arm64.zip",
-		"ClaudeGuard-darwin-arm64.zip",
-		"ClaudeGuard-darwin-arm64.tar.gz",
-		"claude-guard-darwin-arm64.zip",
-		"claude-guard-darwin-arm64.tar.gz",
-		"ClaudeGuard-macOS-arm64.dmg",
+		"Furci-macOS-arm64.zip",
+		"Furci-darwin-arm64.zip",
+		"Furci-darwin-arm64.tar.gz",
+		"furci-darwin-arm64.zip",
+		"furci-darwin-arm64.tar.gz",
+		"Furci-macOS-arm64.dmg",
 	); arm != "" {
 		out["darwin/arm64"] = arm
 	} else if u, ok := out["darwin/universal"]; ok {
 		out["darwin/arm64"] = u
-	} else if bare := pickFirst("claude-guard-darwin-arm64"); bare != "" {
+	} else if bare := pickFirst("furci-darwin-arm64"); bare != "" {
 		out["darwin/arm64"] = bare
 	}
 
 	if amd := pickFirst(
-		"ClaudeGuard-macOS-amd64.zip",
-		"ClaudeGuard-macOS-x64.zip",
-		"ClaudeGuard-darwin-amd64.zip",
-		"ClaudeGuard-darwin-amd64.tar.gz",
-		"claude-guard-darwin-amd64.zip",
-		"claude-guard-darwin-amd64.tar.gz",
-		"ClaudeGuard-macOS-amd64.dmg",
+		"Furci-macOS-amd64.zip",
+		"Furci-macOS-x64.zip",
+		"Furci-darwin-amd64.zip",
+		"Furci-darwin-amd64.tar.gz",
+		"furci-darwin-amd64.zip",
+		"furci-darwin-amd64.tar.gz",
+		"Furci-macOS-amd64.dmg",
 	); amd != "" {
 		out["darwin/amd64"] = amd
 	} else if u, ok := out["darwin/universal"]; ok {
 		out["darwin/amd64"] = u
-	} else if bare := pickFirst("claude-guard-darwin-amd64"); bare != "" {
+	} else if bare := pickFirst("furci-darwin-amd64"); bare != "" {
 		out["darwin/amd64"] = bare
 	}
 
 	// 3. Windows amd64 (.zip preferred, fallback to standalone .exe)
 	if win := pickFirst(
-		"ClaudeGuard-Windows-x64.zip",
-		"ClaudeGuard-windows-amd64.zip",
-		"ClaudeGuard-windows-amd64.tar.gz",
-		"claude-guard-windows-amd64.zip",
-		"ClaudeGuard-windows-amd64.exe",
-		"ClaudeGuard.exe",
-		"claude-guard.exe",
+		"Furci-Windows-x64.zip",
+		"Furci-windows-amd64.zip",
+		"Furci-windows-amd64.tar.gz",
+		"furci-windows-amd64.zip",
+		"Furci-windows-amd64.exe",
+		"Furci.exe",
+		"furci.exe",
 	); win != "" {
 		out["windows/amd64"] = win
 	}
@@ -818,7 +818,7 @@ func NormalizeManifestURL(rawURL string) string {
 }
 
 // ResolveEffectiveUpdateSettings resolves the active manifest URL and Ed25519 public key using
-// environment overrides (CLAUDE_GUARD_UPDATE_URL / CLAUDE_GUARD_UPDATE_PUBKEY), persisted config,
+// environment overrides (FURCI_UPDATE_URL / FURCI_UPDATE_PUBKEY), persisted config,
 // and build-time defaults.
 //
 // The URL may come from the config, so a mirror can serve the same signed releases. The key may
@@ -1127,7 +1127,7 @@ func doSingleUpdateGet(ctx context.Context, rawURL string, via func(*http.Transp
 		return nil, err
 	}
 	// ASCII-only User-Agent avoids CDN 400 errors on non-ASCII bytes (same safeguard as mygo-updater).
-	req.Header.Set("User-Agent", "ClaudeGuard-Updater/"+NormalizeSemver(Version))
+	req.Header.Set("User-Agent", "Furci-Updater/"+NormalizeSemver(Version))
 	req.Header.Set("Cache-Control", "no-cache")
 
 	resp, err := client.Do(req)
@@ -1139,7 +1139,7 @@ func doSingleUpdateGet(ctx context.Context, rawURL string, via func(*http.Transp
 	return resp, nil
 }
 
-// UpdateStagingDir returns ~/.claude-guard/updates/v<version> for downloaded release packages.
+// UpdateStagingDir returns ~/.furci/updates/v<version> for downloaded release packages.
 func UpdateStagingDir(version string) string {
 	v := NormalizeSemver(version)
 	if v == "" {
@@ -1185,7 +1185,7 @@ func InstallUpdate(ctx context.Context, m UpdateManifest, pubKey string, route U
 	}
 	fileName := path.Base(u.Path)
 	if fileName == "" || fileName == "." || fileName == "/" {
-		fileName = "ClaudeGuard-update.zip"
+		fileName = "Furci-update.zip"
 	}
 	destPath := filepath.Join(UpdateStagingDir(m.Version), fileName)
 	if err := DownloadVerifiedAsset(ctx, asset, destPath, route); err != nil {
@@ -1221,7 +1221,7 @@ func CleanupUpdateDownloads(current string) {
 
 // NoteRunningVersion records current as the version that ran last and returns the version that
 // ran before it when that one was older, that is when the app has been updated since it last
-// started. It never creates ~/.claude-guard, which "还原并卸载" removes.
+// started. It never creates ~/.furci, which "还原并卸载" removes.
 func NoteRunningVersion(current string) (previous string) {
 	home := HomeDir()
 	if st, err := os.Stat(home); err != nil || !st.IsDir() {
@@ -1476,7 +1476,7 @@ func stageOrApplyMacBundle(downloadedPath, normVer, bundlePath string, isSelfRun
 			StagedPath:   downloadedPath,
 			TargetPath:   bundlePath,
 			NeedsRestart: true,
-			Summary:      fmt.Sprintf("v%s 已完成签名验证并就绪，重启 Claude Guard 后自动生效", normVer),
+			Summary:      fmt.Sprintf("v%s 已完成签名验证并就绪，重启 Furci 后自动生效", normVer),
 		}, nil
 	}
 
@@ -1584,7 +1584,7 @@ func stageOrApplyWindowsExe(downloadedPath, normVer, exePath string, isSelfRunni
 
 	summary := fmt.Sprintf("已将 %s 更新至 v%s", filepath.Base(exePath), normVer)
 	if isSelfRunning {
-		summary = fmt.Sprintf("v%s 已就地替换完成，重启 Claude Guard 后生效", normVer)
+		summary = fmt.Sprintf("v%s 已就地替换完成，重启 Furci 后生效", normVer)
 	}
 	return UpdateStageResult{
 		Applied:      true,

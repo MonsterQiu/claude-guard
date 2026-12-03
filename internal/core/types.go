@@ -3,9 +3,9 @@ package core
 import "strings"
 
 // Version is the dev-build fallback; release builds inject the version via
-// -ldflags "-X claude-guard-desktop/internal/core.Version=…" (scripts/package.sh),
+// -ldflags "-X furci/internal/core.Version=…" (scripts/package.sh),
 // taken from the git tag or mygo.json.
-var Version = "1.4.5"
+var Version = "1.4.6"
 
 const (
 	TimezoneAuto   = "auto"
@@ -31,7 +31,7 @@ const (
 )
 
 // RelayPortStart defines the non-conflicting loopback port range (17890..17899)
-// used by Claude Guard's built-in upstream relay so it never collides with Clash/Shadowrocket/v2rayN/dev servers.
+// used by Furci's built-in upstream relay so it never collides with Clash/Shadowrocket/v2rayN/dev servers.
 const (
 	RelayPortStart = 17890
 	RelayPortEnd   = 17899
@@ -145,7 +145,7 @@ type PresetBundle struct {
 	ProtectIDEExtensions *bool            `json:"protectIdeExtensions,omitempty"`
 }
 
-// Config represents persisted user preferences stored in ~/.claude-guard/config.json.
+// Config represents persisted user preferences stored in ~/.furci/config.json.
 type Config struct {
 	Enabled                bool             `json:"enabled"`
 	ChannelMode            string           `json:"channelMode"` // "local" | "upstream"

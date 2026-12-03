@@ -23,8 +23,8 @@ func randTestToken(t *testing.T, bytesLen int) string {
 
 func TestFastTerminalLaunchDefaultAndPersistence(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", tmp)
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", tmp)
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	var zero Config
 	if !zero.FastTerminalLaunchEnabled() {
@@ -65,8 +65,8 @@ func TestFastTerminalLaunchDefaultAndPersistence(t *testing.T) {
 
 func TestSaveVerifiedExitNeverRecreatesMissingHomeDir(t *testing.T) {
 	missingHome := filepath.Join(t.TempDir(), "uninstalled-guard-home")
-	t.Setenv("CLAUDE_GUARD_HOME", missingHome)
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", missingHome)
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	cfg := DefaultConfig()
 	exit := ExitInfo{
@@ -87,8 +87,8 @@ func TestSaveVerifiedExitNeverRecreatesMissingHomeDir(t *testing.T) {
 
 func TestSaveVerifiedExitRejectsNonCompliantAndPureSOCKS5(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", tmp)
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", tmp)
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	cfg := DefaultConfig()
 	cases := []struct {
@@ -131,8 +131,8 @@ func TestSaveVerifiedExitRejectsNonCompliantAndPureSOCKS5(t *testing.T) {
 
 func TestVerifiedExitRoundTripSealingAndInvalidations(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", tmp)
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", tmp)
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	origNow := fastCheckNow
 	baseTime := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)

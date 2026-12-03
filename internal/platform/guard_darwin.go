@@ -22,7 +22,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 const darwinSeatbeltProfile = `(version 1)
@@ -35,7 +35,7 @@ const darwinSeatbeltProfile = `(version 1)
 `
 
 const (
-	darwinLaunchAgentLabel = "com.claudeguard.desktop"
+	darwinLaunchAgentLabel = "com.furci.desktop"
 	systemProxyPrefs       = "/Library/Preferences/SystemConfiguration/preferences.plist"
 )
 
@@ -214,7 +214,7 @@ func (d *darwinAdapter) claudeMainPIDs() (pids []int, ok bool) {
 }
 
 // IsClaudeDesktopUnprotected reports whether the main Claude.app browser process was launched
-// directly (e.g. from Dock/Spotlight) without Claude Guard's --proxy-server protection flag.
+// directly (e.g. from Dock/Spotlight) without Furci's --proxy-server protection flag.
 // The watchdog asks every 2 seconds while Claude runs; the answer is reused
 // until the set of main Claude processes changes.
 func (d *darwinAdapter) IsClaudeDesktopUnprotected() bool {
@@ -374,7 +374,7 @@ func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 		return err
 	}
 
-	coreBin := filepath.Join(binDir, "claude-guard-core")
+	coreBin := filepath.Join(binDir, "furci-core")
 	if selfExe != "" {
 		selfReal, _ := filepath.EvalSymlinks(selfExe)
 		coreReal, _ := filepath.EvalSymlinks(coreBin)
@@ -397,7 +397,7 @@ func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 		return err
 	}
 
-	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return nil
 	}
 
@@ -405,9 +405,9 @@ func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 	if err != nil {
 		return nil
 	}
-	const startMarker = "# >>> claude-guard >>>"
-	const endMarker = "# <<< claude-guard <<<"
-	block := fmt.Sprintf("\n%s\nexport PATH=\"$HOME/.claude-guard/bin:$PATH\"\n%s\n", startMarker, endMarker)
+	const startMarker = "# >>> furci >>>"
+	const endMarker = "# <<< furci <<<"
+	block := fmt.Sprintf("\n%s\nexport PATH=\"$HOME/.furci/bin:$PATH\"\n%s\n", startMarker, endMarker)
 
 	for _, rc := range []string{filepath.Join(home, ".zshrc"), filepath.Join(home, ".bash_profile")} {
 		if strings.HasSuffix(rc, ".bash_profile") {
@@ -429,15 +429,15 @@ func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 }
 
 func (d *darwinAdapter) UninstallCLIShim() error {
-	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil
 	}
-	const startMarker = "# >>> claude-guard >>>"
-	const endMarker = "# <<< claude-guard <<<"
+	const startMarker = "# >>> furci >>>"
+	const endMarker = "# <<< furci <<<"
 
 	for _, rc := range []string{
 		filepath.Join(home, ".zshrc"),
@@ -478,7 +478,7 @@ func launchAgentPlistPath() string {
 }
 
 func (d *darwinAdapter) SetAutoStart(enable bool, selfExe string) error {
-	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return nil
 	}
 	plistPath := launchAgentPlistPath()
@@ -517,7 +517,7 @@ func (d *darwinAdapter) SetAutoStart(enable bool, selfExe string) error {
 }
 
 func (d *darwinAdapter) IsAutoStartEnabled() bool {
-	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
+	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return core.LoadConfig().AutoStart
 	}
 	p := launchAgentPlistPath()
@@ -533,7 +533,7 @@ func (d *darwinAdapter) ExecProtectedClaudeCLI(realClaude string, args []string,
 	if !keepAliveProcess {
 		sbArgs := append([]string{"sandbox-exec", "-p", darwinSeatbeltProfile, realClaude}, args...)
 		if err := syscall.Exec("/usr/bin/sandbox-exec", sbArgs, env); err != nil {
-			fmt.Fprintf(os.Stderr, "⛔ [Claude Guard] 启动内核防直连沙盒失败: %v\n", err)
+			fmt.Fprintf(os.Stderr, "⛔ [Furci] 启动内核防直连沙盒失败: %v\n", err)
 			return 1
 		}
 		return 0
@@ -546,7 +546,7 @@ func (d *darwinAdapter) ExecProtectedClaudeCLI(realClaude string, args []string,
 	cmd.Stderr = os.Stderr
 	cmd.Env = env
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "⛔ [Claude Guard] 启动内核防直连沙盒失败: %v\n", err)
+		fmt.Fprintf(os.Stderr, "⛔ [Furci] 启动内核防直连沙盒失败: %v\n", err)
 		return 1
 	}
 

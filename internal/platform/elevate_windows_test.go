@@ -47,10 +47,10 @@ func TestRunWFPHolderRefusesBadLaunches(t *testing.T) {
 }
 
 func TestRunWFPDaemonRefusesBadArguments(t *testing.T) {
-	if code, handled := RunWFPDaemonIfRequested([]string{`C:\ClaudeGuard\claude-guard.exe`, "status"}); handled || code != 0 {
+	if code, handled := RunWFPDaemonIfRequested([]string{`C:\Furci\furci.exe`, "status"}); handled || code != 0 {
 		t.Fatalf("RunWFPDaemonIfRequested(status) = (%d, %v), want (0, false)", code, handled)
 	}
-	if code, handled := RunWFPDaemonIfRequested([]string{`C:\ClaudeGuard\claude-guard.exe`, "__wfp-daemon", "--bad-flag"}); !handled || code != 2 {
+	if code, handled := RunWFPDaemonIfRequested([]string{`C:\Furci\furci.exe`, "__wfp-daemon", "--bad-flag"}); !handled || code != 2 {
 		t.Fatalf("RunWFPDaemonIfRequested(--bad-flag) = (%d, %v), want (2, true)", code, handled)
 	}
 	for _, args := range [][]string{

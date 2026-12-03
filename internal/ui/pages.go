@@ -10,7 +10,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 // ── 概览 Overview ────────────────────────────────────────────────────────────
@@ -313,7 +313,7 @@ func (d *DesktopUI) networkPage(c *ui.Context, p palette) {
 
 	section(c, p, "Claude 运行环境", nil, func() {
 		row(c, p, "虚拟时区", func() {
-			if button(c, p, buttonPlain, ClockSVG, d.timezoneSummaryText(), d.busy).Clicked() {
+			if popupButton(c, p, d.timezoneSummaryText(), d.busy).Clicked() {
 				d.popTimezoneMenu()
 			}
 		})
@@ -364,7 +364,7 @@ func (d *DesktopUI) upstreamRows(c *ui.Context, p palette) {
 		rowSeparator(c, p)
 		row(c, p, "候选节点池", func() {
 			valueText(c, p, fmt.Sprintf("共 %d 个节点", d.snap.PoolCount), false, p.secondary)
-			if button(c, p, buttonPlain, ScanSVG, "测速择优", d.busy).Clicked() {
+			if button(c, p, buttonPlain, nil, "测速择优", d.busy).Clicked() {
 				d.triggerSelectBestPool(false)
 			}
 		})
@@ -380,7 +380,7 @@ func (d *DesktopUI) upstreamRows(c *ui.Context, p palette) {
 		row(c, p, "套餐", func() {
 			d.expiryBadge(c, p)
 			if d.snap.SubscriptionURL != "" {
-				if button(c, p, buttonPlain, RefreshSVG, "更新订阅", d.busy).Clicked() {
+				if button(c, p, buttonPlain, nil, "更新订阅", d.busy).Clicked() {
 					d.triggerRefreshSubscription()
 				}
 			}
@@ -398,7 +398,7 @@ func (d *DesktopUI) localProxyRows(c *ui.Context, p palette) {
 	if d.portMode == 1 {
 		row(c, p, "端口", func() {
 			tabular(c, "127.0.0.1 :", textBody, p.secondary)
-			in := field(c, p, &d.portInput, "7890", "本地代理端口", true).Width(84)
+			in := field(c, p, &d.portInput, "7890", "本地代理端口", false).Width(84)
 			if button(c, p, buttonPrimary, nil, "应用", d.busy).Clicked() || in.Submitted() {
 				if port, err := strconv.Atoi(strings.TrimSpace(d.portInput)); err == nil && port > 0 && port <= 65535 && !core.IsGuardRelayPort(port) {
 					d.triggerPortSave(port, false)
@@ -481,7 +481,7 @@ func (d *DesktopUI) profilesPage(c *ui.Context, p palette) {
 					d.deleteTarget = item
 					d.confirmDelete = true
 				}
-				if button(c, p, buttonPrimary, LaunchSVG, "启动", d.busy).Clicked() {
+				if button(c, p, buttonPlain, nil, "启动", d.busy).Clicked() {
 					d.triggerLaunchProfile(item.ID)
 				}
 			})
@@ -523,7 +523,7 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 		if d.snap.ElevationAvailable {
 			rowSeparator(c, p)
 			row(c, p, "内核级拦截", func() {
-				if button(c, p, buttonPlain, LockSVG, "以管理员身份启用", d.busy).
+				if button(c, p, buttonPlain, nil, "以管理员身份启用", d.busy).
 					Tooltip("Windows 会请求一次管理员授权，Claude 仍以普通权限运行").Clicked() {
 					d.triggerElevate()
 				}
@@ -859,12 +859,12 @@ func (d *DesktopUI) updateSummary() string {
 func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 	section(c, p, "软件更新", nil, func() {
 		descRow(c, p, "当前版本 v"+core.Version, d.updateSummary(), func() {
-			if button(c, p, buttonPlain, RefreshSVG, "检查更新", d.busy || d.snap.UpdateBusy).Clicked() {
+			if button(c, p, buttonPlain, nil, "检查更新", d.busy || d.snap.UpdateBusy).Clicked() {
 				d.triggerCheckUpdate()
 			}
 		})
 		rowSeparator(c, p)
-		descRow(c, p, "自动更新", "在后台下载并验证新版本，重启 Claude Guard 后生效", func() {
+		descRow(c, p, "自动更新", "在后台下载并验证新版本，重启 Furci 后生效", func() {
 			if toggleSwitch(c, p, &d.autoUpdateOn, "自动更新", d.busy).Changed() {
 				d.triggerPolicyToggle("autoUpdate", d.autoUpdateOn)
 			}
@@ -875,7 +875,7 @@ func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 		rowSeparator(c, p)
 		ui.Row(c).MinHeight(48).Padding(8, rowPadX).AlignItems(ui.Center).Gap(16).Children(func() {
 			ui.Text(c, "更新源地址").FontSize(textBody).TextColor(p.label).SingleLine().Shrink(0)
-			in := field(c, p, &d.updateURLInput, "选填，HTTPS 签名清单地址 (latest.json)", "更新源地址", true).Grow(1).Shrink(1)
+			in := field(c, p, &d.updateURLInput, "选填，HTTPS 签名清单地址 (latest.json)", "更新源地址", false).Grow(1).Shrink(1)
 			urlDirty := strings.TrimSpace(d.updateURLInput) != strings.TrimSpace(d.savedUpdateURL)
 			if urlDirty {
 				if button(c, p, buttonPlain, nil, "保存", d.busy).Clicked() || in.Submitted() {
@@ -918,13 +918,13 @@ func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 
 	section(c, p, "维护", nil, func() {
 		row(c, p, "还原所有设置并卸载组件", func() {
-			if button(c, p, buttonDanger, TrashSVG, "还原", d.busy).Clicked() {
+			if button(c, p, buttonDanger, nil, "还原", d.busy).Clicked() {
 				d.confirmUninstall = true
 			}
 		})
 		rowSeparator(c, p)
-		row(c, p, "退出 Claude Guard", func() {
-			if button(c, p, buttonPlain, PowerSVG, "退出", false).Clicked() {
+		row(c, p, "退出 Furci", func() {
+			if button(c, p, buttonPlain, nil, "退出", false).Clicked() {
 				d.quitting = true
 				mygo.App.Quit()
 			}
@@ -983,13 +983,13 @@ func (d *DesktopUI) handleQuickPasteInput() {
 // dialogPanel styles a modal panel and builds its title row with a close button.
 func dialogPanel(c *ui.Context, p palette, backdrop, pnl ui.Element, width float32, title string, open *bool) {
 	backdrop.Padding(14).Background(ui.RGBA(0, 0, 0, 0.42))
-	pnl.Width(width).Shrink(1).MinHeight(0).Clip().Padding(16, 20, 16, 20).Gap(10).Radius(14).Background(p.card).Border(1, p.cardEdge)
+	pnl.Width(width).Shrink(1).MinHeight(0).Clip().Padding(18, 22, 18, 22).Gap(12).Radius(14).Background(p.card).Border(1, p.cardEdge)
 	if !p.dark {
 		pnl.Shadow(0, 18, 44, 0, ui.RGBA(0, 0, 0, 0.2))
 	}
 	pnl.Transition(ui.ElementTransition{Animation: &ui.Snappy, Enter: &ui.Motion{Scale: 0.96, Y: 8}, Exit: &ui.Motion{Scale: 0.98}})
 	ui.Row(c).AlignItems(ui.Center).Shrink(0).Children(func() {
-		ui.Text(c, title).FontSize(16).FontWeight(bold).TextColor(p.label).SingleLine().Grow(1)
+		ui.Text(c, title).FontSize(17).FontWeight(bold).TextColor(p.label).SingleLine().Grow(1)
 		if iconButton(c, p, CloseSVG, "关闭", false, false).Clicked() {
 			*open = false
 		}
@@ -1026,8 +1026,8 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 		}
 
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-			in := field(c, p, &d.upQuickLine, "粘贴 cg1:// 激活码或 host:port:账号:密码", "激活码或代理串", true).Grow(1)
-			if button(c, p, buttonPlain, CopySVG, "粘贴", d.modalBusy).Clicked() {
+			in := field(c, p, &d.upQuickLine, "粘贴 cg1:// 激活码，或 host:port:账号:密码", "激活码或代理串", false).Grow(1)
+			if button(c, p, buttonPlain, nil, "粘贴", d.modalBusy).Clicked() {
 				if clip := strings.TrimSpace(mygo.Clipboard.ReadText()); clip != "" {
 					d.upQuickLine = clip
 				}
@@ -1037,21 +1037,23 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 			}
 		})
 
-		hostPH, portPH, passPH := "gate.isp.example", "端口", "密码"
+		hostPH, portPH, passPH := "gate.isp.example", "端口", "选填"
 		if d.upBundled {
 			hostPH, passPH = "已加密（填写可覆盖）", "已加密"
 		}
-		ui.Scroll(c.Key("up-modal-scroll")).Shrink(1).MinHeight(0).Gap(8).Children(func() {
-			ui.Column(c).Gap(8).Children(func() {
+		ui.Scroll(c.Key("up-modal-scroll")).Shrink(1).MinHeight(0).Gap(12).Children(func() {
+			ui.Column(c).Gap(10).Children(func() {
 				fieldRow(c, p, "备注", func() {
 					field(c, p, &d.upLabel, "选填，如 美西原生", "节点备注", false).Grow(1)
 				})
 				fieldRow(c, p, "地址", func() {
-					field(c, p, &d.upHost, hostPH, "代理主机", true).Grow(1)
-					field(c, p, &d.upPort, portPH, "代理端口", true).Width(84)
+					field(c, p, &d.upHost, hostPH, "代理主机", false).Grow(1)
+					field(c, p, &d.upPort, portPH, "代理端口", false).Width(84)
 				})
 				fieldRow(c, p, "账号", func() {
-					field(c, p, &d.upUser, "选填", "代理账号", true).Grow(1)
+					field(c, p, &d.upUser, "选填", "代理账号", false).Grow(1)
+				})
+				fieldRow(c, p, "密码", func() {
 					field(c, p, &d.upPass, passPH, "代理密码", false).Password().Grow(1)
 				})
 			})
@@ -1062,13 +1064,13 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 				ui.Text(c, "高级设置").FontSize(13).TextColor(p.secondary).SingleLine()
 			})
 			adv.Panel(func() {
-				ui.Column(c).Gap(8).Padding(2, 0, 2, 0).Children(func() {
+				ui.Column(c).Gap(10).Padding(4, 0, 2, 0).Children(func() {
 					backupPH := "选填，主节点异常时自动切换"
 					if d.upBackupConfigured && !d.upClearBackup {
 						backupPH = "已配置（留空保持不变）"
 					}
 					fieldRow(c, p, "备用节点", func() {
-						field(c, p, &d.upBackupLine, backupPH, "备用静态 IP", true).Grow(1)
+						field(c, p, &d.upBackupLine, backupPH, "备用静态 IP", false).Grow(1)
 						if d.upBackupConfigured && !d.upClearBackup && strings.TrimSpace(d.upBackupLine) == "" {
 							if button(c, p, buttonGhost, nil, "清除", d.modalBusy).Clicked() {
 								d.upClearBackup = true
@@ -1077,13 +1079,16 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 						}
 					})
 
-					poolPH := "gate.isp.example:10002:user:pass 或 cg1://…（一行一个）"
+					poolPH := "gate.isp.example:10002:user:pass 或 cg1://…"
 					if d.upPoolConfigured && !d.upClearPool {
 						poolPH = fmt.Sprintf("已配置 %d 个候选节点（留空保持不变，填写可覆盖）", d.upPoolCount)
 					}
-					ui.Column(c).Gap(5).Children(func() {
-						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, "候选节点池（一行一个静态 IP 或 cg1://）").FontSize(13).TextColor(p.secondary).SingleLine().Grow(1).Shrink(1)
+					ui.Column(c).Gap(6).Children(func() {
+						fieldRowTop(c, p, "节点池", func() {
+							textArea(c, p, &d.upPoolLines, poolPH, "候选节点池（一行一个静态 IP 或 cg1://）", 56, true).Grow(1)
+						})
+						fieldNote(c, p, func() {
+							ui.Text(c, "一行一个静态 IP 或 cg1:// 激活码").FontSize(textSmall).TextColor(p.secondary).SingleLine().Grow(1).Shrink(1)
 							if d.upPoolConfigured && !d.upClearPool && strings.TrimSpace(d.upPoolLines) == "" {
 								if button(c, p, buttonGhost, nil, "清除", d.modalBusy).Clicked() {
 									d.upClearPool = true
@@ -1092,11 +1097,10 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 								}
 							}
 							canProbePool := strings.TrimSpace(d.upPoolLines) != "" || (d.upPoolConfigured && !d.upClearPool)
-							if button(c, p, buttonPlain, ScanSVG, "测速择优", d.modalBusy || d.busy || !canProbePool).Clicked() {
+							if button(c, p, buttonPlain, nil, "测速择优", d.modalBusy || d.busy || !canProbePool).Clicked() {
 								d.triggerSelectBestPool(true)
 							}
 						})
-						textArea(c, p, &d.upPoolLines, poolPH, "候选节点池（一行一个静态 IP 或 cg1://）", 50, true)
 					})
 
 					fieldRow(c, p, "协议", func() {
@@ -1116,21 +1120,24 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 
 		dialogFeedback(c, p, d.modalFeedback, d.modalLevel)
 
-		ui.Row(c).Gap(8).Padding(2, 0, 0, 0).Shrink(0).Children(func() {
-			if button(c, p, buttonPlain, PlaySVG, "测试", d.modalBusy).Clicked() {
+		ui.Row(c).Gap(8).Padding(4, 0, 0, 0).Shrink(0).Children(func() {
+			if button(c, p, buttonPlain, nil, "测试", d.modalBusy).Clicked() {
 				d.triggerTestUpstreamModal()
 			}
 			if d.snap.SubscriptionURL != "" {
-				if button(c, p, buttonPlain, RefreshSVG, "更新订阅", d.modalBusy).Clicked() {
+				if button(c, p, buttonPlain, nil, "更新订阅", d.modalBusy).Clicked() {
 					d.triggerRefreshSubscription()
 				}
 			}
 			ui.Spacer(c)
+			if button(c, p, buttonPlain, nil, "取消", false).Clicked() {
+				d.showUpstreamModal = false
+			}
 			label := "保存并启用"
 			if d.modalBusy {
 				label = "请稍候…"
 			}
-			if button(c, p, buttonPrimary, CheckSVG, label, d.modalBusy).MinWidth(132).Clicked() {
+			if button(c, p, buttonPrimary, nil, label, d.modalBusy).MinWidth(104).Clicked() {
 				d.triggerSaveUpstreamModal()
 			}
 		})
@@ -1156,7 +1163,7 @@ func (d *DesktopUI) profileModal(c *ui.Context, p palette) {
 				if d.profTZMode == "" || d.profTZMode == core.TimezoneAuto {
 					tzLabel = "自动跟随节点"
 				}
-				if button(c, p, buttonPlain, ClockSVG, tzLabel, false).Clicked() {
+				if popupButton(c, p, tzLabel, false).Clicked() {
 					d.popProfileTimezoneMenu()
 				}
 			})
@@ -1170,7 +1177,7 @@ func (d *DesktopUI) profileModal(c *ui.Context, p palette) {
 					ph = "已绑定 " + d.profExistingUpstream.MaskedSummary() + "（留空不变）"
 				}
 				fieldRow(c, p, "专属节点", func() {
-					field(c, p, &d.profProxyLine, ph, "分身专属节点", true).Grow(1)
+					field(c, p, &d.profProxyLine, ph, "分身专属节点", false).Grow(1)
 					if button(c, p, buttonPlain, nil, "粘贴", false).Clicked() {
 						if clip := strings.TrimSpace(mygo.Clipboard.ReadText()); clip != "" {
 							d.profProxyLine = clip
@@ -1190,7 +1197,7 @@ func (d *DesktopUI) profileModal(c *ui.Context, p palette) {
 			if button(c, p, buttonPlain, nil, "取消", false).Clicked() {
 				d.showProfileModal = false
 			}
-			if button(c, p, buttonPrimary, CheckSVG, "保存", false).MinWidth(96).Clicked() {
+			if button(c, p, buttonPrimary, nil, "保存", false).MinWidth(80).Clicked() {
 				d.triggerSaveProfileModal()
 			}
 		})

@@ -18,8 +18,8 @@ const (
 	ActivationTokenPrefix = "cg1://"
 	SealedSecretPrefix    = "enc1:"
 
-	tokenKeyDomain = "claude-guard-desktop/v1.3/activation-token"
-	sealKeyDomain  = "claude-guard-desktop/v1.3/at-rest-upstream"
+	tokenKeyDomain = "furci/v1.3/activation-token"
+	sealKeyDomain  = "furci/v1.3/at-rest-upstream"
 )
 
 // TokenPayload represents the decrypted payload of a cg1:// commercial activation token.

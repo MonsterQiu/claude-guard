@@ -1,11 +1,13 @@
-# Claude Guard Desktop (`Go + MyGo`)
+# Furci Desktop (`Go + MyGo`)
 
-仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude` 及 VS Code / Cursor / Windsurf 内置 Claude Code 插件）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.4.5`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
+> 原名 Claude Guard，自 v1.4.6 起改名 Furci。
+
+仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude` 及 VS Code / Cursor / Windsurf 内置 Claude Code 插件）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.4.6`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
 基于 `Go 1.27 + egoist/mygo` 原生 GPU 视图与系统托盘构建（`CGO_ENABLED=0`，无 WebView 进程；后台守护由系统网络事件驱动，不修改系统全局代理或路由，与本机代理工具零冲突）。
 
 ---
 
-## 一、核心能力（v1.4.5）
+## 一、核心能力（v1.4.6）
 
 1. **双通道零冲突架构 + 多节点池测速择优与同国容灾**
    - **专属静态 IP 模式**：支持粘贴 `gate.isp.example:10002:<账号>:<密码>` 等格式静态住宅/ISP 节点或 `cg1://` 加密激活码，由本地隔离回环中转（`127.0.0.1:17890+`）单独供给 Claude，不改系统代理、不开虚拟网卡。
@@ -43,7 +45,7 @@
 ## 三、开发、双端打包与预置节点分发命令
 
 ```zsh
-cd /Users/camus/projects/claude-guard-desktop
+cd /Users/camus/projects/furci
 
 # 1. 运行全量测试
 go test ./...
@@ -51,9 +53,9 @@ go test ./...
 # 2. 构建标准双端安装包（输出 macOS .dmg + .zip 与 Windows .zip）
 ./scripts/package.sh
 # 产物：
-#   dist/ClaudeGuard-macOS-Universal.dmg
-#   dist/ClaudeGuard-macOS-Universal.zip
-#   dist/ClaudeGuard-Windows-x64.zip
+#   dist/Furci-macOS-Universal.dmg
+#   dist/Furci-macOS-Universal.zip
+#   dist/Furci-Windows-x64.zip
 
 # 3. 预置静态 IP 打包分发（同时生成 .dmg / .zip 安装包并输出配套 cg1:// 激活码）
 chmod +x ./scripts/bundle-ip.sh
@@ -62,19 +64,19 @@ chmod +x ./scripts/bundle-ip.sh
   --label "美西原生ISP" \
   --expires 2026-12-31 \
   --sub-url "https://sub.isp.example/api/v1/token"
-# 产物位于 dist/bundle/ClaudeGuard-macOS-Universal.dmg、ClaudeGuard-macOS-Universal.zip、ClaudeGuard-Windows-x64.zip
+# 产物位于 dist/bundle/Furci-macOS-Universal.dmg、Furci-macOS-Universal.zip、Furci-Windows-x64.zip
 
 # 4. 单独签发或导入 cg1:// 加密激活码（支持 --pool-proxy 打包多节点池）
-./dist/claude-guard-darwin-arm64 gen-token \
+./dist/furci-darwin-arm64 gen-token \
   --proxy "gate.isp.example:10002:<账号>:<密码>" \
   --pool-proxy "198.51.100.10:10002:<账号>:<密码>" \
   --label "美西原生ISP" \
   --expires 2026-12-31
-./dist/claude-guard-darwin-arm64 import-token "cg1://..."
+./dist/furci-darwin-arm64 import-token "cg1://..."
 
 # 5. 自动更新：生成 Ed25519 更新密钥（一次性）；之后把版本号改动合并到 main，CI 通过后自动打 tag、构建、签名并发布
 #    （改 mygo.json 与 internal/core/types.go 的版本号，更新内容写在 docs/releases/v<版本号>.md）
-go run ./cmd/claude-guard gen-update-key
+go run ./cmd/furci gen-update-key
 git tag -a v1.4.6 -F docs/releases/v1.4.6.md && git push origin v1.4.6   # 也可手动打 tag 发版
 # 本地构建时内置更新源：UPDATE_MANIFEST_URL=... UPDATE_PUBLIC_KEY=... ./scripts/package.sh
 # 完整步骤（发布位置、仓库变量与密钥、老版本过渡）见 docs/UPDATES.md

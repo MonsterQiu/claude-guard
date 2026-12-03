@@ -162,7 +162,7 @@ func FormatSupportDiagReport(snap StatusSnapshot, purity *PurityResult, recentEv
 
 	lines := make([]string, 0, 12)
 	lines = append(lines,
-		fmt.Sprintf("Claude Guard 诊断摘要 (v%s · %s · %s)", ver, osArch, updated),
+		fmt.Sprintf("Furci 诊断摘要 (v%s · %s · %s)", ver, osArch, updated),
 		fmt.Sprintf("防护状态: %s · 看门狗=%s · 桌面端=%s", guardState, wdState, appState),
 		fmt.Sprintf("通道模式: %s", modeLabel),
 		fmt.Sprintf("端口链路: 代理=%s · 中转=%s · 前置链=%s", proxyDesc, relayDesc, chainDesc),

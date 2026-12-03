@@ -26,6 +26,7 @@ type palette struct {
 	window, sidebar, edge, card, cardEdge, separator, hover ui.Color
 	label, secondary, tertiary                              ui.Color
 	fill, segSelected, switchOff                            ui.Color
+	field, controlEdge                                      ui.Color // text fields and bezeled buttons
 
 	accent, accentHover, accentPressed, accentText ui.Color
 	neon                                           ui.Color
@@ -52,6 +53,8 @@ func newPalette(dark bool) palette {
 		p.fill = ui.Hex("#24242b")
 		p.segSelected = ui.Hex("#3a3a45")
 		p.switchOff = ui.Hex("#34343d")
+		p.field = ui.Hex("#222229")
+		p.controlEdge = ui.RGBA(255, 255, 255, 0.1)
 		p.accent = ui.Hex("#7c7cff")
 		p.accentHover = ui.Hex("#8e8eff")
 		p.accentPressed = ui.Hex("#6a6af0")
@@ -77,6 +80,8 @@ func newPalette(dark bool) palette {
 		p.fill = ui.Hex("#efeff3")
 		p.segSelected = ui.Hex("#ffffff")
 		p.switchOff = ui.Hex("#dcdce3")
+		p.field = ui.Hex("#ffffff")
+		p.controlEdge = ui.RGBA(0, 0, 0, 0.13)
 		p.accent = ui.Hex("#5b5bd6")
 		p.accentHover = ui.Hex("#4e4ec8")
 		p.accentPressed = ui.Hex("#4242b5")
@@ -117,9 +122,10 @@ func (p palette) theme(base ui.Theme) ui.Theme {
 	t.Success = p.green
 	t.Danger = p.red
 	t.Warning = p.orange
-	t.Focus = p.accent.Alpha(0.55)
-	t.FocusRingWidth = 2
-	t.FocusRingOffset = 1
+	// A soft accent halo hugging the control, as macOS draws keyboard focus.
+	t.Focus = p.accent.Alpha(0.4)
+	t.FocusRingWidth = 3
+	t.FocusRingOffset = 0
 	t.Selection = p.accent.Alpha(0.3)
 	t.Scrollbar = p.label.Alpha(0.18)
 	return t

@@ -15,8 +15,8 @@ import (
 	_ "github.com/egoist/mygo/locales/zh-Hans"
 	"github.com/egoist/mygo/ui"
 
-	"claude-guard-desktop/internal/core"
-	"claude-guard-desktop/internal/platform"
+	"furci/internal/core"
+	"furci/internal/platform"
 )
 
 const (
@@ -594,7 +594,7 @@ func (d *DesktopUI) Ready() {
 	d.tray, err = mygo.NewTray(mygo.TrayOptions{
 		Icon:           TrayIconPNG(d.switchOn),
 		IconIsTemplate: runtime.GOOS == "darwin",
-		ToolTip:        "Claude Guard — 防直连保护",
+		ToolTip:        "Furci 防直连保护",
 	})
 	if err != nil {
 		d.tray = nil
@@ -661,7 +661,7 @@ func (d *DesktopUI) ensureWindow() *mygo.Window {
 		height = max(min(height, wa.Height-64), minPanelHeight)
 	}
 	opts := mygo.WindowOptions{
-		Title:             "Claude Guard",
+		Title:             "Furci",
 		Width:             width,
 		Height:            height,
 		MinWidth:          minPanelWidth,
@@ -774,9 +774,9 @@ func (d *DesktopUI) report(tn tone, text string) {
 	d.noticeSeq++
 	d.logEvent(tn, text)
 	if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
-		title := map[tone]string{toneGood: "Claude Guard ✓", toneWarn: "Claude Guard · 注意", toneBad: "Claude Guard · 已拦截"}[tn]
+		title := map[tone]string{toneGood: "Furci ✓", toneWarn: "Furci · 注意", toneBad: "Furci · 已拦截"}[tn]
 		if title == "" {
-			title = "Claude Guard"
+			title = "Furci"
 		}
 		if mygo.NotificationsSupported() {
 			_ = mygo.NewNotification(mygo.NotificationOptions{Title: title, Body: text}).Show()
@@ -795,22 +795,22 @@ func (d *DesktopUI) logEvent(tn tone, text string) {
 
 func (d *DesktopUI) trayStatusLine() string {
 	if !d.snap.Enabled {
-		return "Claude Guard：未启用保护"
+		return "Furci：未启用保护"
 	}
 	if d.snap.ClaudeAppFrozen {
-		return "Claude Guard：急停保护中（已暂停发包）"
+		return "Furci：急停保护中（已暂停发包）"
 	}
 	if !d.snap.ProxyPortOpen {
-		return "Claude Guard：已开启（通道未就绪，已阻断联网）"
+		return "Furci：已开启（通道未就绪，已阻断联网）"
 	}
 	if d.snap.ExitReachable {
 		tag := "保护中"
 		if d.snap.ChannelMode == core.ChannelUpstream {
 			tag = "专属IP"
 		}
-		return fmt.Sprintf("Claude Guard：%s · %s (%s)", tag, d.snap.ExitCountryName, d.snap.DisplayExitIP())
+		return fmt.Sprintf("Furci：%s · %s (%s)", tag, d.snap.ExitCountryName, d.snap.DisplayExitIP())
 	}
-	return "Claude Guard：已开启 · " + d.snap.StatusNote
+	return "Furci：已开启 · " + d.snap.StatusNote
 }
 
 func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
@@ -895,7 +895,7 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 		}},
 		mygo.Separator(),
 		d.trayUpdateItem(),
-		{Label: "退出 Claude Guard", Click: func(*mygo.MenuItem, *mygo.Window) {
+		{Label: "退出 Furci", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.quitting = true
 			mygo.App.Quit()
 		}},
@@ -1104,11 +1104,10 @@ func (d *DesktopUI) sidebar(c *ui.Context, p palette) {
 	}
 	sb.Children(func() {
 		ui.Row(c).Gap(10).Padding(0, 6, 16, 6).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(28, 28).Radius(8).Shrink(0).Center().
-				Gradient(p.accent, p.neon, 135).Shadow(0, 3, 10, 0, p.accent.Alpha(0.3)).Children(func() {
-				ui.Icon(c, PromptSVG).FontSize(15).TextColor(ui.RGB(255, 255, 255))
+			ui.Box(c).Size(28, 28).Radius(7.5).Shrink(0).Shadow(0, 2, 6, 0, ui.RGBA(0, 0, 0, 0.18)).Children(func() {
+				ui.Image(c, BrandMarkSVG).Size(28, 28)
 			})
-			ui.Text(c, "Claude Guard").FontSize(14).FontWeight(bold).TextColor(p.label).SingleLine()
+			ui.Text(c, "Furci").FontSize(15).FontWeight(bold).TextColor(p.label).SingleLine()
 		})
 
 		n := 0
@@ -2111,7 +2110,7 @@ func (d *DesktopUI) triggerCheckUpdate() {
 	}()
 }
 
-// triggerRestartToUpdate restarts Claude Guard into the update installed in the background.
+// triggerRestartToUpdate restarts Furci into the update installed in the background.
 func (d *DesktopUI) triggerRestartToUpdate() {
 	if d.busy {
 		return

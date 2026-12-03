@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 func TestSyncIDEWrapperSettingsPreservesJSONAndJSONC(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
-	t.Setenv("CLAUDE_GUARD_TEST_IDE_ROOT", tmp)
+	t.Setenv("FURCI_SKIP_RC", "1")
+	t.Setenv("FURCI_TEST_IDE_ROOT", tmp)
 
 	codeDir := filepath.Join(tmp, "Code", "User")
 	cursorDir := filepath.Join(tmp, "Cursor", "User")
@@ -49,7 +49,7 @@ func TestSyncIDEWrapperSettingsPreservesJSONAndJSONC(t *testing.T) {
 	}
 
 	// Also verify Windows-style backslash paths in JSONC (escaped as \\ in JSON strings)
-	winWrapper := `C:\Users\example\.claude-guard\bin\claude-ide-wrapper.cmd`
+	winWrapper := `C:\Users\example\.furci\bin\claude-ide-wrapper.cmd`
 	SyncIDEWrapperSettings(true, winWrapper)
 	if got := DetectProtectedIDEs(winWrapper); len(got) != 2 {
 		t.Fatalf("expected 2 detected IDEs with Windows backslash path, got %v", got)
@@ -109,8 +109,8 @@ func randHexToken(n int) string {
 
 func TestControllerActivationSubscriptionProfilesAndDiagReport(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", home)
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", home)
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	dynA := randHexToken(8)
 	dynB := randHexToken(8)
@@ -166,7 +166,7 @@ func TestControllerActivationSubscriptionProfilesAndDiagReport(t *testing.T) {
 
 	ctrl := &Controller{
 		adapter:       stubAdapter{},
-		selfExe:       "claude-guard",
+		selfExe:       "furci",
 		profileRelays: make(map[string]*core.RelayServer),
 	}
 	defer ctrl.Shutdown()
@@ -238,7 +238,7 @@ func TestControllerActivationSubscriptionProfilesAndDiagReport(t *testing.T) {
 	}
 
 	report := ctrl.BuildSupportReport()
-	if !strings.Contains(report, "Claude Guard 诊断摘要") {
+	if !strings.Contains(report, "Furci 诊断摘要") {
 		t.Fatalf("unexpected support report: %s", report)
 	}
 	for _, secret := range []string{dynA, dynB, dynSub, dynProf, "renewed.isp.example"} {
@@ -255,8 +255,8 @@ func TestControllerActivationSubscriptionProfilesAndDiagReport(t *testing.T) {
 
 func TestUpstreamCandidateLocalProxyHintWhenUnchained(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", home)
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", home)
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	origPorts := core.CommonProxyPorts
 	core.CommonProxyPorts = nil
@@ -264,7 +264,7 @@ func TestUpstreamCandidateLocalProxyHintWhenUnchained(t *testing.T) {
 
 	ctrl := &Controller{
 		adapter:       stubAdapter{},
-		selfExe:       "claude-guard",
+		selfExe:       "furci",
 		profileRelays: make(map[string]*core.RelayServer),
 	}
 	defer ctrl.Shutdown()

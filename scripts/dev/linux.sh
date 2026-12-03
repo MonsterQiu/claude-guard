@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Test the UI and render its previews on Linux (as in a cloud session), which
-# Claude Guard does not support: a stub platform adapter is overlaid on
+# Furci does not support: a stub platform adapter is overlaid on
 # internal/platform for these runs only, never for a real build.
 #
 #   scripts/dev/linux.sh test              go test the core, platform and UI packages
@@ -22,8 +22,8 @@ test)
 preview)
 	out="${2:-$root/dist/preview}"
 	mkdir -p "$out"
-	go build -overlay "$tmp/overlay.json" -o "$tmp/claude-guard" ./cmd/claude-guard
-	"$tmp/claude-guard" --render-preview "$out"
+	go build -overlay "$tmp/overlay.json" -o "$tmp/furci" ./cmd/furci
+	"$tmp/furci" --render-preview "$out"
 	echo "previews in $out"
 	;;
 *)

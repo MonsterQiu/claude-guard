@@ -55,7 +55,7 @@ func TestParseDarwinClaudeRunState(t *testing.T) {
 		ps := strings.Join([]string{
 			"60707 /Applications/Claude.app/Contents/MacOS/Claude --proxy-server=http://127.0.0.1:17890 --proxy-bypass-list=localhost;127.0.0.1;[::1] --force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 			"60709 /Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper --type=gpu-process",
-			"60800 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/demo/.claude-guard/profiles/work --proxy-server=http://127.0.0.1:17891",
+			"60800 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/demo/.furci/profiles/work --proxy-server=http://127.0.0.1:17891",
 		}, "\n")
 		st := parseDarwinClaudeRunState(ps, 99999, subs, 17890, "http://127.0.0.1:17890")
 		if !st.mainRunning || !st.sameProxy || !st.isolatedRunning {
@@ -75,7 +75,7 @@ func TestParseDarwinClaudeRunState(t *testing.T) {
 	})
 
 	t.Run("only isolated profile running", func(t *testing.T) {
-		ps := "60800 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/demo/.claude-guard/profiles/work --proxy-server=http://127.0.0.1:17891"
+		ps := "60800 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/demo/.furci/profiles/work --proxy-server=http://127.0.0.1:17891"
 		st := parseDarwinClaudeRunState(ps, 99999, subs, 17890, "http://127.0.0.1:17890")
 		if st.mainRunning || st.sameProxy || !st.isolatedRunning {
 			t.Fatalf("expected only isolatedRunning=true, got %+v", st)

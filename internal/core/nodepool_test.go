@@ -537,8 +537,8 @@ func installOfflinePoolProbeHooks(t *testing.T, probeEndpointURL string) *atomic
 }
 
 func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	var inFlight, maxConcurrent atomic.Int32
 	passHK := randomFixtureVal(t)

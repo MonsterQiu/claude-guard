@@ -78,18 +78,18 @@ jobs:
         run: |
           cd dist
           shasum -a 256 \
-            ClaudeGuard-macOS-Universal.dmg \
-            ClaudeGuard-macOS-Universal.zip \
-            ClaudeGuard-Windows-x64.zip > SHA256SUMS.txt
+            Furci-macOS-Universal.dmg \
+            Furci-macOS-Universal.zip \
+            Furci-Windows-x64.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: claude-guard-packages
+          name: furci-packages
           path: |
-            dist/ClaudeGuard-macOS-Universal.dmg
-            dist/ClaudeGuard-macOS-Universal.zip
-            dist/ClaudeGuard-Windows-x64.zip
+            dist/Furci-macOS-Universal.dmg
+            dist/Furci-macOS-Universal.zip
+            dist/Furci-Windows-x64.zip
             dist/SHA256SUMS.txt
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -98,21 +98,21 @@ jobs:
         run: |
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" \
-              dist/ClaudeGuard-macOS-Universal.dmg \
-              dist/ClaudeGuard-macOS-Universal.zip \
-              dist/ClaudeGuard-Windows-x64.zip \
+              dist/Furci-macOS-Universal.dmg \
+              dist/Furci-macOS-Universal.zip \
+              dist/Furci-Windows-x64.zip \
               dist/SHA256SUMS.txt \
               --repo "${GITHUB_REPOSITORY}" \
               --clobber
           else
             gh release create "${GITHUB_REF_NAME}" \
-              dist/ClaudeGuard-macOS-Universal.dmg \
-              dist/ClaudeGuard-macOS-Universal.zip \
-              dist/ClaudeGuard-Windows-x64.zip \
+              dist/Furci-macOS-Universal.dmg \
+              dist/Furci-macOS-Universal.zip \
+              dist/Furci-Windows-x64.zip \
               dist/SHA256SUMS.txt \
               --repo "${GITHUB_REPOSITORY}" \
               --verify-tag \
-              --title "Claude Guard ${GITHUB_REF_NAME}" \
+              --title "Furci ${GITHUB_REF_NAME}" \
               --generate-notes
           fi
 
@@ -135,15 +135,15 @@ jobs:
           go-version: "1.27.x"
       - uses: actions/download-artifact@v4
         with:
-          name: claude-guard-packages
+          name: furci-packages
           path: dist
       - name: Sign the update manifest
         env:
-          CLAUDE_GUARD_UPDATE_PRIVKEY: ${{ secrets.UPDATE_PRIVATE_KEY }}
-          CLAUDE_GUARD_UPDATE_PUBKEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+          FURCI_UPDATE_PRIVKEY: ${{ secrets.UPDATE_PRIVATE_KEY }}
+          FURCI_UPDATE_PUBKEY: ${{ vars.UPDATE_PUBLIC_KEY }}
           ASSET_BASE: ${{ needs.build.outputs.asset_base }}
         run: |
-          if [[ -z "$CLAUDE_GUARD_UPDATE_PRIVKEY" ]]; then
+          if [[ -z "$FURCI_UPDATE_PRIVKEY" ]]; then
             echo "::error::缺少仓库密钥 UPDATE_PRIVATE_KEY，无法签名更新"
             exit 1
           fi
@@ -163,13 +163,13 @@ jobs:
             echo "::error::缺少仓库密钥 UPDATE_GITHUB_TOKEN（对 $REPO 有 Contents 读写权限的令牌）"
             exit 1
           fi
-          files=(dist/ClaudeGuard-macOS-Universal.dmg dist/ClaudeGuard-macOS-Universal.zip
-                 dist/ClaudeGuard-Windows-x64.zip dist/SHA256SUMS.txt)
+          files=(dist/Furci-macOS-Universal.dmg dist/Furci-macOS-Universal.zip
+                 dist/Furci-Windows-x64.zip dist/SHA256SUMS.txt)
           if gh release view "$GITHUB_REF_NAME" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${files[@]}" --repo "$REPO" --clobber
           else
             gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$REPO" --draft \
-              --title "Claude Guard $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.txt"
+              --title "Furci $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.txt"
           fi
           # The manifest last, and the release made the latest only then: apps never see a
           # manifest whose packages are not all there.
@@ -196,7 +196,7 @@ jobs:
           if [[ -n "$ENDPOINT" ]]; then args+=(--endpoint-url "$ENDPOINT"); fi
           dest="s3://$BUCKET/"
           if [[ -n "$PREFIX" ]]; then dest+="${PREFIX%/}/"; fi
-          for f in ClaudeGuard-macOS-Universal.dmg ClaudeGuard-macOS-Universal.zip ClaudeGuard-Windows-x64.zip SHA256SUMS.txt; do
+          for f in Furci-macOS-Universal.dmg Furci-macOS-Universal.zip Furci-Windows-x64.zip SHA256SUMS.txt; do
             aws s3 cp "dist/$f" "${dest}releases/${GITHUB_REF_NAME}/$f" "${args[@]}"
           done
           # The manifest last: apps never see a manifest whose packages are not all there.

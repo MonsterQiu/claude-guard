@@ -193,8 +193,8 @@ func TestProbeIPPurityOfflineWithMockProxy(t *testing.T) {
 
 func TestAccountProfilesCRUDAndPathSafety(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "cg-home")
-	t.Setenv("CLAUDE_GUARD_HOME", home)
-	t.Setenv("CLAUDE_GUARD_SKIP_RC", "1")
+	t.Setenv("FURCI_HOME", home)
+	t.Setenv("FURCI_SKIP_RC", "1")
 
 	if got := LoadProfiles(); len(got) != 0 {
 		t.Fatalf("expected empty profiles initially, got %+v", got)
@@ -402,7 +402,7 @@ func TestFormatSupportDiagReportRedactionAndLineBudget(t *testing.T) {
 	if len(lines) < 8 || len(lines) > 12 {
 		t.Fatalf("expected 8..12 lines, got %d lines:\n%s", len(lines), report)
 	}
-	if !strings.Contains(report, "Claude Guard 诊断摘要") || !strings.Contains(report, "America/Los_Angeles") || !strings.Contains(report, "原生住宅 · 优") {
+	if !strings.Contains(report, "Furci 诊断摘要") || !strings.Contains(report, "America/Los_Angeles") || !strings.Contains(report, "原生住宅 · 优") {
 		t.Fatalf("report missing expected summary fields:\n%s", report)
 	}
 	if strings.Contains(report, "第 4 条事件") || strings.Contains(report, "第 5 条事件") {

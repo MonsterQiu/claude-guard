@@ -17,8 +17,8 @@ type ideTarget struct {
 }
 
 func discoverIDETargets() []ideTarget {
-	if os.Getenv("CLAUDE_GUARD_SKIP_RC") == "1" {
-		if custom := os.Getenv("CLAUDE_GUARD_TEST_IDE_ROOT"); custom != "" {
+	if os.Getenv("FURCI_SKIP_RC") == "1" {
+		if custom := os.Getenv("FURCI_TEST_IDE_ROOT"); custom != "" {
 			return []ideTarget{
 				{Name: "VS Code", SettingsDir: filepath.Join(custom, "Code", "User")},
 				{Name: "Cursor", SettingsDir: filepath.Join(custom, "Cursor", "User")},

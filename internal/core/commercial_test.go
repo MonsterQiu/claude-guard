@@ -108,7 +108,7 @@ func TestActivationTokenRoundTripAndParseProxyLine(t *testing.T) {
 
 func TestSealedSecretDiskRedactionAndMaskedSummary(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "guard-home")
-	t.Setenv("CLAUDE_GUARD_HOME", home)
+	t.Setenv("FURCI_HOME", home)
 
 	priUser := "buyer_" + randomFixtureVal(t)
 	priSecret := randomFixtureVal(t)
@@ -269,7 +269,7 @@ func TestRelayAllowClaudeOnly403AndTrafficMeter(t *testing.T) {
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("CLAUDE_GUARD_HOME", home)
+	t.Setenv("FURCI_HOME", home)
 
 	// Local target HTTPS server pretending to serve api.anthropic.com
 	responsePayload := strings.Repeat("CLAUDE_STREAM_CHUNK_", 64) // 1280 bytes
@@ -405,7 +405,7 @@ func TestRelayAllowClaudeOnly403AndTrafficMeter(t *testing.T) {
 
 	// Verify uninstall safety: never recreate HomeDir() if missing
 	missingHome := filepath.Join(t.TempDir(), "uninstalled-home")
-	t.Setenv("CLAUDE_GUARD_HOME", missingHome)
+	t.Setenv("FURCI_HOME", missingHome)
 	uninstallMeter := NewTrafficMeter()
 	uninstallMeter.AddBytes(4096)
 	uninstallMeter.RecordBlocked()
@@ -416,7 +416,7 @@ func TestRelayAllowClaudeOnly403AndTrafficMeter(t *testing.T) {
 }
 
 func TestRelayPrimaryToBackupFailoverAndRecovery(t *testing.T) {
-	t.Setenv("CLAUDE_GUARD_HOME", t.TempDir())
+	t.Setenv("FURCI_HOME", t.TempDir())
 
 	primaryTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "FROM_PRIMARY_NODE")
@@ -634,7 +634,7 @@ func TestEvaluateExpiryAndRemoteSubscription(t *testing.T) {
 
 func TestSealedPresetBundleDiscoveryAndApply(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", filepath.Join(tmp, "home"))
+	t.Setenv("FURCI_HOME", filepath.Join(tmp, "home"))
 
 	priPass := randomFixtureVal(t)
 	bakPass := randomFixtureVal(t)
@@ -662,7 +662,7 @@ func TestSealedPresetBundleDiscoveryAndApply(t *testing.T) {
 	}
 
 	presetPath := filepath.Join(tmp, "preset.json")
-	fakeExe := filepath.Join(tmp, "ClaudeGuard")
+	fakeExe := filepath.Join(tmp, "Furci")
 	if err := os.WriteFile(fakeExe, []byte("FAKE_BIN"), 0o755); err != nil {
 		t.Fatal(err)
 	}

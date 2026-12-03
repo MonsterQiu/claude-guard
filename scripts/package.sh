@@ -38,11 +38,11 @@ if [[ ! "$VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+' ]]; then
   print -u2 "版本号无效：'$VERSION'（应形如 1.3.0）"
   exit 1
 fi
-LDFLAGS="-s -w -X claude-guard-desktop/internal/core.Version=$VERSION"
+LDFLAGS="-s -w -X furci/internal/core.Version=$VERSION"
 print "==> 版本 $VERSION"
 
 # 自动更新（可选）：UPDATE_MANIFEST_URL 为签名清单 latest.json 的 HTTPS 地址，UPDATE_PUBLIC_KEY 为
-# `claude-guard gen-update-key` 生成的公钥。两者都设置时写入二进制，应用即可后台自动更新；
+# `furci gen-update-key` 生成的公钥。两者都设置时写入二进制，应用即可后台自动更新；
 # 都不设置时应用没有内置更新源。详见 docs/UPDATES.md。
 if [[ -n "${UPDATE_MANIFEST_URL:-}" || -n "${UPDATE_PUBLIC_KEY:-}" ]]; then
   if [[ -z "${UPDATE_MANIFEST_URL:-}" || -z "${UPDATE_PUBLIC_KEY:-}" ]]; then
@@ -53,38 +53,38 @@ if [[ -n "${UPDATE_MANIFEST_URL:-}" || -n "${UPDATE_PUBLIC_KEY:-}" ]]; then
     print -u2 "更新源地址须以 https:// 开头，且地址和公钥里不能有空格或引号"
     exit 1
   fi
-  LDFLAGS="$LDFLAGS -X claude-guard-desktop/internal/core.BuiltinUpdateURL=$UPDATE_MANIFEST_URL"
-  LDFLAGS="$LDFLAGS -X claude-guard-desktop/internal/core.BuiltinUpdatePublicKey=$UPDATE_PUBLIC_KEY"
+  LDFLAGS="$LDFLAGS -X furci/internal/core.BuiltinUpdateURL=$UPDATE_MANIFEST_URL"
+  LDFLAGS="$LDFLAGS -X furci/internal/core.BuiltinUpdatePublicKey=$UPDATE_PUBLIC_KEY"
   print "==> 内置更新源 $UPDATE_MANIFEST_URL"
 else
   print "==> 未设置 UPDATE_MANIFEST_URL / UPDATE_PUBLIC_KEY，此版本不含内置更新源"
 fi
 
 mkdir -p dist
-APP_BUNDLE="dist/Claude Guard.app"
+APP_BUNDLE="dist/Furci.app"
 rm -rf "$APP_BUNDLE"
 
 print "==> [1/5] 编译 macOS Apple Silicon (arm64) 与 Intel (amd64) 通用二进制..."
-CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="$LDFLAGS" -o dist/claude-guard-darwin-arm64 ./cmd/claude-guard
-CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS" -o dist/claude-guard-darwin-amd64 ./cmd/claude-guard
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="$LDFLAGS" -o dist/furci-darwin-arm64 ./cmd/furci
+CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS" -o dist/furci-darwin-amd64 ./cmd/furci
 
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-/usr/bin/lipo -create -output "$APP_BUNDLE/Contents/MacOS/Claude Guard" \
-  dist/claude-guard-darwin-arm64 dist/claude-guard-darwin-amd64
+/usr/bin/lipo -create -output "$APP_BUNDLE/Contents/MacOS/Furci" \
+  dist/furci-darwin-arm64 dist/furci-darwin-amd64
 
-# 应用图标（用宿主机架构运行，Apple Silicon 与 Intel Mac 都可打包）
-ICON_PNG="dist/icon-512.png"
-go run ./cmd/claude-guard --render-icon "$ICON_PNG"
+# 应用图标（用宿主机架构运行，Apple Silicon 与 Intel Mac 都可打包）：每个尺寸都从矢量直接绘制，
+# 小尺寸会加粗线条，不靠缩小 1024 的图
+ICON_PNG="dist/icon-1024.png"
+go build -o dist/render-icon ./cmd/furci
+dist/render-icon --render-icon "$ICON_PNG" 1024
 
 ICONSET_DIR="dist/AppIcon.iconset"
 rm -rf "$ICONSET_DIR" && mkdir -p "$ICONSET_DIR"
-cp "$ICON_PNG" "$ICONSET_DIR/icon_512x512.png"
-for sz in 16 32 128 256; do
-  /usr/bin/sips -z $sz $sz "$ICON_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
-  sz2=$(( sz * 2 ))
-  /usr/bin/sips -z $sz2 $sz2 "$ICON_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
+for sz in 16 32 128 256 512; do
+  dist/render-icon --render-icon "$ICONSET_DIR/icon_${sz}x${sz}.png" $sz
+  dist/render-icon --render-icon "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" $(( sz * 2 ))
 done
-cp "$ICON_PNG" "$ICONSET_DIR/icon_512x512@2x.png"
+rm -f dist/render-icon
 /usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSET_DIR"
 
@@ -94,17 +94,17 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>Claude Guard</string>
+  <string>Furci</string>
   <key>CFBundleDisplayName</key>
-  <string>Claude Guard</string>
+  <string>Furci</string>
   <key>CFBundleIdentifier</key>
-  <string>com.claudeguard.desktop</string>
+  <string>com.furci.desktop</string>
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
   <key>CFBundleExecutable</key>
-  <string>Claude Guard</string>
+  <string>Furci</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundlePackageType</key>
@@ -128,49 +128,49 @@ else
 fi
 
 print "==> [3/5] 交叉编译 Windows 64 位桌面版 (.exe，内嵌图标、版本信息与 DPI 清单)..."
-SYSO="cmd/claude-guard/rsrc_windows_amd64.syso"
+SYSO="cmd/furci/rsrc_windows_amd64.syso"
 go run github.com/tc-hib/go-winres@v0.3.3 simply \
   --arch amd64 --manifest gui --icon "$ICON_PNG" \
-  --product-name "Claude Guard" --file-description "Claude Guard 防直连保护" \
+  --product-name "Furci" --file-description "Furci 防直连保护" \
   --product-version "$VERSION" --file-version "$VERSION" \
-  --original-filename "ClaudeGuard-windows-amd64.exe" \
-  --out cmd/claude-guard/rsrc
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS -H=windowsgui" -o dist/ClaudeGuard-windows-amd64.exe ./cmd/claude-guard
+  --original-filename "Furci-windows-amd64.exe" \
+  --out cmd/furci/rsrc
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS -H=windowsgui" -o dist/Furci-windows-amd64.exe ./cmd/furci
 rm -f "$SYSO"
 SYSO=""
 
 print "==> [4/5] 生成 macOS 拖拽镜像 (.dmg) 与双端压缩包 (.zip)..."
-rm -f dist/ClaudeGuard-macOS-Universal.dmg dist/ClaudeGuard-macOS-Universal.zip dist/ClaudeGuard-Windows-x64.zip
-(cd dist && /usr/bin/ditto -c -k --keepParent "Claude Guard.app" "ClaudeGuard-macOS-Universal.zip")
-(cd dist && /usr/bin/zip -q -j "ClaudeGuard-Windows-x64.zip" "ClaudeGuard-windows-amd64.exe")
+rm -f dist/Furci-macOS-Universal.dmg dist/Furci-macOS-Universal.zip dist/Furci-Windows-x64.zip
+(cd dist && /usr/bin/ditto -c -k --keepParent "Furci.app" "Furci-macOS-Universal.zip")
+(cd dist && /usr/bin/zip -q -j "Furci-Windows-x64.zip" "Furci-windows-amd64.exe")
 
 if [[ -n "${CODESIGN_IDENTITY:-}" && -n "${NOTARY_PROFILE:-}" ]]; then
   print "==> 公证 macOS 应用（可能需要几分钟）..."
-  /usr/bin/xcrun notarytool submit dist/ClaudeGuard-macOS-Universal.zip --keychain-profile "$NOTARY_PROFILE" --wait
+  /usr/bin/xcrun notarytool submit dist/Furci-macOS-Universal.zip --keychain-profile "$NOTARY_PROFILE" --wait
   /usr/bin/xcrun stapler staple "$APP_BUNDLE"
-  rm -f dist/ClaudeGuard-macOS-Universal.zip
-  (cd dist && /usr/bin/ditto -c -k --keepParent "Claude Guard.app" "ClaudeGuard-macOS-Universal.zip")
+  rm -f dist/Furci-macOS-Universal.zip
+  (cd dist && /usr/bin/ditto -c -k --keepParent "Furci.app" "Furci-macOS-Universal.zip")
 fi
 
 DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/cg-dmg.XXXXXX")"
-cp -R "$APP_BUNDLE" "$DMG_STAGE/Claude Guard.app"
+cp -R "$APP_BUNDLE" "$DMG_STAGE/Furci.app"
 ln -s /Applications "$DMG_STAGE/Applications"
-/usr/bin/hdiutil create -volname "Claude Guard" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/ClaudeGuard-macOS-Universal.dmg" >/dev/null
+/usr/bin/hdiutil create -volname "Furci" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/Furci-macOS-Universal.dmg" >/dev/null
 rm -rf "$DMG_STAGE"
 DMG_STAGE=""
 
 if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
-  /usr/bin/codesign --force --timestamp -s "$CODESIGN_IDENTITY" dist/ClaudeGuard-macOS-Universal.dmg
+  /usr/bin/codesign --force --timestamp -s "$CODESIGN_IDENTITY" dist/Furci-macOS-Universal.dmg
 fi
 if [[ -n "${CODESIGN_IDENTITY:-}" && -n "${NOTARY_PROFILE:-}" ]]; then
-  /usr/bin/xcrun notarytool submit dist/ClaudeGuard-macOS-Universal.dmg --keychain-profile "$NOTARY_PROFILE" --wait
-  /usr/bin/xcrun stapler staple dist/ClaudeGuard-macOS-Universal.dmg
+  /usr/bin/xcrun notarytool submit dist/Furci-macOS-Universal.dmg --keychain-profile "$NOTARY_PROFILE" --wait
+  /usr/bin/xcrun stapler staple dist/Furci-macOS-Universal.dmg
 fi
 
 print "==> [5/5] 打包完成："
 ls -lh \
-  dist/ClaudeGuard-macOS-Universal.dmg \
-  dist/ClaudeGuard-macOS-Universal.zip \
-  dist/ClaudeGuard-Windows-x64.zip \
-  "$APP_BUNDLE/Contents/MacOS/Claude Guard" \
-  dist/ClaudeGuard-windows-amd64.exe
+  dist/Furci-macOS-Universal.dmg \
+  dist/Furci-macOS-Universal.zip \
+  dist/Furci-Windows-x64.zip \
+  "$APP_BUNDLE/Contents/MacOS/Furci" \
+  dist/Furci-windows-amd64.exe

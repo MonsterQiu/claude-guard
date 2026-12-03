@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 func sampleSnapshot() core.StatusSnapshot {
@@ -47,7 +47,7 @@ func TestRenderEveryPage(t *testing.T) {
 	upstream.UpstreamSummary = "美西原生独享 · 预置加密节点"
 	upstream.BackupConfigured = true
 	upstream.PoolCount = 3
-	upstream.UpdateURL = "https://updates.claude-guard.example/latest.json"
+	upstream.UpdateURL = "https://updates.furci.example/latest.json"
 	upstream.UpdateAvailableVersion = "1.5.0"
 	upstream.ExpiresAt = "2026-12-01"
 	upstream.DaysRemaining = 2
@@ -271,7 +271,7 @@ func TestBundledUpstreamDraftNeverExposesCredentials(t *testing.T) {
 
 func TestEventLogRoundTrip(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", home)
+	t.Setenv("FURCI_HOME", home)
 
 	d := &DesktopUI{}
 	d.logEvent(toneGood, "已开启防直连保护")
@@ -291,7 +291,7 @@ func TestEventLogRoundTrip(t *testing.T) {
 
 func TestEventLogDoesNotRecreateHome(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "gone")
-	t.Setenv("CLAUDE_GUARD_HOME", home)
+	t.Setenv("FURCI_HOME", home)
 
 	(&DesktopUI{}).logEvent(toneNeutral, "已还原全部终端配置并清除本地数据")
 	if _, err := os.Stat(home); !os.IsNotExist(err) {
@@ -301,7 +301,7 @@ func TestEventLogDoesNotRecreateHome(t *testing.T) {
 
 func TestEventLogTrims(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("CLAUDE_GUARD_HOME", home)
+	t.Setenv("FURCI_HOME", home)
 	line := strings.Repeat("x", 1000) + "\n"
 	if err := os.WriteFile(eventLogPath(), []byte(strings.Repeat("2026-11-28 19:18:00\tOK\t"+line, 300)), 0o600); err != nil {
 		t.Fatal(err)
@@ -371,18 +371,18 @@ func TestFullExitIPDisplayInTilesAndTray(t *testing.T) {
 	if val != "美国" || tn != toneGood || !strings.Contains(capStr, "198.51.100.127") || strings.Contains(capStr, "*.*") {
 		t.Fatalf("exitTile must show full unmasked IP, got val=%q cap=%q tn=%v", val, capStr, tn)
 	}
-	if got := d.trayStatusLine(); got != "Claude Guard：保护中 · 美国 (198.51.100.127)" {
+	if got := d.trayStatusLine(); got != "Furci：保护中 · 美国 (198.51.100.127)" {
 		t.Fatalf("unexpected trayStatusLine: %q", got)
 	}
 
 	d.snap.ChannelMode = core.ChannelUpstream
-	if got := d.trayStatusLine(); got != "Claude Guard：专属IP · 美国 (198.51.100.127)" {
+	if got := d.trayStatusLine(); got != "Furci：专属IP · 美国 (198.51.100.127)" {
 		t.Fatalf("unexpected upstream trayStatusLine: %q", got)
 	}
 
 	// Fallback to ExitIPMasked only when ExitIP is empty
 	d.snap.ExitIP = ""
-	if got := d.trayStatusLine(); got != "Claude Guard：专属IP · 美国 (198.51.*.*)" {
+	if got := d.trayStatusLine(); got != "Furci：专属IP · 美国 (198.51.*.*)" {
 		t.Fatalf("expected fallback to ExitIPMasked when ExitIP empty, got %q", got)
 	}
 }

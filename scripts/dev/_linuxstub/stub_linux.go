@@ -1,5 +1,5 @@
 // Dev-only stand-in for the platform adapter, so the UI can be tested and its
-// previews rendered on Linux, which Claude Guard does not support. It is never
+// previews rendered on Linux, which Furci does not support. It is never
 // built into the app: scripts/dev/linux.sh overlays it for its own runs, and the
 // "_" directory keeps it out of ./... patterns.
 
@@ -10,7 +10,7 @@ package platform
 import (
 	"context"
 
-	"claude-guard-desktop/internal/core"
+	"furci/internal/core"
 )
 
 type linuxStub struct{}

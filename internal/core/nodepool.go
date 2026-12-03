@@ -669,7 +669,7 @@ func splitInlinePoolComment(line string) (body, comment string) {
 
 func newEphemeralProbeMeter() *TrafficMeter {
 	return &TrafficMeter{
-		customPath: filepath.Join(os.TempDir(), "claude-guard-ephemeral-pool-probe-nonexistent", "traffic.json"),
+		customPath: filepath.Join(os.TempDir(), "furci-ephemeral-pool-probe-nonexistent", "traffic.json"),
 	}
 }
 

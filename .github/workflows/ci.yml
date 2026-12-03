@@ -23,7 +23,7 @@ jobs:
           for target in darwin/arm64 darwin/amd64 windows/amd64; do
             echo "::group::$target"
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go vet ./...
-            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/claude-guard
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/furci
             echo "::endgroup::"
           done
 

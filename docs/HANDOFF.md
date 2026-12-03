@@ -4,7 +4,7 @@
 
 ## 项目一句话
 
-Claude Guard：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows 托盘应用，只对 Claude（终端 `claude`、桌面端、编辑器插件）生效的防直连与专属静态 IP 中转工具。同一个二进制也作为终端 `claude` 的包装器运行（`__shim` / `__wrap`），所以**不要在 `init()` 里做任何耗时工作**。
+Furci：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows 托盘应用，只对 Claude（终端 `claude`、桌面端、编辑器插件）生效的防直连与专属静态 IP 中转工具。同一个二进制也作为终端 `claude` 的包装器运行（`__shim` / `__wrap`），所以**不要在 `init()` 里做任何耗时工作**。
 
 ## 已完成
 
@@ -16,10 +16,10 @@ Claude Guard：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows
 | 可靠性：崩溃后遗留冻结的恢复、巡检改用 Cloudflare、多进程流量合并 | PR #2，`docs/OPTIMIZATION.md` 第 25–27 项 |
 | 订阅自动续期（每天一次，临期每 3 小时）+ 到期前 3 天每日通知；续期不重启中转；修复中转启动竞态（第 28 项） | PR #2，`internal/platform/subscription.go` |
 | Windows 普通用户一键启用 WFP 内核拦截：UAC 启动只挂规则的管理员助手进程，Guard 与 Claude 仍为普通权限（第 29 项，需真机验证） | PR #2，`internal/platform/elevate_windows.go` |
-| 诊断页自检历史（最近 30 条存于 `~/.claude-guard/selftests.jsonl`，显示 7 条） | PR #2 |
+| 诊断页自检历史（最近 30 条存于 `~/.furci/selftests.jsonl`，显示 7 条） | PR #2 |
 | macOS 真机崩溃恢复验证：子进程 `SIGSTOP` 急停后模拟崩溃重启（保护开/关双路径）自动安全解冻 | v1.4.0，`internal/platform/freeze_darwin_test.go` |
 | 终端 `claude` 启动提速：复用 60 秒内合规出口缓存 + `40ms` 本地端口秒探，网络/配置变化即刻失效（第 30 项） | v1.4.0，`internal/core/fastcheck.go`、「防护」页 |
-| Windows 登录计划任务免重复弹 UAC：注册 `ClaudeGuardWFPHelper`（`__wfp-daemon`）静默挂载动态 WFP 规则（第 31 项） | v1.4.0，`internal/platform/wfp_task.go`、`elevate_windows.go`、「防护」页 |
+| Windows 登录计划任务免重复弹 UAC：注册 `FurciWFPHelper`（`__wfp-daemon`）静默挂载动态 WFP 规则（第 31 项） | v1.4.0，`internal/platform/wfp_task.go`、`elevate_windows.go`、「防护」页 |
 | 客户端 Ed25519 签名自动更新：支持自有 HTTPS / S3 / R2 清单验签、SHA-256 校验与原子替换（第 32 项） | v1.4.0，`internal/core/updater.go`、`scripts/sign-release.sh`、「系统」页 |
 | 多节点池按纯净度 / 延迟自动择优：并发探测评分、防风控粘性切换与同国备用节点配对（第 33 项） | v1.4.0，`internal/core/nodepool.go`、「网络」页与专属 IP 弹窗 |
 | 用户端自动更新：后台检查（启动 2 分钟后、每 6 小时）、自动下载验证安装、「重启并更新」、更新后通知；无公钥拒绝安装；没有本地代理时经专属 IP 下载；发版时自动内置更新源、签名并发布到 GitHub 公开仓库或 S3 / R2（第 35 项） | `internal/platform/autoupdate.go`、`internal/core/updater.go`、`cmd/sign-release`、`.github/workflows/build.yml`、`docs/UPDATES.md` |
@@ -28,22 +28,22 @@ Claude Guard：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows
 
 1. ✅ **真机验证**：已完成 macOS 真实进程 `SIGSTOP` 冻结 → 模拟崩溃 → 重启自动恢复验证（`freeze_darwin_test.go`），以及订阅续期/换节点落盘 `enc1:` 密文核验。
 2. ✅ **终端 `claude` 启动提速**：已实现 60 秒内合规出口缓存（`verified_exit.json`）+ `40ms` 本地回环端口存活快检，「防护」页可随时开关。
-3. ✅ **Windows 开机自启时自动提权**：已支持注册当前用户登录触发的 `ClaudeGuardWFPHelper` 计划任务（`__wfp-daemon`），单次 UAC 授权后跨重启免弹窗保持普通权限运行 Claude。
+3. ✅ **Windows 开机自启时自动提权**：已支持注册当前用户登录触发的 `FurciWFPHelper` 计划任务（`__wfp-daemon`），单次 UAC 授权后跨重启免弹窗保持普通权限运行 Claude。
 4. ✅ **自动更新**：已内置 Ed25519 清单与安装包双层签名校验（`gen-update-key` / `sign-release` / `./scripts/sign-release.sh`），支持私有 HTTPS / S3 / R2 源。
 5. ✅ **多节点池按延迟 / 纯净度自动选择**：已实现 70% 纯净度 + 30% 延迟综合评分、18 分粘性防跳变阈值与同国家备用节点自动配对，所有预置候选节点均以 `enc1:` 密文落盘。
 
 ## 需要负责人做的
 
-- **启用自动更新**（一次性，步骤见 `docs/UPDATES.md`）：本机生成签名密钥（`go run ./cmd/claude-guard gen-update-key`），私钥存为仓库密钥 `UPDATE_PRIVATE_KEY`、公钥存为仓库变量 `UPDATE_PUBLIC_KEY`；选择发布位置（GitHub 公开仓库 `UPDATE_GITHUB_REPO` + `UPDATE_GITHUB_TOKEN`，或 S3 / R2）。之后把版本号改动（`mygo.json`、`internal/core/types.go`，更新内容写在 `docs/releases/v<版本号>.md`）合并到 main，CI 通过后自动打 tag 并发布更新；也可手动推送 `v*` tag。v1.4.2 及更早的用户需要手动更新一次。
+- **启用自动更新**（一次性，步骤见 `docs/UPDATES.md`）：本机生成签名密钥（`go run ./cmd/furci gen-update-key`），私钥存为仓库密钥 `UPDATE_PRIVATE_KEY`、公钥存为仓库变量 `UPDATE_PUBLIC_KEY`；选择发布位置（GitHub 公开仓库 `UPDATE_GITHUB_REPO` + `UPDATE_GITHUB_TOKEN`，或 S3 / R2）。之后把版本号改动（`mygo.json`、`internal/core/types.go`，更新内容写在 `docs/releases/v<版本号>.md`）合并到 main，CI 通过后自动打 tag 并发布更新；也可手动推送 `v*` tag。v1.4.2 及更早的用户需要手动更新一次。
 - **真机验证第 35 项**：macOS 与 Windows 上「重启并更新」后以新版本重新打开。
 
 ## 开发环境要点
 
-- 云端环境：用名为 **claude-guard** 的环境（全网络，启动脚本自动 `go mod download`）。
+- 云端环境：用名为 **furci** 的环境（全网络，启动脚本自动 `go mod download`）。
 - 应用不支持 Linux，但 `scripts/dev/linux.sh` 会临时替换一个平台层桩：
   - `scripts/dev/linux.sh test`：跑 core / platform / UI 测试；
   - `scripts/dev/linux.sh preview`：把各页面渲染成 PNG 到 `dist/preview/`，改界面后用它截图核对。
-- 发布前检查（与 CI 相同）：`gofmt -l cmd internal` 为空；`darwin/arm64`、`darwin/amd64`、`windows/amd64` 下 `go vet ./...` 与 `go build ./cmd/claude-guard`；`go test -race ./internal/core/...`。
+- 发布前检查（与 CI 相同）：`gofmt -l cmd internal` 为空；`darwin/arm64`、`darwin/amd64`、`windows/amd64` 下 `go vet ./...` 与 `go build ./cmd/furci`；`go test -race ./internal/core/...`。
 - 平台相关行为（Seatbelt、WFP、急停冻结、系统通知）只能在真机验证，`docs/OPTIMIZATION.md` 每项都写了测试方法。
 
 ## 其他已知情况
