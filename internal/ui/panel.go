@@ -145,6 +145,14 @@ type DesktopUI struct {
 	modalBusy          bool
 	modalFeedback      string
 	modalLevel         int
+	upTest             *core.UpstreamTestResult // the last test of the draft, shown as a card
+
+	// First-use guide (onboarding.go)
+	obDone            bool   // finished or skipped in this run
+	obDraftLoaded     bool   // the editor's draft was loaded for it
+	obParsed          bool   // the pasted code was recognized
+	obAction          string // "parse", "test" or "save": which step the editor's feedback belongs to
+	obEnableAfterSave bool   // turn protection on once the node is saved
 
 	// Multi-Account Profile modal state
 	showProfileModal     bool
@@ -220,7 +228,9 @@ type Preview struct {
 	OpenProfileModal  bool
 	Profiles          []core.AccountProfile
 	Test              *core.SelfTestResult
-	Events            [][3]string // time, tone ("ok"/"warn"/"err"/""), text
+	UpstreamTest      *core.UpstreamTestResult // shown in the node editor, or in the first-use guide
+	OnboardingLine    string                   // a code pasted into the first-use guide
+	Events            [][3]string              // time, tone ("ok"/"warn"/"err"/""), text
 	History           []core.SelfTestRecord
 	Width             int
 	Height            int
@@ -289,9 +299,13 @@ func RenderPreview(pv Preview) *image.RGBA {
 		d.upUser = ""
 		d.upPass = ""
 	}
-	if pv.OpenUpstreamModal {
-		d.modalFeedback = "连通正常：美国 · 198.51.100.24 · ISP 住宅（借道 :7890）"
-		d.modalLevel = 1
+	d.upTest = pv.UpstreamTest
+	if pv.OnboardingLine != "" {
+		d.obDraftLoaded = true
+		d.upQuickLine = pv.OnboardingLine
+		d.obParsed = true
+		d.obAction = "parse"
+		d.modalFeedback, d.modalLevel = "已识别激活码：美西原生独享 · 到期 2027-01-31", 1
 	}
 	if d.page == "" {
 		d.page = pageOverview
@@ -481,6 +495,7 @@ func (d *DesktopUI) openUpstreamEditor() {
 	d.upQuickLine = ""
 	d.modalFeedback = ""
 	d.modalLevel = 0
+	d.upTest = nil
 	d.showUpstreamModal = true
 }
 
@@ -1377,6 +1392,7 @@ func (d *DesktopUI) triggerTestUpstreamModal() {
 	if d.modalBusy {
 		return
 	}
+	d.upTest = nil
 	u, err := d.buildUpstreamFromDraft()
 	if err != nil {
 		d.modalFeedback = err.Error()
@@ -1384,12 +1400,12 @@ func (d *DesktopUI) triggerTestUpstreamModal() {
 		return
 	}
 	d.modalBusy = true
-	d.modalFeedback = "正在测试连通性…"
+	d.modalFeedback = "正在测试连通性和纯净度…"
 	d.modalLevel = 0
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 16*time.Second)
 		defer cancel()
-		info, chainPort, err := d.ctrl.TestUpstreamCandidate(ctx, u)
+		res, err := d.ctrl.TestUpstreamCandidate(ctx, u)
 		d.dispatchUI(func() {
 			d.modalBusy = false
 			if err != nil {
@@ -1397,26 +1413,9 @@ func (d *DesktopUI) triggerTestUpstreamModal() {
 				d.modalLevel = 2
 				return
 			}
-			if !info.Reachable {
-				d.modalFeedback = "无法连通：" + info.Message
-				d.modalLevel = 2
-				return
-			}
-			via := "直连"
-			if chainPort > 0 {
-				via = fmt.Sprintf("借道 :%d", chainPort)
-			}
-			if info.Restricted {
-				d.modalFeedback = fmt.Sprintf("警告：该 IP 位于受限区 %s (%s)", info.CountryName, info.DisplayIP())
-				d.modalLevel = 2
-				return
-			}
-			nodeTag := info.NodeLabel
-			if nodeTag == "" {
-				nodeTag = "合规节点"
-			}
-			d.modalFeedback = fmt.Sprintf("连通正常：%s · %s · %s（%s）", info.CountryName, info.DisplayIP(), nodeTag, via)
-			d.modalLevel = 1
+			d.modalFeedback = ""
+			d.modalLevel = 0
+			d.upTest = &res
 		})
 	}()
 }
@@ -1552,9 +1551,18 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 			if err != nil {
 				d.modalFeedback = "保存失败：" + err.Error()
 				d.modalLevel = 2
+				d.obEnableAfterSave = false
 				return
 			}
 			d.showUpstreamModal = false
+			if d.obEnableAfterSave {
+				d.obEnableAfterSave = false
+				d.finishOnboarding()
+				if !snap.Enabled {
+					d.switchOn = true
+					d.triggerToggle(true)
+				}
+			}
 			if snap.ExitReachable && !snap.ExitRestricted {
 				d.report(toneGood, fmt.Sprintf("专属 IP 已就绪：%s (%s)", snap.ExitCountryName, snap.DisplayExitIP()))
 			} else {

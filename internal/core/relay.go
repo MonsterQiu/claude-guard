@@ -902,6 +902,14 @@ func (r *RelayServer) localChainPort(selfPort int) int {
 	return r.chainPort
 }
 
+// FoundLocalProxyPort is the local proxy port the last look for one found, 0
+// for none or when no connection has looked yet (as in direct mode).
+func (r *RelayServer) FoundLocalProxyPort() int {
+	r.chainMu.Lock()
+	defer r.chainMu.Unlock()
+	return r.chainPort
+}
+
 // ForgetLocalProxy makes the next connection look for the local proxy
 // again, as after a network change or a failed dial through it.
 func (r *RelayServer) ForgetLocalProxy() {

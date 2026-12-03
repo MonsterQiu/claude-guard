@@ -16,6 +16,11 @@ import (
 // ── 概览 Overview ────────────────────────────────────────────────────────────
 
 func (d *DesktopUI) overviewPage(c *ui.Context, p palette) {
+	if d.showOnboarding() {
+		d.onboardingCard(c, p)
+		d.recentActivity(c, p)
+		return
+	}
 	d.heroCard(c, p)
 
 	ui.Row(c).Gap(12).Children(func() {
@@ -34,7 +39,10 @@ func (d *DesktopUI) overviewPage(c *ui.Context, p palette) {
 	if d.snap.ChannelMode == core.ChannelUpstream || d.snap.TotalTrafficBytes > 0 || d.snap.ExpiresAt != "" {
 		d.usageStrip(c, p)
 	}
+	d.recentActivity(c, p)
+}
 
+func (d *DesktopUI) recentActivity(c *ui.Context, p palette) {
 	section(c, p, "最近活动", func() {
 		if len(d.events) > 0 && linkButton(c, p, "全部") {
 			d.page = pageDiag
@@ -1118,6 +1126,9 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 			toggleSwitch(c, p, &d.upAllowClaudeOnly, "只放行 Claude 域名", d.modalBusy)
 		})
 
+		if d.upTest != nil {
+			testResultCard(c, p, *d.upTest)
+		}
 		dialogFeedback(c, p, d.modalFeedback, d.modalLevel)
 
 		ui.Row(c).Gap(8).Padding(4, 0, 0, 0).Shrink(0).Children(func() {

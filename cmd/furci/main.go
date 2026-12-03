@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
@@ -817,6 +818,13 @@ func renderPreviewFiles(outDir string) int {
 	snapOff.Enabled = false
 	snapOff.AutoPort = false
 
+	snapNew := snapOff
+	snapNew.UpstreamConfigured = false
+	snapNew.UpstreamSummary = ""
+	snapNew.ProxyPortOpen = false
+	snapNew.ExitReachable = false
+	snapNew.TotalTrafficBytes, snapNew.TodayTrafficBytes = 0, 0
+
 	snapElevate := snapOn
 	snapElevate.Platform = "windows"
 	snapElevate.ElevationAvailable = true
@@ -915,6 +923,21 @@ func renderPreviewFiles(outDir string) int {
 		{Time: "2026-11-28 21:40", Passed: 4, Total: 5, Worst: "warn", Country: "US", LatencyMs: 310, PurityScore: 61},
 	}
 
+	usExit := core.ExitInfo{Reachable: true, RawIP: "198.51.100.24", CountryCode: "US", CountryName: "美国", NodeType: "isp", NodeLabel: "ISP 住宅", LatencyMillis: 118}
+	testOK := core.UpstreamTestResult{Exit: usExit, ChainPort: 7890, LocalProxy: 7890, DialMode: core.DialAuto,
+		Purity: core.PurityResult{Checked: true, Score: 96, Grade: core.PurityGradeNative}}
+	core.ExplainUpstreamTest(&testOK, nil, false)
+	testDirect := core.UpstreamTestResult{Exit: usExit, LocalProxy: 7890, DialMode: core.DialAuto,
+		Purity: core.PurityResult{Checked: true, Score: 88, Grade: core.PurityGradeBroadcast}}
+	core.ExplainUpstreamTest(&testDirect, nil, false)
+	testFail := core.UpstreamTestResult{DialMode: core.DialAuto}
+	core.ExplainUpstreamTest(&testFail, errors.New("dial tcp 198.51.100.24:10002: i/o timeout"), true)
+	hostingExit := usExit
+	hostingExit.NodeType, hostingExit.NodeLabel, hostingExit.LatencyMillis = "hosting", "机房节点", 204
+	testHosting := core.UpstreamTestResult{Exit: hostingExit, DialMode: core.DialDirect,
+		Purity: core.PurityResult{Checked: true, Score: 52, Grade: core.PurityGradeHosting}}
+	core.ExplainUpstreamTest(&testHosting, nil, false)
+
 	previews := []struct {
 		name string
 		pv   uiapp.Preview
@@ -922,12 +945,18 @@ func renderPreviewFiles(outDir string) int {
 		{"overview", uiapp.Preview{Snap: snapSoon, Page: "overview", Feedback: okMsg, Tone: 1, Events: events}},
 		{"overview_dark", uiapp.Preview{Snap: snapOn, Page: "overview", Feedback: okMsg, Tone: 1, Events: events, Dark: true}},
 		{"overview_blocked", uiapp.Preview{Snap: snapBlocked, Page: "overview", Feedback: "已阻止启动：未检测到运行中的代理软件", Tone: 3, Events: events}},
+		{"overview_onboarding", uiapp.Preview{Snap: snapNew, Page: "overview"}},
+		{"overview_onboarding_tested", uiapp.Preview{Snap: snapNew, Page: "overview", OnboardingLine: "cg1://example", UpstreamTest: &testOK}},
+		{"overview_onboarding_fail_dark", uiapp.Preview{Snap: snapNew, Page: "overview", OnboardingLine: "cg1://example", UpstreamTest: &testFail, Dark: true}},
 		{"overview_update", uiapp.Preview{Snap: snapUpdateAvail, Page: "overview", Events: events}},
 		{"overview_update_ready", uiapp.Preview{Snap: snapUpdateReady, Page: "overview", Events: events}},
 		{"overview_update_ready_dark", uiapp.Preview{Snap: snapUpdateReady, Page: "overview", Events: events, Dark: true}},
 		{"network", uiapp.Preview{Snap: snapLocal, Page: "network", Events: events}},
 		{"network_upstream", uiapp.Preview{Snap: snapOn, Page: "network", Feedback: "择优完成：主用 美西原生独享 · 预置加密节点（US · 原生住宅 · 96分 · 118ms） · 同国备用 美西备选 · 预置加密节点", Tone: 1, Events: events}},
-		{"network_modal", uiapp.Preview{Snap: snapOn, Page: "network", OpenUpstreamModal: true, BundledUpstream: true, AdvancedOpen: true, Events: events}},
+		{"network_modal", uiapp.Preview{Snap: snapOn, Page: "network", OpenUpstreamModal: true, BundledUpstream: true, AdvancedOpen: true, Events: events, UpstreamTest: &testOK}},
+		{"network_modal_direct_dark", uiapp.Preview{Snap: snapOn, Page: "network", OpenUpstreamModal: true, Events: events, UpstreamTest: &testDirect, Dark: true}},
+		{"network_modal_fail", uiapp.Preview{Snap: snapOn, Page: "network", OpenUpstreamModal: true, Events: events, UpstreamTest: &testFail}},
+		{"network_modal_hosting", uiapp.Preview{Snap: snapOn, Page: "network", OpenUpstreamModal: true, Events: events, UpstreamTest: &testHosting}},
 		{"network_manual_dark", uiapp.Preview{Snap: snapOff, Page: "network", PortMode: 1, Dark: true}},
 		{"profiles", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, Feedback: "已保存分身「工作账号」", Tone: 1, Events: events}},
 		{"profiles_modal", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, OpenProfileModal: true, Events: events}},
