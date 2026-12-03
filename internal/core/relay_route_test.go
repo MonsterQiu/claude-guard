@@ -132,6 +132,9 @@ func newRouteFixture(t *testing.T, proxyMode, dialMode string) *routeFixture {
 		DialMode: dialMode,
 	}, func() int { return f.proxy.port })
 	f.relay.chainAttemptTimeout = 300 * time.Millisecond
+	f.relay.lookupIPFn = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("198.51.100.5")}}, nil
+	}
 	f.relay.dialDirectFn = func(ctx context.Context, _ string) (net.Conn, error) {
 		f.directDials.Add(1)
 		if f.directDown.Load() {

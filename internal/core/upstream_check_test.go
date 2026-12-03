@@ -73,6 +73,24 @@ func TestExplainUpstreamTestReachable(t *testing.T) {
 	if !res.OK || !strings.Contains(res.Problem, "41 分") {
 		t.Fatalf("low purity: OK=%v Problem=%q", res.OK, res.Problem)
 	}
+
+	res = UpstreamTestResult{
+		Exit:   ExitInfo{Reachable: true, NodeType: "isp"},
+		Purity: PurityResult{Checked: true, Score: 72, RiskFlags: []string{"VPN", "代理"}},
+	}
+	ExplainUpstreamTest(&res, nil, false)
+	if !res.OK || !strings.Contains(res.Problem, "VPN、代理") {
+		t.Fatalf("risk flags on ISP: OK=%v Problem=%q", res.OK, res.Problem)
+	}
+
+	res = UpstreamTestResult{
+		Exit:   ExitInfo{Reachable: true, CountryCode: "HK"},
+		Purity: PurityResult{Checked: true, Score: 0, Grade: PurityGradeRestricted},
+	}
+	ExplainUpstreamTest(&res, nil, false)
+	if res.OK || !strings.Contains(res.Problem, "受限地区") {
+		t.Fatalf("restricted purity grade must fail: OK=%v Problem=%q", res.OK, res.Problem)
+	}
 }
 
 func TestUpstreamTestRoute(t *testing.T) {

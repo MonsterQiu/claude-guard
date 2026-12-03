@@ -1403,7 +1403,7 @@ func (d *DesktopUI) triggerTestUpstreamModal() {
 	d.modalFeedback = "正在测试连通性和纯净度…"
 	d.modalLevel = 0
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 16*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
 		defer cancel()
 		res, err := d.ctrl.TestUpstreamCandidate(ctx, u)
 		d.dispatchUI(func() {
@@ -1878,7 +1878,7 @@ func (d *DesktopUI) triggerSelfTest() {
 	d.progress("正在自检…")
 	start := time.Now()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		res := d.ctrl.RunSelfTest(ctx)
 		d.dispatchUI(func() {

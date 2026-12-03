@@ -67,16 +67,26 @@ func testResultCard(c *ui.Context, p palette, r core.UpstreamTestResult) {
 			}
 			metric(c, p, "延迟", latency, p.label, "")
 			purity, col := "—", p.label
-			if r.Purity.Checked && r.Purity.Score > 0 {
+			tip := r.Purity.Grade
+			if d := strings.TrimSpace(r.Purity.NativeDetail); d != "" {
+				if tip != "" {
+					tip += " · " + d
+				} else {
+					tip = d
+				}
+			}
+			if r.Purity.Checked && (r.Purity.Score > 0 || r.Purity.Grade == core.PurityGradeRestricted) {
 				purity = fmt.Sprintf("%d 分", r.Purity.Score)
 				switch {
-				case r.Purity.Score >= 80:
+				case r.Purity.Grade == core.PurityGradeRestricted:
+					col = p.redText
+				case r.Purity.Score >= 80 && len(r.Purity.RiskFlags) == 0:
 					col = p.greenText
-				case r.Purity.Score < 60:
+				case r.Purity.Score < 60 || len(r.Purity.RiskFlags) > 0:
 					col = p.orangeText
 				}
 			}
-			metric(c, p, "纯净度", purity, col, r.Purity.Grade)
+			metric(c, p, "纯净度", purity, col, tip)
 			metric(c, p, "线路", r.RouteText(), p.label, "")
 		})
 
@@ -84,6 +94,8 @@ func testResultCard(c *ui.Context, p palette, r core.UpstreamTestResult) {
 			cardNote(c, p, WarnSVG, p.orangeText, r.Problem, r.Fix)
 		} else if !r.OK && r.Fix != "" {
 			cardNote(c, p, InfoSVG, p.secondary, r.Fix, "")
+		} else if r.OK && strings.TrimSpace(r.Purity.NativeDetail) != "" {
+			ui.Text(c, r.Purity.NativeDetail).FontSize(textSmall).TextColor(p.secondary).SingleLine()
 		}
 		if note := r.RouteNote(); note != "" {
 			cardNote(c, p, InfoSVG, p.secondary, note, "")

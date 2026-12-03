@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -113,10 +115,13 @@ func TestComputePurityScore(t *testing.T) {
 }
 
 func TestProbeIPPurityOfflineWithMockProxy(t *testing.T) {
-	origWho, origTrace := purityIPWhoURL, purityTraceURL
+	resetPurityCacheForTest()
+	origRisk, origWho, origTrace := purityIPRiskBaseURL, purityIPWhoURL, purityTraceURL
 	t.Cleanup(func() {
+		purityIPRiskBaseURL = origRisk
 		purityIPWhoURL = origWho
 		purityTraceURL = origTrace
+		resetPurityCacheForTest()
 	})
 
 	mode := "native"
@@ -160,6 +165,7 @@ func TestProbeIPPurityOfflineWithMockProxy(t *testing.T) {
 	defer proxySrv.Close()
 	proxyPort := proxySrv.Listener.Addr().(*net.TCPAddr).Port
 
+	purityIPRiskBaseURL = target.URL + "/iprisk"
 	purityIPWhoURL = target.URL + "/ipwho"
 	purityTraceURL = target.URL + "/trace"
 
@@ -442,4 +448,274 @@ func TestFormatSupportDiagReportRedactionAndLineBudget(t *testing.T) {
 	}
 
 	_ = time.Second
+}
+
+func TestProbeIPPurityIPRiskIntegrationCacheAndFallback(t *testing.T) {
+	resetPurityCacheForTest()
+	resetProbeCacheForTest()
+	origRisk, origWho, origTrace := purityIPRiskBaseURL, purityIPWhoURL, purityTraceURL
+	t.Cleanup(func() {
+		purityIPRiskBaseURL = origRisk
+		purityIPWhoURL = origWho
+		purityTraceURL = origTrace
+		resetPurityCacheForTest()
+		resetProbeCacheForTest()
+	})
+
+	if !IsClaudeEcosystemHost("ip.net.coffee:443") {
+		t.Fatal("expected IsClaudeEcosystemHost(\"ip.net.coffee:443\") == true")
+	}
+
+	var ipriskHits atomic.Int32
+	var ipwhoHits atomic.Int32
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/iprisk/198.51.100.42":
+			ipriskHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{
+				"ip": "198.51.100.42",
+				"cidr": "198.51.100.0/24",
+				"is_datacenter": false,
+				"isResidential": true,
+				"isBroadcast": null,
+				"is_vpn": false,
+				"is_proxy": false,
+				"is_tor": false,
+				"is_crawler": false,
+				"is_abuser": false,
+				"is_mobile": false,
+				"company_type": "business",
+				"company_name": "Example Telecom",
+				"abuser_score": "0.0005 (Very Low)",
+				"datacenter_name": "",
+				"asn": 5650,
+				"asOrganization": "Example Communications",
+				"country": "United States",
+				"countryCode": "us",
+				"region": "Virginia",
+				"city": "Ashburn",
+				"timezone": "America/Los_Angeles",
+				"trust_score": 97
+			}`)
+		case "/api/iprisk/198.51.100.88":
+			ipriskHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{
+				"ip": "198.51.100.88",
+				"is_datacenter": false,
+				"isResidential": true,
+				"is_vpn": false,
+				"is_proxy": false,
+				"is_abuser": false,
+				"country": "Hong Kong",
+				"countryCode": "hk",
+				"timezone": "Asia/Hong_Kong",
+				"trust_score": 95
+			}`)
+		case "/api/iprisk/198.51.100.99":
+			ipriskHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{
+				"ip": "198.51.100.99",
+				"is_datacenter": true,
+				"isResidential": false,
+				"is_vpn": true,
+				"is_proxy": true,
+				"is_tor": false,
+				"is_crawler": false,
+				"is_abuser": false,
+				"company_type": "hosting",
+				"company_name": "Example Hosting LLC",
+				"abuser_score": "0.0240 (Elevated)",
+				"datacenter_name": "Example Cloud",
+				"countryCode": "us",
+				"timezone": "America/Los_Angeles",
+				"trust_score": 42
+			}`)
+		case "/api/iprisk/198.51.100.50":
+			ipriskHits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":"upstream unavailable"}`)
+		case "/api/iprisk/198.51.100.51":
+			ipriskHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ip":"198.51.100.51","countryCode":"us","trust_score":null}`)
+		case "/ipwho":
+			ipwhoHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"success":true,"ip":"198.51.100.50","country_code":"US","connection":{"isp":"Example Broadband","domain":"isp.example"},"timezone":{"id":"America/New_York"}}`)
+		case "/trace":
+			_, _ = io.WriteString(w, "ip=198.51.100.42\nloc=US\n")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer target.Close()
+
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		outReq, err := http.NewRequestWithContext(r.Context(), r.Method, r.RequestURI, nil)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		resp, err := http.DefaultClient.Do(outReq)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxySrv.Close()
+	proxyPort := proxySrv.Listener.Addr().(*net.TCPAddr).Port
+
+	purityIPRiskBaseURL = target.URL + "/api/iprisk"
+	purityIPWhoURL = target.URL + "/ipwho"
+	purityTraceURL = target.URL + "/trace"
+
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	setPurityNowForTest(func() time.Time { return now })
+	setProbeNowForTest(func() time.Time { return now })
+
+	// 1. Clean residential IP (trust_score 97) + preserve East Coast America/New_York timezone
+	nyExit := ExitInfo{
+		Reachable:     true,
+		RawIP:         "198.51.100.42",
+		MaskedIP:      "198.51.*.*",
+		CountryCode:   "US",
+		CountryName:   "美国",
+		Timezone:      "America/New_York",
+		Org:           "AS5650 Example Communications",
+		NodeType:      "isp",
+		NodeLabel:     "ISP 住宅",
+		LatencyMillis: 165,
+	}
+	storeCachedIPMeta(nyExit, now)
+
+	res97 := ProbeIPPurity(context.Background(), proxyPort, ProtoHTTP, nyExit)
+	if !res97.Checked || res97.Score != 97 || !res97.IsNative || res97.Grade != PurityGradeNative {
+		t.Fatalf("expected Score=97 IsNative=true Grade=%q, got %+v", PurityGradeNative, res97)
+	}
+	if res97.Source != PuritySourceIPNetCoffee || res97.ASNType != "isp" {
+		t.Fatalf("expected Source=%q ASNType=isp, got %+v", PuritySourceIPNetCoffee, res97)
+	}
+	if len(res97.RiskFlags) != 0 {
+		t.Fatalf("expected zero RiskFlags for clean residential IP, got %v", res97.RiskFlags)
+	}
+	if res97.IsResidential == nil || !*res97.IsResidential || res97.AbuserScore != "0.0005 (Very Low)" {
+		t.Fatalf("expected structured residential & abuserScore fields, got %+v", res97)
+	}
+	ApplyPurityToExit(&nyExit, res97)
+	if nyExit.Timezone != "America/New_York" {
+		t.Fatalf("CRITICAL: iprisk /24 timezone clobbered ExitInfo.Timezone: got %q, want America/New_York", nyExit.Timezone)
+	}
+	if meta, ok := lookupCachedIPMeta("198.51.100.42", now); !ok || meta.Timezone != "America/New_York" {
+		t.Fatalf("CRITICAL: cached IP meta timezone clobbered: ok=%v meta=%+v", ok, meta)
+	}
+	if got := ResolveEffectiveTimezone(DefaultConfig(), nyExit); got != "America/New_York" {
+		t.Fatalf("expected ResolveEffectiveTimezone=America/New_York, got %q", got)
+	}
+
+	// 2. 6-hour per-IP cache avoids a second iprisk request for 198.51.100.42
+	hitsAfterFirst := ipriskHits.Load()
+	if hitsAfterFirst != 1 {
+		t.Fatalf("expected 1 iprisk hit on first call, got %d", hitsAfterFirst)
+	}
+	now = now.Add(2 * time.Hour)
+	resCached := ProbeIPPurity(context.Background(), proxyPort, ProtoHTTP, nyExit)
+	if resCached.Score != 97 || resCached.Source != PuritySourceIPNetCoffee {
+		t.Fatalf("expected cached Score=97, got %+v", resCached)
+	}
+	if ipriskHits.Load() != 1 {
+		t.Fatalf("expected 6h cache hit to avoid second iprisk call, got %d hits", ipriskHits.Load())
+	}
+
+	// After >6 hours, cache expires and re-fetches cleanly
+	now = now.Add(4*time.Hour + 5*time.Minute)
+	_ = ProbeIPPurity(context.Background(), proxyPort, ProtoHTTP, nyExit)
+	if ipriskHits.Load() != 2 {
+		t.Fatalf("expected cache expiry after >6h to re-fetch iprisk, got %d hits", ipriskHits.Load())
+	}
+
+	// 3. Restricted country override: trust_score=95 on HK/CN MUST force Score=0 & PurityGradeRestricted
+	// Case 3a: iprisk reports HK while primary geo was US/unknown
+	hkByRisk := ProbeIPPurity(context.Background(), proxyPort, ProtoHTTP, ExitInfo{
+		Reachable:     true,
+		RawIP:         "198.51.100.88",
+		CountryCode:   "US",
+		Timezone:      "America/Los_Angeles",
+		LatencyMillis: 45,
+	})
+	if !hkByRisk.Checked || hkByRisk.Score != 0 || hkByRisk.Grade != PurityGradeRestricted || hkByRisk.IsNative {
+		t.Fatalf("expected restricted override Score=0 Grade=%q when iprisk reports HK, got %+v", PurityGradeRestricted, hkByRisk)
+	}
+	// Case 3b: primary exit itself is CN/HK even if iprisk has trust_score=97 cached/returned
+	cnExit := ExitInfo{
+		Reachable:     true,
+		RawIP:         "198.51.100.42",
+		CountryCode:   "CN",
+		CountryName:   "中国大陆",
+		Restricted:    true,
+		LatencyMillis: 40,
+	}
+	cnRes := ProbeIPPurity(context.Background(), proxyPort, ProtoHTTP, cnExit)
+	if !cnRes.Checked || cnRes.Score != 0 || cnRes.Grade != PurityGradeRestricted || cnRes.IsNative {
+		t.Fatalf("expected restricted override Score=0 Grade=%q when baseExit is CN, got %+v", PurityGradeRestricted, cnRes)
+	}
+
+	// 4. Datacenter + VPN + Proxy risk flags (trust_score=42) + ApplyPurityToExit catches masked datacenter
+	maskedDCExit := ExitInfo{
+		Reachable:     true,
+		RawIP:         "198.51.100.99",
+		CountryCode:   "US",
+		CountryName:   "美国",
+		Timezone:      "America/Chicago",
+		Org:           "AS64500 Opaque Leasing Corp",
+		NodeType:      "isp",
+		NodeLabel:     "ISP 住宅",
+		LatencyMillis: 190,
+	}
+	dcRes := ProbeIPPurity(context.Background(), proxyPort, ProtoHTTP, maskedDCExit)
+	if !dcRes.Checked || dcRes.Score != 42 || dcRes.ASNType != "hosting" || dcRes.Grade != PurityGradeHosting || dcRes.IsNative {
+		t.Fatalf("expected Score=42 ASNType=hosting Grade=%q, got %+v", PurityGradeHosting, dcRes)
+	}
+	wantFlags := []string{"VPN", "代理"}
+	if !slices.Equal(dcRes.RiskFlags, wantFlags) {
+		t.Fatalf("expected RiskFlags=%v, got %v", wantFlags, dcRes.RiskFlags)
+	}
+	ApplyPurityToExit(&maskedDCExit, dcRes)
+	if maskedDCExit.NodeType != "hosting" || maskedDCExit.NodeLabel != "机房节点" {
+		t.Fatalf("expected ApplyPurityToExit to reclassify masked datacenter to hosting, got %+v", maskedDCExit)
+	}
+	if maskedDCExit.Timezone != "America/Chicago" {
+		t.Fatalf("expected America/Chicago preserved on maskedDCExit, got %q", maskedDCExit.Timezone)
+	}
+
+	// 5. Graceful fallback to ipwho.is ComputePurityScore on HTTP 500 or null trust_score
+	fallback500 := ProbeIPPurity(context.Background(), proxyPort, ProtoHTTP, ExitInfo{
+		Reachable:     true,
+		RawIP:         "198.51.100.50",
+		CountryCode:   "US",
+		Timezone:      "America/New_York",
+		NodeType:      "isp",
+		LatencyMillis: 140,
+	})
+	if !fallback500.Checked || fallback500.Source != PuritySourceMultiGeo || !fallback500.IsNative || fallback500.Grade != PurityGradeNative {
+		t.Fatalf("expected HTTP 500 on iprisk to fall back to ipwho.is multi-geo native score, got %+v", fallback500)
+	}
+
+	fallbackNull := ProbeIPPurity(context.Background(), proxyPort, ProtoHTTP, ExitInfo{
+		Reachable:     true,
+		RawIP:         "198.51.100.51",
+		CountryCode:   "US",
+		Timezone:      "America/New_York",
+		NodeType:      "isp",
+		LatencyMillis: 140,
+	})
+	if !fallbackNull.Checked || fallbackNull.Source != PuritySourceMultiGeo || !fallbackNull.IsNative {
+		t.Fatalf("expected trust_score:null on iprisk to fall back to ipwho.is multi-geo native score, got %+v", fallbackNull)
+	}
 }

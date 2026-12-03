@@ -507,9 +507,10 @@ func (c *Controller) TestUpstreamCandidate(ctx context.Context, u core.UpstreamC
 	if res.Exit.Reachable {
 		res.ChainPort = tmpRelay.LastChainPort() // the route the probe's connection went
 		if !res.Exit.Restricted && ctx.Err() == nil {
-			purityCtx, cancelPurity := context.WithTimeout(ctx, 4*time.Second)
+			purityCtx, cancelPurity := context.WithTimeout(ctx, 6500*time.Millisecond)
 			res.Purity = core.ProbeIPPurity(purityCtx, port, core.ProtoHTTP, res.Exit)
 			cancelPurity()
+			core.ApplyPurityToExit(&res.Exit, res.Purity)
 		}
 	} else {
 		res.ChainPort = 0
@@ -1135,14 +1136,25 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 		res.RouteDetail = "未能读取边缘路由回执（出口国家校验已通过）"
 	}
 
-	purityCtx, cancelPurity := context.WithTimeout(ctx, 6*time.Second)
+	purityCtx, cancelPurity := context.WithTimeout(ctx, 6500*time.Millisecond)
 	purity := core.ProbeIPPurity(purityCtx, port, exitInfo.Protocol, exitInfo)
 	cancelPurity()
+	core.ApplyPurityToExit(&exitInfo, purity)
 	res.Purity = &purity
 	c.mu.Lock()
 	purityCopy := purity
 	c.lastPurity = &purityCopy
 	c.mu.Unlock()
+
+	if exitInfo.Restricted {
+		core.ClearVerifiedExit()
+		res.ExitRestricted = true
+		res.ProxyPassOK = false
+		res.ProxyDetail = fmt.Sprintf("通道已连但出口位于受限区：%s (%s)", exitInfo.CountryName, exitInfo.CountryCode)
+		res.RouteDetail = "主出口处于受限地区"
+		core.AppendEvent("warn", "自检发现受限区节点", res.ProxyDetail)
+		return res
+	}
 
 	res.ProxyPassOK = true
 	_ = core.SaveVerifiedExit(cfg, port, exitInfo)

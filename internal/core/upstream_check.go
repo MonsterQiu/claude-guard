@@ -63,17 +63,28 @@ func ExplainUpstreamTest(res *UpstreamTestResult, dialErr error, timedOut bool) 
 	exit := res.Exit
 	if exit.Reachable {
 		switch {
-		case exit.Restricted:
+		case exit.Restricted || (res.Purity.Checked && res.Purity.Grade == PurityGradeRestricted):
 			name := strings.TrimSpace(exit.CountryName)
 			if name == "" {
 				name = strings.ToUpper(exit.CountryCode)
+			}
+			if name == "" {
+				name = "受限地区"
 			}
 			res.Problem = fmt.Sprintf("节点在受限地区（%s）", name)
 			res.Fix = "Claude 不支持这个地区，请换美国、日本等地区的节点"
 		case exit.NodeType == "hosting":
 			res.OK = true
-			res.Problem = "这是机房 IP，比住宅 IP 更容易被 Claude 风控"
+			if len(res.Purity.RiskFlags) > 0 {
+				res.Problem = fmt.Sprintf("这是机房 IP，且检测到风险标记：%s", strings.Join(res.Purity.RiskFlags, "、"))
+			} else {
+				res.Problem = "这是机房 IP，比住宅 IP 更容易被 Claude 风控"
+			}
 			res.Fix = "长期使用建议换成住宅 IP"
+		case len(res.Purity.RiskFlags) > 0:
+			res.OK = true
+			res.Problem = fmt.Sprintf("检测到风险标记：%s", strings.Join(res.Purity.RiskFlags, "、"))
+			res.Fix = "可以使用，但更容易触发风控，建议换干净的住宅 IP"
 		case res.Purity.Checked && res.Purity.Score > 0 && res.Purity.Score < 60:
 			res.OK = true
 			res.Problem = fmt.Sprintf("纯净度偏低（%d 分）", res.Purity.Score)

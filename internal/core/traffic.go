@@ -49,6 +49,7 @@ var claudeEcosystemDomains = []string{
 	"ipinfo.io",
 	"ipwho.is",
 	"ipapi.co",
+	"ip.net.coffee",
 	"cloudflare.com",
 	"www.cloudflare.com",
 }

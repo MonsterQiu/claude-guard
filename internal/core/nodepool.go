@@ -27,9 +27,9 @@ const (
 	// purity probing was not performed on a reachable, compliant exit.
 	BaselineUncheckedPurityScore = 75
 
-	defaultCandidateProbeTimeout = 13 * time.Second
+	defaultCandidateProbeTimeout = 15 * time.Second
 	defaultExitStepTimeout       = 8 * time.Second
-	defaultPurityStepTimeout     = 5 * time.Second
+	defaultPurityStepTimeout     = 6500 * time.Millisecond
 )
 
 // Indirection hooks kept package-internal so offline tests can exercise real RelayServer +
@@ -449,17 +449,10 @@ func probeSinglePoolCandidate(
 		purityCtx, cancelPurity := context.WithTimeout(candCtx, defaultPurityStepTimeout)
 		purity = poolProbePurityFn(purityCtx, port, proto, exit)
 		cancelPurity()
-		if purity.Grade == PurityGradeRestricted {
+		ApplyPurityToExit(&exit, purity)
+		if exit.Restricted || purity.Grade == PurityGradeRestricted {
 			restricted = true
 			exit.Restricted = true
-		}
-		if exit.NodeType == "" && purity.ASNType != "" {
-			exit.NodeType = purity.ASNType
-			if purity.ASNType == "hosting" {
-				exit.NodeLabel = "机房节点"
-			} else if purity.ASNType == "isp" {
-				exit.NodeLabel = "ISP 住宅"
-			}
 		}
 	}
 

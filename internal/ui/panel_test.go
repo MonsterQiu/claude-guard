@@ -359,6 +359,23 @@ func TestCheckItemsVerdicts(t *testing.T) {
 			t.Fatalf("%s: expected %v, got %v (all: %v)", name, tn, mixed[name], mixed)
 		}
 	}
+
+	// Detected risk flags on an otherwise high-scoring node surface as toneWarn on Diagnostics.
+	riskWarn := verdicts(&core.SelfTestResult{
+		DirectVerified: true, DirectLeakBlocked: true, IPv6Verified: true, IPv6LeakBlocked: true,
+		ProxyPassOK: true, RouteConsistent: true,
+		DirectDetail: "ok", IPv6Detail: "ok", ProxyDetail: "ok", RouteDetail: "ok",
+		Purity: &core.PurityResult{
+			Checked:      true,
+			Score:        78,
+			Grade:        core.PurityGradeNative,
+			NativeDetail: "家庭住宅 IP · 检测到风险标记：代理",
+			RiskFlags:    []string{"代理"},
+		},
+	})
+	if riskWarn["IP 纯净度"] != toneWarn {
+		t.Fatalf("expected risk-flagged purity to warn, got %v", riskWarn["IP 纯净度"])
+	}
 }
 
 func TestFullExitIPDisplayInTilesAndTray(t *testing.T) {

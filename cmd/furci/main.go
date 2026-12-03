@@ -360,7 +360,7 @@ func runCLI(selfExe, sub string, args []string) int {
 					}
 				} else {
 					switch {
-					case res.Purity.Score >= 75:
+					case res.Purity.Score >= 75 && len(res.Purity.RiskFlags) == 0:
 						purityLbl = "PASS"
 					case res.Purity.Score >= 50:
 						purityLbl = "WARN"
@@ -848,14 +848,15 @@ func renderPreviewFiles(outDir string) int {
 
 	purityGood := &core.PurityResult{
 		Checked:      true,
-		Score:        96,
+		Score:        97,
 		Grade:        core.PurityGradeNative,
 		IsNative:     true,
-		NativeDetail: "双源地理库一致 (US · America/Los_Angeles)，原生家庭宽带 ASN",
+		NativeDetail: "家庭住宅 IP · 无 VPN/代理/滥用记录",
 		ASNType:      "isp",
 		LatencyMs:    118,
 		JitterMs:     9,
-		Summary:      "原生住宅 · 优 (96/100) · 双源地理库一致 (US)",
+		Summary:      "原生住宅 · 优 (97/100) · 家庭住宅 IP · 无 VPN/代理/滥用记录 · 延迟 118ms / 抖动 9ms",
+		Source:       core.PuritySourceIPNetCoffee,
 	}
 	test := &core.SelfTestResult{
 		DirectLeakBlocked: true,
@@ -925,17 +926,17 @@ func renderPreviewFiles(outDir string) int {
 
 	usExit := core.ExitInfo{Reachable: true, RawIP: "198.51.100.24", CountryCode: "US", CountryName: "美国", NodeType: "isp", NodeLabel: "ISP 住宅", LatencyMillis: 118}
 	testOK := core.UpstreamTestResult{Exit: usExit, ChainPort: 7890, LocalProxy: 7890, DialMode: core.DialAuto,
-		Purity: core.PurityResult{Checked: true, Score: 96, Grade: core.PurityGradeNative}}
+		Purity: core.PurityResult{Checked: true, Score: 97, Grade: core.PurityGradeNative, IsNative: true, NativeDetail: "家庭住宅 IP · 无 VPN/代理/滥用记录", Source: core.PuritySourceIPNetCoffee}}
 	core.ExplainUpstreamTest(&testOK, nil, false)
 	testDirect := core.UpstreamTestResult{Exit: usExit, LocalProxy: 7890, DialMode: core.DialAuto,
-		Purity: core.PurityResult{Checked: true, Score: 88, Grade: core.PurityGradeBroadcast}}
+		Purity: core.PurityResult{Checked: true, Score: 88, Grade: core.PurityGradeBroadcast, NativeDetail: "广播住宅 IP · 无 VPN/代理/滥用记录", Source: core.PuritySourceIPNetCoffee}}
 	core.ExplainUpstreamTest(&testDirect, nil, false)
 	testFail := core.UpstreamTestResult{DialMode: core.DialAuto}
 	core.ExplainUpstreamTest(&testFail, errors.New("dial tcp 198.51.100.24:10002: i/o timeout"), true)
 	hostingExit := usExit
 	hostingExit.NodeType, hostingExit.NodeLabel, hostingExit.LatencyMillis = "hosting", "机房节点", 204
 	testHosting := core.UpstreamTestResult{Exit: hostingExit, DialMode: core.DialDirect,
-		Purity: core.PurityResult{Checked: true, Score: 52, Grade: core.PurityGradeHosting}}
+		Purity: core.PurityResult{Checked: true, Score: 42, Grade: core.PurityGradeHosting, ASNType: "hosting", RiskFlags: []string{"VPN", "代理"}, NativeDetail: "数据中心机房 IP · 检测到风险标记：VPN、代理", Source: core.PuritySourceIPNetCoffee}}
 	core.ExplainUpstreamTest(&testHosting, nil, false)
 
 	previews := []struct {

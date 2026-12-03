@@ -624,6 +624,7 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 type checkItem struct {
 	name, result, detail string
 	tone                 tone
+	alwaysShowDetail     bool
 }
 
 func (d *DesktopUI) checkItems() []checkItem {
@@ -679,12 +680,17 @@ func (d *DesktopUI) checkItems() []checkItem {
 
 	switch {
 	case res.Purity != nil && res.Purity.Checked:
-		pur := checkItem{name: "IP 纯净度", result: fmt.Sprintf("%s · %d 分", res.Purity.Grade, res.Purity.Score), detail: res.Purity.Summary}
+		pur := checkItem{
+			name:             "IP 纯净度",
+			result:           fmt.Sprintf("%s · %d 分", res.Purity.Grade, res.Purity.Score),
+			detail:           res.Purity.Summary,
+			alwaysShowDetail: strings.TrimSpace(res.Purity.NativeDetail) != "",
+		}
 		if res.Purity.NativeDetail != "" {
 			pur.detail = fmt.Sprintf("%s · 延迟 %d ms / 抖动 %d ms", res.Purity.NativeDetail, res.Purity.LatencyMs, res.Purity.JitterMs)
 		}
 		switch {
-		case res.Purity.Score >= 75:
+		case res.Purity.Score >= 75 && len(res.Purity.RiskFlags) == 0:
 			pur.tone = toneGood
 		case res.Purity.Score >= 50:
 			pur.tone = toneWarn
@@ -825,7 +831,7 @@ func (d *DesktopUI) checkSummary(c *ui.Context, p palette, items []checkItem) {
 func checkRow(c *ui.Context, p palette, it checkItem) {
 	base, fg := p.tint(it.tone)
 	icon := map[tone]*ui.SVG{toneGood: PassSVG, toneWarn: WarnSVG, toneBad: FailSVG}[it.tone]
-	showDetail := it.tone != toneGood && it.detail != ""
+	showDetail := (it.tone != toneGood || it.alwaysShowDetail) && it.detail != ""
 	r := ui.Row(c).MinHeight(46).Padding(12, rowPadX).Gap(12).AlignItems(ui.Center)
 	if showDetail {
 		r.AlignItems(ui.Start)
