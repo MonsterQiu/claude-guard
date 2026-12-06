@@ -58,27 +58,75 @@ func TestParseDarwinClaudeRunState(t *testing.T) {
 			"60800 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/demo/.furci/profiles/work --proxy-server=http://127.0.0.1:17891",
 		}, "\n")
 		st := parseDarwinClaudeRunState(ps, 99999, subs, 17890, "http://127.0.0.1:17890")
-		if !st.mainRunning || !st.sameProxy || !st.isolatedRunning {
+		if !st.MainRunning || !st.SameProxy || st.Unprotected || !st.IsolatedRunning {
 			t.Fatalf("unexpected state: %+v", st)
 		}
-		if !slices.Equal(st.mainPIDs, []int{60707}) {
-			t.Fatalf("unexpected mainPIDs: %v", st.mainPIDs)
+		if !slices.Equal(st.MainPIDs, []int{60707}) {
+			t.Fatalf("unexpected MainPIDs: %v", st.MainPIDs)
 		}
 	})
 
 	t.Run("different proxy port detected", func(t *testing.T) {
 		ps := "60707 /Applications/Claude.app/Contents/MacOS/Claude --proxy-server=http://127.0.0.1:7890 --proxy-bypass-list=localhost;127.0.0.1;[::1]"
 		st := parseDarwinClaudeRunState(ps, 99999, subs, 17890, "http://127.0.0.1:17890")
-		if !st.mainRunning || st.sameProxy {
-			t.Fatalf("expected mainRunning=true sameProxy=false, got %+v", st)
+		if !st.MainRunning || st.SameProxy || st.Unprotected || st.CurrentProxy != "http://127.0.0.1:7890" {
+			t.Fatalf("expected MainRunning=true SameProxy=false CurrentProxy=7890, got %+v", st)
+		}
+	})
+
+	t.Run("unprotected bare launch detected", func(t *testing.T) {
+		ps := "60707 /Applications/Claude.app/Contents/MacOS/Claude"
+		st := parseDarwinClaudeRunState(ps, 99999, subs, 17890, "http://127.0.0.1:17890")
+		if !st.MainRunning || st.SameProxy || !st.Unprotected {
+			t.Fatalf("expected Unprotected=true, got %+v", st)
 		}
 	})
 
 	t.Run("only isolated profile running", func(t *testing.T) {
 		ps := "60800 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/demo/.furci/profiles/work --proxy-server=http://127.0.0.1:17891"
 		st := parseDarwinClaudeRunState(ps, 99999, subs, 17890, "http://127.0.0.1:17890")
-		if st.mainRunning || st.sameProxy || !st.isolatedRunning {
-			t.Fatalf("expected only isolatedRunning=true, got %+v", st)
+		if st.MainRunning || st.SameProxy || !st.IsolatedRunning {
+			t.Fatalf("expected only IsolatedRunning=true, got %+v", st)
+		}
+	})
+}
+
+func TestParseWindowsClaudeRunState(t *testing.T) {
+	t.Run("same proxy with main children and isolated profile subtree excluded", func(t *testing.T) {
+		cim := strings.Join([]string{
+			`1001	500	"C:\Users\Demo\AppData\Local\AnthropicClaude\Claude.exe" --proxy-server=http://127.0.0.1:17890 --proxy-bypass-list=localhost;127.0.0.1;[::1]`,
+			`1002	1001	"C:\Users\Demo\AppData\Local\AnthropicClaude\Claude.exe" --type=gpu-process`,
+			`1003	1002	"C:\Users\Demo\AppData\Local\AnthropicClaude\Claude.exe" --type=renderer`,
+			`2001	500	"C:\Users\Demo\AppData\Local\AnthropicClaude\Claude.exe" --user-data-dir=C:\Users\Demo\.furci\profiles\work --proxy-server=http://127.0.0.1:17891`,
+			`2002	2001	"C:\Users\Demo\AppData\Local\AnthropicClaude\Claude.exe" --type=renderer`,
+			`3001	500	"C:\OtherApp\Claude.exe"`,
+		}, "\n")
+		verified := map[int]bool{1001: true, 1002: true, 1003: true, 2001: true, 2002: true}
+		st := parseWindowsClaudeRunState(cim, 9999, verified, 17890, "http://127.0.0.1:17890")
+		if !st.MainRunning || !st.SameProxy || st.Unprotected || !st.IsolatedRunning {
+			t.Fatalf("unexpected Windows state: %+v", st)
+		}
+		if !slices.Equal(st.MainPIDs, []int{1001}) {
+			t.Fatalf("MainPIDs = %v, want [1001]", st.MainPIDs)
+		}
+		if !slices.Equal(st.MainTreePIDs, []int{1001, 1002, 1003}) {
+			t.Fatalf("MainTreePIDs = %v, want [1001 1002 1003] (must exclude isolated profile 2001/2002)", st.MainTreePIDs)
+		}
+	})
+
+	t.Run("different proxy port with quoted flag", func(t *testing.T) {
+		cim := `1010	500	"C:\Users\Demo\AppData\Local\AnthropicClaude\Claude.exe" "--proxy-server=http://127.0.0.1:7890"`
+		st := parseWindowsClaudeRunState(cim, 9999, nil, 17890, "http://127.0.0.1:17890")
+		if !st.MainRunning || st.SameProxy || st.Unprotected || st.CurrentProxy != "http://127.0.0.1:7890" {
+			t.Fatalf("unexpected Windows port-mismatch state: %+v", st)
+		}
+	})
+
+	t.Run("unprotected Windows launch without proxy flag", func(t *testing.T) {
+		cim := `1020	500	"C:\Users\Demo\AppData\Local\AnthropicClaude\Claude.exe"`
+		st := parseWindowsClaudeRunState(cim, 9999, nil, 17890, "http://127.0.0.1:17890")
+		if !st.MainRunning || st.SameProxy || !st.Unprotected {
+			t.Fatalf("expected Unprotected=true on Windows bare launch, got %+v", st)
 		}
 	})
 }

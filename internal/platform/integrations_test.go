@@ -72,13 +72,16 @@ func (stubAdapter) StartElevatedFirewall(string, []string) error { return nil }
 func (stubAdapter) IsKernelAutoTaskInstalled() bool              { return false }
 func (stubAdapter) SetKernelAutoTask(bool) error                 { return nil }
 
-func (stubAdapter) DetectSystemProxyPort() int              { return 0 }
-func (stubAdapter) DetectTunInterface() (string, bool)      { return "", false }
-func (stubAdapter) KernelLockMode() string                  { return "stub-lock" }
-func (stubAdapter) FindRealClaudeCLI(string) string         { return "" }
-func (stubAdapter) FindClaudeDesktopApp() string            { return "" }
-func (stubAdapter) IsClaudeDesktopRunning() bool            { return false }
-func (stubAdapter) IsClaudeDesktopUnprotected() bool        { return false }
+func (stubAdapter) DetectSystemProxyPort() int         { return 0 }
+func (stubAdapter) DetectTunInterface() (string, bool) { return "", false }
+func (stubAdapter) KernelLockMode() string             { return "stub-lock" }
+func (stubAdapter) FindRealClaudeCLI(string) string    { return "" }
+func (stubAdapter) FindClaudeDesktopApp() string       { return "" }
+func (stubAdapter) IsClaudeDesktopRunning() bool       { return false }
+func (stubAdapter) IsClaudeDesktopUnprotected() bool   { return false }
+func (stubAdapter) InspectClaudeDesktop(string, int, string) ClaudeDesktopRunState {
+	return ClaudeDesktopRunState{}
+}
 func (stubAdapter) TerminateClaudeDesktop() bool            { return false }
 func (stubAdapter) IDEWrapperPath() string                  { return "" }
 func (stubAdapter) InstallCLIShim(string) error             { return nil }
@@ -92,8 +95,9 @@ func (stubAdapter) ThawClaudeDesktop() bool                 { return false }
 func (stubAdapter) ExecProtectedClaudeCLI(string, []string, int, string, bool, bool) int {
 	return 0
 }
-func (stubAdapter) LaunchClaudeDesktopSafe(string, int, string, string, bool) error { return nil }
-func (stubAdapter) WatchNetworkChanges(context.Context, chan<- struct{})            {}
+func (stubAdapter) LaunchClaudeDesktopSafe(string, int, string, string, bool) error  { return nil }
+func (stubAdapter) RestartClaudeDesktopSafe(string, int, string, string, bool) error { return nil }
+func (stubAdapter) WatchNetworkChanges(context.Context, chan<- struct{})             {}
 func (stubAdapter) TestDirectLeakBlocked(context.Context, int) (core.LeakCheck, string) {
 	return core.LeakBlocked, "blocked"
 }

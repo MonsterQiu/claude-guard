@@ -601,22 +601,26 @@ func darwinBundleMatchSubstrings(appPath string) []string {
 	return subs
 }
 
-func (d *darwinAdapter) inspectClaudeDesktopState(appPath string, proxyPort int, proxyURL string) darwinClaudeRunState {
+func (d *darwinAdapter) inspectClaudeDesktopState(appPath string, proxyPort int, proxyURL string) ClaudeDesktopRunState {
 	var raw string
 	if d.psOutputFn != nil {
 		out, err := d.psOutputFn()
 		if err != nil {
-			return darwinClaudeRunState{}
+			return ClaudeDesktopRunState{}
 		}
 		raw = out
 	} else {
 		out, err := exec.Command("/bin/ps", "-ax", "-o", "pid=,command=").Output()
 		if err != nil {
-			return darwinClaudeRunState{}
+			return ClaudeDesktopRunState{}
 		}
 		raw = string(out)
 	}
 	return parseDarwinClaudeRunState(raw, os.Getpid(), darwinBundleMatchSubstrings(appPath), proxyPort, proxyURL)
+}
+
+func (d *darwinAdapter) InspectClaudeDesktop(appPath string, proxyPort int, proxyURL string) ClaudeDesktopRunState {
+	return d.inspectClaudeDesktopState(appPath, proxyPort, proxyURL)
 }
 
 func (d *darwinAdapter) terminatePIDsAndWait(pids []int) {
@@ -660,13 +664,21 @@ func (d *darwinAdapter) runOpen(args []string) ([]byte, error) {
 }
 
 func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool) error {
+	return d.launchClaudeDesktop(appPath, proxyPort, proxyURL, effectiveTZ, localeAlign, false)
+}
+
+func (d *darwinAdapter) RestartClaudeDesktopSafe(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool) error {
+	return d.launchClaudeDesktop(appPath, proxyPort, proxyURL, effectiveTZ, localeAlign, true)
+}
+
+func (d *darwinAdapter) launchClaudeDesktop(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool, forceRestart bool) error {
 	appPath = strings.TrimSpace(appPath)
 	if appPath == "" {
 		return fmt.Errorf("未找到 Claude 桌面客户端路径")
 	}
 
 	state := d.inspectClaudeDesktopState(appPath, proxyPort, proxyURL)
-	if state.mainRunning && state.sameProxy {
+	if state.MainRunning && state.SameProxy && !forceRestart {
 		if out, err := d.runOpen([]string{"-a", appPath}); err != nil {
 			if msg := strings.TrimSpace(string(out)); msg != "" {
 				return fmt.Errorf("激活 Claude 窗口失败: %w (%s)", err, msg)
@@ -676,12 +688,12 @@ func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, p
 		return nil
 	}
 
-	if state.mainRunning && !state.sameProxy {
-		d.terminatePIDsAndWait(state.mainPIDs)
+	if state.MainRunning && (!state.SameProxy || forceRestart) {
+		d.terminatePIDsAndWait(state.MainPIDs)
 		state = d.inspectClaudeDesktopState(appPath, proxyPort, proxyURL)
 	}
 
-	openArgs := darwinOpenClaudeArgs(appPath, proxyURL, "", effectiveTZ, localeAlign, state.isolatedRunning)
+	openArgs := darwinOpenClaudeArgs(appPath, proxyURL, "", effectiveTZ, localeAlign, state.IsolatedRunning)
 	if out, err := d.runOpen(openArgs); err != nil {
 		if msg := strings.TrimSpace(string(out)); msg != "" {
 			return fmt.Errorf("启动 Claude 失败: %w (%s)", err, msg)
@@ -694,7 +706,7 @@ func (d *darwinAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, p
 		isRunning = d.runningCheckFn
 	} else if filepath.Base(filepath.Clean(appPath)) != "Claude.app" {
 		isRunning = func() bool {
-			return d.inspectClaudeDesktopState(appPath, proxyPort, proxyURL).mainRunning
+			return d.inspectClaudeDesktopState(appPath, proxyPort, proxyURL).MainRunning
 		}
 	}
 

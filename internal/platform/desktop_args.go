@@ -2,6 +2,7 @@ package platform
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -55,15 +56,21 @@ func darwinOpenClaudeArgs(appPath string, proxyURL string, userDataDir string, e
 	return openArgs
 }
 
-type darwinClaudeRunState struct {
-	mainRunning     bool
-	sameProxy       bool
-	isolatedRunning bool
-	mainPIDs        []int
+// ClaudeDesktopRunState summarizes currently running main and isolated Claude Desktop
+// processes across macOS and Windows so the controller can decide whether to activate,
+// confirm a restart, or launch fresh without touching isolated profile windows.
+type ClaudeDesktopRunState struct {
+	MainRunning     bool
+	SameProxy       bool
+	Unprotected     bool
+	IsolatedRunning bool
+	MainPIDs        []int
+	MainTreePIDs    []int
+	CurrentProxy    string
 }
 
-func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []string, proxyPort int, proxyURL string) darwinClaudeRunState {
-	var st darwinClaudeRunState
+func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []string, proxyPort int, proxyURL string) ClaudeDesktopRunState {
+	var st ClaudeDesktopRunState
 	allMatch := true
 	for _, line := range strings.Split(psOutput, "\n") {
 		line = strings.TrimSpace(line)
@@ -93,24 +100,149 @@ func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []s
 			continue
 		}
 		if strings.Contains(cmdStr, "--user-data-dir=") {
-			st.isolatedRunning = true
+			st.IsolatedRunning = true
 			continue
 		}
-		st.mainRunning = true
-		st.mainPIDs = append(st.mainPIDs, pid)
-		if !proxyServerMatches(extractProxyServerArg(cmdStr), proxyPort, proxyURL) {
+		st.MainRunning = true
+		st.MainPIDs = append(st.MainPIDs, pid)
+		proxyArg := extractProxyServerArg(cmdStr)
+		if proxyArg == "" {
+			st.Unprotected = true
 			allMatch = false
+			continue
+		}
+		if st.CurrentProxy == "" {
+			st.CurrentProxy = proxyArg
+		}
+		if !proxyServerMatches(proxyArg, proxyPort, proxyURL) {
+			allMatch = false
+			st.CurrentProxy = proxyArg
 		}
 	}
-	if st.mainRunning && allMatch {
-		st.sameProxy = true
+	slices.Sort(st.MainPIDs)
+	st.MainTreePIDs = append([]int(nil), st.MainPIDs...)
+	if st.MainRunning && allMatch {
+		st.SameProxy = true
+	}
+	return st
+}
+
+// parseWindowsClaudeRunState parses tab-separated `ProcessId\tParentProcessId\tCommandLine`
+// lines from PowerShell Win32_Process for Anthropic Claude.exe instances.
+// When verifiedPIDs is non-nil, only PIDs present in that set are considered.
+func parseWindowsClaudeRunState(cimOutput string, selfPID int, verifiedPIDs map[int]bool, proxyPort int, proxyURL string) ClaudeDesktopRunState {
+	type winProc struct {
+		pid  int
+		ppid int
+		cmd  string
+	}
+
+	var procs []winProc
+	for _, rawLine := range strings.Split(cimOutput, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 3)
+		var pid, ppid int
+		var cmdStr string
+		if len(parts) == 3 {
+			var err error
+			pid, err = strconv.Atoi(strings.TrimSpace(parts[0]))
+			if err != nil || pid <= 1 || pid == selfPID {
+				continue
+			}
+			ppid, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
+			cmdStr = strings.TrimSpace(parts[2])
+		} else if len(parts) == 2 {
+			var err error
+			pid, err = strconv.Atoi(strings.TrimSpace(parts[0]))
+			if err != nil || pid <= 1 || pid == selfPID {
+				continue
+			}
+			cmdStr = strings.TrimSpace(parts[1])
+		} else {
+			continue
+		}
+		if verifiedPIDs != nil && !verifiedPIDs[pid] {
+			continue
+		}
+		if cmdStr == "" {
+			continue
+		}
+		procs = append(procs, winProc{pid: pid, ppid: ppid, cmd: cmdStr})
+	}
+
+	var st ClaudeDesktopRunState
+	allMatch := true
+	isolatedRoots := make(map[int]bool)
+	mainSet := make(map[int]bool)
+
+	for _, p := range procs {
+		lower := strings.ToLower(p.cmd)
+		if strings.Contains(lower, "--type=") || strings.Contains(lower, "crashpad") {
+			continue
+		}
+		if strings.Contains(lower, "--user-data-dir=") {
+			st.IsolatedRunning = true
+			isolatedRoots[p.pid] = true
+			continue
+		}
+		st.MainRunning = true
+		st.MainPIDs = append(st.MainPIDs, p.pid)
+		mainSet[p.pid] = true
+		proxyArg := extractProxyServerArg(p.cmd)
+		if proxyArg == "" {
+			st.Unprotected = true
+			allMatch = false
+			continue
+		}
+		if st.CurrentProxy == "" {
+			st.CurrentProxy = proxyArg
+		}
+		if !proxyServerMatches(proxyArg, proxyPort, proxyURL) {
+			allMatch = false
+			st.CurrentProxy = proxyArg
+		}
+	}
+
+	if st.MainRunning {
+		slices.Sort(st.MainPIDs)
+		if allMatch {
+			st.SameProxy = true
+		}
+		treeSet := make(map[int]bool, len(mainSet))
+		for pid := range mainSet {
+			treeSet[pid] = true
+		}
+		// Include descendant helper/renderer processes belonging to main Claude instances,
+		// while excluding isolated (--user-data-dir) profile subtrees.
+		changed := true
+		for changed {
+			changed = false
+			for _, p := range procs {
+				if treeSet[p.pid] || isolatedRoots[p.pid] {
+					continue
+				}
+				if p.ppid > 0 && treeSet[p.ppid] {
+					treeSet[p.pid] = true
+					changed = true
+				}
+			}
+		}
+		st.MainTreePIDs = make([]int, 0, len(treeSet))
+		for pid := range treeSet {
+			st.MainTreePIDs = append(st.MainTreePIDs, pid)
+		}
+		slices.Sort(st.MainTreePIDs)
 	}
 	return st
 }
 
 func extractProxyServerArg(cmdStr string) string {
 	for _, field := range strings.Fields(cmdStr) {
-		if val, ok := strings.CutPrefix(field, "--proxy-server="); ok {
+		trimmed := strings.Trim(field, `"'`)
+		if val, ok := strings.CutPrefix(trimmed, "--proxy-server="); ok {
 			return strings.Trim(val, `"'`)
 		}
 	}

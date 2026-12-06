@@ -30,6 +30,7 @@ type windowsAdapter struct {
 	mu          sync.Mutex
 	wfpEngine   uintptr
 	protectedAt time.Time
+	lastPort    int
 
 	// The verdict of IsClaudeDesktopUnprotected for the Claude.exe
 	// processes it last saw: reading their command lines starts PowerShell,
@@ -251,15 +252,94 @@ func (w *windowsAdapter) TerminateClaudeDesktop() bool {
 	if len(pids) == 0 {
 		return false
 	}
+	intPIDs := make([]int, 0, len(pids))
 	for _, pid := range pids {
-		h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
+		intPIDs = append(intPIDs, int(pid))
+	}
+	w.terminatePIDsAndWait(intPIDs)
+	return true
+}
+
+func (w *windowsAdapter) terminatePIDsAndWait(pids []int) {
+	if len(pids) == 0 {
+		return
+	}
+	targets := make(map[uint32]bool, len(pids))
+	for _, pid := range pids {
+		if pid <= 1 {
+			continue
+		}
+		u := uint32(pid)
+		targets[u] = true
+		h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, u)
 		if err == nil {
 			_ = windows.TerminateProcess(h, 0)
 			_ = windows.CloseHandle(h)
 		}
 	}
-	time.Sleep(400 * time.Millisecond)
-	return true
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		alive := false
+		for _, cur := range w.findClaudeDesktopPIDs() {
+			if targets[cur] {
+				alive = true
+				break
+			}
+		}
+		if !alive {
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	w.mu.Lock()
+	w.unprotFor = ""
+	w.mu.Unlock()
+}
+
+func (w *windowsAdapter) InspectClaudeDesktop(_ string, proxyPort int, proxyURL string) ClaudeDesktopRunState {
+	verified := w.findClaudeDesktopPIDs()
+	if len(verified) == 0 {
+		return ClaudeDesktopRunState{}
+	}
+	verifiedSet := make(map[int]bool, len(verified))
+	for _, pid := range verified {
+		verifiedSet[int(pid)] = true
+	}
+
+	psCmd := "Get-CimInstance Win32_Process -Filter \"Name='Claude.exe'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }"
+	out, err := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psCmd).Output()
+	if err == nil && strings.TrimSpace(string(out)) != "" {
+		st := parseWindowsClaudeRunState(string(out), os.Getpid(), verifiedSet, proxyPort, proxyURL)
+		if st.MainRunning || st.IsolatedRunning {
+			return st
+		}
+	}
+
+	// Fallback when PowerShell CIM query is restricted: treat running Claude.exe processes
+	// conservatively using the last Furci launch record so we never falsely report not-running.
+	allPIDs := make([]int, 0, len(verified))
+	for _, pid := range verified {
+		allPIDs = append(allPIDs, int(pid))
+	}
+	slices.Sort(allPIDs)
+	w.mu.Lock()
+	protAt := w.protectedAt
+	lastPort := w.lastPort
+	w.mu.Unlock()
+
+	st := ClaudeDesktopRunState{
+		MainRunning:  true,
+		MainPIDs:     allPIDs,
+		MainTreePIDs: append([]int(nil), allPIDs...),
+	}
+	if protAt.IsZero() {
+		st.Unprotected = true
+	} else if lastPort > 0 && lastPort == proxyPort {
+		st.SameProxy = true
+	} else if lastPort > 0 {
+		st.CurrentProxy = fmt.Sprintf("http://127.0.0.1:%d", lastPort)
+	}
+	return st
 }
 
 func (w *windowsAdapter) findClaudeDesktopPIDs() []uint32 {
@@ -773,6 +853,27 @@ func execPassthrough(realClaude string, args []string) int {
 }
 
 func (w *windowsAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool) error {
+	return w.launchClaudeDesktop(appPath, proxyPort, proxyURL, effectiveTZ, localeAlign, false)
+}
+
+func (w *windowsAdapter) RestartClaudeDesktopSafe(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool) error {
+	return w.launchClaudeDesktop(appPath, proxyPort, proxyURL, effectiveTZ, localeAlign, true)
+}
+
+func (w *windowsAdapter) launchClaudeDesktop(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool, forceRestart bool) error {
+	state := w.InspectClaudeDesktop(appPath, proxyPort, proxyURL)
+	if state.MainRunning && (!state.SameProxy || forceRestart) {
+		if !state.IsolatedRunning {
+			w.TerminateClaudeDesktop()
+		} else {
+			pids := state.MainTreePIDs
+			if len(pids) == 0 {
+				pids = state.MainPIDs
+			}
+			w.terminatePIDsAndWait(pids)
+		}
+	}
+
 	cmd := exec.Command(appPath, claudeDesktopChromiumArgs(proxyURL, "")...)
 	cmd.Env = buildWinProtectedEnv(proxyPort, effectiveTZ, localeAlign)
 	if err := cmd.Start(); err != nil {
@@ -780,6 +881,8 @@ func (w *windowsAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, 
 	}
 	w.mu.Lock()
 	w.protectedAt = time.Now()
+	w.lastPort = proxyPort
+	w.unprotFor = ""
 	w.mu.Unlock()
 	return nil
 }

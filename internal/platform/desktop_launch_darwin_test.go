@@ -108,6 +108,39 @@ func TestDarwinLaunchClaudeDesktopSafeFocusesExistingAndVerifiesFreshLaunch(t *t
 		}
 	})
 
+	t.Run("RestartClaudeDesktopSafe restarts even when proxy port matches (e.g. TZ/locale change)", func(t *testing.T) {
+		var killed []int
+		var openCalls [][]string
+		restarted := false
+		d := &darwinAdapter{
+			launchWaitBudget: 90 * time.Millisecond,
+			psOutputFn: func() (string, error) {
+				if !restarted {
+					return "51234 /Applications/Claude.app/Contents/MacOS/Claude --proxy-server=http://127.0.0.1:17890", nil
+				}
+				return "", nil
+			},
+			killPIDsFn: func(pids []int) {
+				killed = append(killed, pids...)
+				restarted = true
+			},
+			openCmdFn: func(args []string) ([]byte, error) {
+				openCalls = append(openCalls, append([]string(nil), args...))
+				return nil, nil
+			},
+			runningCheckFn: func() bool { return true },
+		}
+		if err := d.RestartClaudeDesktopSafe(appPath, 17890, "http://127.0.0.1:17890", "Asia/Tokyo", false); err != nil {
+			t.Fatalf("RestartClaudeDesktopSafe failed: %v", err)
+		}
+		if !slices.Equal(killed, []int{51234}) {
+			t.Fatalf("expected PID 51234 terminated on forced restart, got %v", killed)
+		}
+		if len(openCalls) != 1 || !slices.Contains(openCalls[0], "TZ=Asia/Tokyo") {
+			t.Fatalf("expected fresh launch with TZ=Asia/Tokyo, got %v", openCalls)
+		}
+	})
+
 	t.Run("returns clear error when OS refuses launch or process never starts", func(t *testing.T) {
 		d := &darwinAdapter{
 			launchWaitBudget: 80 * time.Millisecond,
@@ -215,7 +248,7 @@ func main() {
 	d := &darwinAdapter{}
 	t.Cleanup(func() {
 		st := d.inspectClaudeDesktopState(appDir, 17890, "http://127.0.0.1:17890")
-		for _, pid := range st.mainPIDs {
+		for _, pid := range st.MainPIDs {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
 	})
@@ -228,7 +261,7 @@ func main() {
 	}
 
 	st1 := d.inspectClaudeDesktopState(appDir, 17890, "http://127.0.0.1:17890")
-	if !st1.mainRunning || !st1.sameProxy || len(st1.mainPIDs) != 1 {
+	if !st1.MainRunning || !st1.SameProxy || len(st1.MainPIDs) != 1 {
 		t.Fatalf("expected 1 running same-proxy instance after fresh launch, got %+v", st1)
 	}
 
@@ -237,7 +270,7 @@ func main() {
 		t.Fatalf("second LaunchClaudeDesktopSafe (focus existing) failed: %v", err)
 	}
 	st2 := d.inspectClaudeDesktopState(appDir, 17890, "http://127.0.0.1:17890")
-	if !slices.Equal(st1.mainPIDs, st2.mainPIDs) {
-		t.Fatalf("expected existing PID %v preserved on same-port focus, got %v", st1.mainPIDs, st2.mainPIDs)
+	if !slices.Equal(st1.MainPIDs, st2.MainPIDs) {
+		t.Fatalf("expected existing PID %v preserved on same-port focus, got %v", st1.MainPIDs, st2.MainPIDs)
 	}
 }

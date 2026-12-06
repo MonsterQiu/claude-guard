@@ -108,12 +108,12 @@ type RelayServer struct {
 	backupDetectedProto      string // direct route (chainPort == 0) cached protocol for backup
 	backupChainDetectedProto string // chained route (chainPort > 0) cached protocol for backup
 	primaryFailures          int
-	usingBackup          bool
-	backupSince          time.Time
-	primaryRetryInterval time.Duration
-	lastDialErr          error
-	lastChainPort        atomic.Int32
-	activeTunnels        atomic.Int32 // requests and tunnels in flight; lets tests wait for teardown
+	usingBackup              bool
+	backupSince              time.Time
+	primaryRetryInterval     time.Duration
+	lastDialErr              error
+	lastChainPort            atomic.Int32
+	activeTunnels            atomic.Int32 // requests and tunnels in flight; lets tests wait for teardown
 
 	// DialAuto: when the route through the local proxy last failed to reach the
 	// primary / backup node; zero once it works again.

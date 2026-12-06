@@ -150,6 +150,7 @@ func TestRenderEveryPage(t *testing.T) {
 		render(Preview{Snap: upstream, Page: pageProfiles, Dark: dark, Profiles: sampleProfiles, OpenProfileModal: true})
 		render(Preview{Snap: upstream, Page: pageNetwork, Dark: dark, OpenUpstreamModal: true, BundledUpstream: false})
 		render(Preview{Snap: upstream, Page: pageNetwork, Dark: dark, OpenUpstreamModal: true, BundledUpstream: true, AdvancedOpen: true})
+		render(Preview{Snap: upstream, Page: pageOverview, Dark: dark, ConfirmRestartClaude: true})
 	}
 	for _, test := range tests {
 		for _, dark := range []bool{false, true} {

@@ -84,43 +84,47 @@ type DesktopUI struct {
 	startShown bool
 
 	// UI-thread state
-	page              string
-	snap              core.StatusSnapshot
-	hasSnap           bool
-	snapAt            time.Time
-	cfg               core.Config
-	switchOn          bool
-	channelSeg        int // 0 = 本地代理, 1 = 专属 IP
-	portMode          int // 0 = 自动识别, 1 = 手动指定
-	portInput         string
-	tzMode            string
-	localeOn          bool
-	autoStartOn       bool
-	guardDeskOn       bool
-	ideProtectOn      bool
-	fastLaunchOn      bool
-	autoUpdateOn      bool
-	kernelAutoTaskOn  bool
-	allowClaudeOnlyOn bool
-	updateURLInput    string
-	savedUpdateURL    string
-	savedUpdatePubKey string
-	profiles          []core.AccountProfile
-	busy              bool
-	testing           bool
-	feedback          string
-	feedbackTone      tone
-	noticeSeq         int  // bumped by every progress or report
-	noticeShown       int  // the noticeSeq last shown as a toast
-	noticeBusy        bool // the toast showing is a progress one
-	events            []logEvent
-	lastTest          *core.SelfTestResult
-	lastTestAt        string
-	lastTestDuration  time.Duration
-	history           []core.SelfTestRecord // self-test results, newest first
-	confirmUninstall  bool
-	confirmDelete     bool
-	deleteTarget      core.AccountProfile
+	page                 string
+	snap                 core.StatusSnapshot
+	hasSnap              bool
+	snapAt               time.Time
+	cfg                  core.Config
+	switchOn             bool
+	channelSeg           int // 0 = 本地代理, 1 = 专属 IP
+	portMode             int // 0 = 自动识别, 1 = 手动指定
+	portInput            string
+	tzMode               string
+	localeOn             bool
+	autoStartOn          bool
+	guardDeskOn          bool
+	ideProtectOn         bool
+	fastLaunchOn         bool
+	autoUpdateOn         bool
+	kernelAutoTaskOn     bool
+	allowClaudeOnlyOn    bool
+	updateURLInput       string
+	savedUpdateURL       string
+	savedUpdatePubKey    string
+	profiles             []core.AccountProfile
+	busy                 bool
+	testing              bool
+	feedback             string
+	feedbackTone         tone
+	noticeSeq            int  // bumped by every progress or report
+	noticeShown          int  // the noticeSeq last shown as a toast
+	noticeBusy           bool // the toast showing is a progress one
+	events               []logEvent
+	lastTest             *core.SelfTestResult
+	lastTestAt           string
+	lastTestDuration     time.Duration
+	history              []core.SelfTestRecord // self-test results, newest first
+	confirmUninstall     bool
+	confirmDelete        bool
+	deleteTarget         core.AccountProfile
+	confirmRestartClaude bool
+	restartPromptTitle   string
+	restartPromptBody    string
+	restartPromptConfirm string
 
 	// Dedicated IP modal state
 	showUpstreamModal  bool
@@ -215,25 +219,26 @@ func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
 
 // Preview describes one offscreen rendering of the control window.
 type Preview struct {
-	Snap              core.StatusSnapshot
-	Page              string
-	PortMode          int
-	Feedback          string
-	Tone              int // 0 = neutral, 1 = success, 2 = warning, 3 = danger
-	Dark              bool
-	OpenUpstreamModal bool
-	BundledUpstream   bool
-	AdvancedOpen      bool
-	PoolDraftLines    string
-	OpenProfileModal  bool
-	Profiles          []core.AccountProfile
-	Test              *core.SelfTestResult
-	UpstreamTest      *core.UpstreamTestResult // shown in the node editor, or in the first-use guide
-	OnboardingLine    string                   // a code pasted into the first-use guide
-	Events            [][3]string              // time, tone ("ok"/"warn"/"err"/""), text
-	History           []core.SelfTestRecord
-	Width             int
-	Height            int
+	Snap                 core.StatusSnapshot
+	Page                 string
+	PortMode             int
+	Feedback             string
+	Tone                 int // 0 = neutral, 1 = success, 2 = warning, 3 = danger
+	Dark                 bool
+	OpenUpstreamModal    bool
+	BundledUpstream      bool
+	AdvancedOpen         bool
+	PoolDraftLines       string
+	OpenProfileModal     bool
+	ConfirmRestartClaude bool
+	Profiles             []core.AccountProfile
+	Test                 *core.SelfTestResult
+	UpstreamTest         *core.UpstreamTestResult // shown in the node editor, or in the first-use guide
+	OnboardingLine       string                   // a code pasted into the first-use guide
+	Events               [][3]string              // time, tone ("ok"/"warn"/"err"/""), text
+	History              []core.SelfTestRecord
+	Width                int
+	Height               int
 }
 
 // RenderPreview generates an offscreen @2x Retina image of the control window for visual verification.
@@ -251,47 +256,51 @@ func RenderPreview(pv Preview) *image.RGBA {
 		pport = 7890
 	}
 	d := &DesktopUI{
-		page:               pv.Page,
-		snap:               pv.Snap,
-		hasSnap:            true,
-		cfg:                core.DefaultConfig(),
-		switchOn:           pv.Snap.Enabled,
-		channelSeg:         cseg,
-		portMode:           pv.PortMode,
-		portInput:          strconv.Itoa(pport),
-		tzMode:             tzm,
-		localeOn:           pv.Snap.LocaleAlign,
-		autoStartOn:        pv.Snap.AutoStart,
-		guardDeskOn:        pv.Snap.GuardDesktopLaunch,
-		ideProtectOn:       pv.Snap.ProtectIDEExtensions,
-		fastLaunchOn:       pv.Snap.FastTerminalLaunch,
-		autoUpdateOn:       pv.Snap.AutoUpdate,
-		kernelAutoTaskOn:   pv.Snap.KernelAutoTask,
-		allowClaudeOnlyOn:  pv.Snap.AllowClaudeOnly,
-		updateURLInput:     pv.Snap.UpdateURL,
-		savedUpdateURL:     pv.Snap.UpdateURL,
-		profiles:           pv.Profiles,
-		feedback:           pv.Feedback,
-		feedbackTone:       tone(pv.Tone),
-		lastTest:           pv.Test,
-		history:            pv.History,
-		showUpstreamModal:  pv.OpenUpstreamModal,
-		upBundled:          pv.BundledUpstream,
-		upAdvanced:         pv.AdvancedOpen,
-		upBackupConfigured: pv.Snap.BackupConfigured,
-		upPoolLines:        pv.PoolDraftLines,
-		upPoolConfigured:   pv.Snap.PoolCount > 0,
-		upPoolCount:        pv.Snap.PoolCount,
-		upAllowClaudeOnly:  pv.Snap.AllowClaudeOnly,
-		upLabel:            "美西原生独享",
-		upHost:             "us-west.isp.example",
-		upPort:             "10002",
-		upUser:             "example",
-		showProfileModal:   pv.OpenProfileModal,
-		profName:           "工作账号",
-		profChanSeg:        1,
-		profTZMode:         core.TimezoneAuto,
-		profUpstreamLabel:  "美东原生独享",
+		page:                 pv.Page,
+		snap:                 pv.Snap,
+		hasSnap:              true,
+		cfg:                  core.DefaultConfig(),
+		switchOn:             pv.Snap.Enabled,
+		channelSeg:           cseg,
+		portMode:             pv.PortMode,
+		portInput:            strconv.Itoa(pport),
+		tzMode:               tzm,
+		localeOn:             pv.Snap.LocaleAlign,
+		autoStartOn:          pv.Snap.AutoStart,
+		guardDeskOn:          pv.Snap.GuardDesktopLaunch,
+		ideProtectOn:         pv.Snap.ProtectIDEExtensions,
+		fastLaunchOn:         pv.Snap.FastTerminalLaunch,
+		autoUpdateOn:         pv.Snap.AutoUpdate,
+		kernelAutoTaskOn:     pv.Snap.KernelAutoTask,
+		allowClaudeOnlyOn:    pv.Snap.AllowClaudeOnly,
+		updateURLInput:       pv.Snap.UpdateURL,
+		savedUpdateURL:       pv.Snap.UpdateURL,
+		profiles:             pv.Profiles,
+		feedback:             pv.Feedback,
+		feedbackTone:         tone(pv.Tone),
+		lastTest:             pv.Test,
+		history:              pv.History,
+		confirmRestartClaude: pv.ConfirmRestartClaude,
+		restartPromptTitle:   "重启 Claude 以切换代理？",
+		restartPromptBody:    "当前打开的 Claude 仍在使用 http://127.0.0.1:7890，需要重启才能切换到 http://127.0.0.1:17890（独立账号分身不受影响）。",
+		restartPromptConfirm: "重启并切换",
+		showUpstreamModal:    pv.OpenUpstreamModal,
+		upBundled:            pv.BundledUpstream,
+		upAdvanced:           pv.AdvancedOpen,
+		upBackupConfigured:   pv.Snap.BackupConfigured,
+		upPoolLines:          pv.PoolDraftLines,
+		upPoolConfigured:     pv.Snap.PoolCount > 0,
+		upPoolCount:          pv.Snap.PoolCount,
+		upAllowClaudeOnly:    pv.Snap.AllowClaudeOnly,
+		upLabel:              "美西原生独享",
+		upHost:               "us-west.isp.example",
+		upPort:               "10002",
+		upUser:               "example",
+		showProfileModal:     pv.OpenProfileModal,
+		profName:             "工作账号",
+		profChanSeg:          1,
+		profTZMode:           core.TimezoneAuto,
+		profUpstreamLabel:    "美东原生独享",
 	}
 	if pv.BundledUpstream {
 		d.upHost = ""
@@ -961,7 +970,7 @@ func (d *DesktopUI) View(c *ui.Context) {
 	c.SetTheme(&t)
 	c.Root().Background(p.window)
 
-	if !d.showUpstreamModal && !d.showProfileModal && !d.confirmUninstall && !d.confirmDelete {
+	if !d.showUpstreamModal && !d.showProfileModal && !d.confirmUninstall && !d.confirmDelete && !d.confirmRestartClaude {
 		if c.Shortcut(ui.Cmd, ui.KeyW) || c.Shortcut(0, ui.KeyEscape) {
 			d.closeWindowToTray()
 		}
@@ -992,6 +1001,17 @@ func (d *DesktopUI) View(c *ui.Context) {
 		"取消", "删除",
 	); choice == 1 {
 		d.triggerDeleteProfile(d.deleteTarget.ID)
+	}
+	restartConfirmLabel := d.restartPromptConfirm
+	if restartConfirmLabel == "" {
+		restartConfirmLabel = "重启 Claude"
+	}
+	if choice := ui.AlertDialog(c, &d.confirmRestartClaude,
+		d.restartPromptTitle,
+		d.restartPromptBody,
+		"取消", restartConfirmLabel,
+	); choice == 1 {
+		d.triggerRestartClaudeConfirmed()
 	}
 
 	d.upstreamModal(c, p)
@@ -1912,27 +1932,68 @@ func (d *DesktopUI) triggerOpenClaude() {
 	d.busy = true
 	d.progress("正在核验出口并启动 Claude…")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		err := d.ctrl.OpenClaudeDesktop(ctx)
+		outcome, err := d.ctrl.OpenClaudeDesktopInteractive(ctx, false)
 		d.dispatchUI(func() {
 			d.busy = false
-			if err != nil {
-				msg := err.Error()
-				if strings.HasPrefix(msg, "启动 Claude") || strings.HasPrefix(msg, "激活 Claude") || strings.HasPrefix(msg, "Claude 桌面客户端") {
-					d.report(toneBad, msg)
-				} else {
-					d.report(toneBad, "已阻止启动："+msg)
-				}
-			} else {
-				if d.hasSnap {
-					d.snap.ClaudeAppRunning = true
-					d.snap.ClaudeAppFrozen = false
-				}
-				d.report(toneGood, "已安全启动 Claude")
-			}
+			d.handleOpenClaudeResult(outcome, err)
 		})
 	}()
+}
+
+func (d *DesktopUI) triggerRestartClaudeConfirmed() {
+	if d.busy {
+		return
+	}
+	d.busy = true
+	d.progress("正在按当前配置安全重启 Claude…")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		outcome, err := d.ctrl.ConfirmRestartClaudeDesktop(ctx)
+		d.dispatchUI(func() {
+			d.busy = false
+			d.handleOpenClaudeResult(outcome, err)
+		})
+	}()
+}
+
+func (d *DesktopUI) handleOpenClaudeResult(outcome platform.OpenClaudeOutcome, err error) {
+	if err != nil {
+		msg := err.Error()
+		if strings.HasPrefix(msg, "启动 Claude") || strings.HasPrefix(msg, "激活 Claude") || strings.HasPrefix(msg, "Claude 桌面客户端") {
+			d.report(toneBad, msg)
+		} else {
+			d.report(toneBad, "已阻止启动："+msg)
+		}
+		return
+	}
+	if outcome.Action == "confirm_restart" {
+		d.restartPromptTitle = outcome.PromptTitle
+		d.restartPromptBody = outcome.PromptMessage
+		d.restartPromptConfirm = outcome.ConfirmLabel
+		d.confirmRestartClaude = true
+		d.progress("检测到 Claude 已在运行，请确认是否重启")
+		if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
+			d.ShowWindow()
+		} else {
+			mygo.App.Focus()
+		}
+		return
+	}
+	if d.hasSnap {
+		d.snap.ClaudeAppRunning = true
+		d.snap.ClaudeAppFrozen = false
+	}
+	switch outcome.Action {
+	case "focused":
+		d.report(toneGood, "已切回运行中的 Claude 窗口")
+	case "restarted":
+		d.report(toneGood, "已按当前安全配置重启 Claude")
+	default:
+		d.report(toneGood, "已安全启动 Claude")
+	}
 }
 
 func (d *DesktopUI) triggerUninstall() {

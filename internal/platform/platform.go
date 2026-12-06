@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ type Adapter interface {
 	FindClaudeDesktopApp() string
 	IsClaudeDesktopRunning() bool
 	IsClaudeDesktopUnprotected() bool
+	InspectClaudeDesktop(appPath string, proxyPort int, proxyURL string) ClaudeDesktopRunState
 	TerminateClaudeDesktop() bool
 	IDEWrapperPath() string
 	InstallCLIShim(selfExe string) error
@@ -33,6 +35,7 @@ type Adapter interface {
 	ThawClaudeDesktop() bool
 	ExecProtectedClaudeCLI(realClaude string, args []string, proxyPort int, effectiveTZ string, localeAlign bool, keepAliveProcess bool) int
 	LaunchClaudeDesktopSafe(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool) error
+	RestartClaudeDesktopSafe(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool) error
 	WatchNetworkChanges(ctx context.Context, ch chan<- struct{})
 	TestDirectLeakBlocked(ctx context.Context, proxyPort int) (check core.LeakCheck, detail string)
 	TestIPv6LeakBlocked(ctx context.Context) (check core.LeakCheck, detail string)
@@ -91,30 +94,59 @@ func watchdogProbeDue(currentlyFrozen, full bool, lastProbe, now time.Time) bool
 // NotifyFunc delivers OS desktop notifications when emergency freeze/resume or bare-launch takeover triggers.
 type NotifyFunc func(title, body string)
 
+// DesktopRestartReason explains why an already-running Claude Desktop instance
+// must be restarted before new protection settings take effect.
+type DesktopRestartReason string
+
+const (
+	RestartNone        DesktopRestartReason = ""
+	RestartUnprotected DesktopRestartReason = "unprotected"
+	RestartProxyChange DesktopRestartReason = "proxy"
+	RestartEnvChange   DesktopRestartReason = "env"
+)
+
+// OpenClaudeOutcome reports what OpenClaudeDesktopInteractive did, or asks the UI
+// to confirm restarting an already-open Claude Desktop window.
+type OpenClaudeOutcome struct {
+	Action        string // "launched" | "focused" | "restarted" | "confirm_restart"
+	RestartReason DesktopRestartReason
+	PromptTitle   string
+	PromptMessage string
+	ConfirmLabel  string
+}
+
+type desktopLaunchMeta struct {
+	PIDs        []int
+	ProxyURL    string
+	EffectiveTZ string
+	LocaleAlign bool
+}
+
 // Controller coordinates config persistence, built-in upstream relay, low-cost watchdog protection, and UI snapshots.
 type Controller struct {
-	mu            sync.RWMutex
-	adapter       Adapter
-	selfExe       string
-	notify        NotifyFunc
-	onUpdate      func(core.StatusSnapshot)
-	relay         *core.RelayServer
-	profileRelays map[string]*core.RelayServer
-	frozen        bool
-	freezeReason  string
-	wfpLocked     bool
-	watchdogRun   bool
-	cancelWatch   context.CancelFunc
-	cancelUpkeep  context.CancelFunc
-	lastTakeover  time.Time
-	lastSnapshot  core.StatusSnapshot
-	lastPurity    *core.PurityResult
-	upd           updateStatus
-	cancelUpdates context.CancelFunc
-	updateKick    chan struct{}
-	updateCtx     context.Context // the update loop's, which Shutdown cancels
-	cfg           core.ConfigCache
-	savedRelay    core.RelayState // what relay.json holds, so unchanged state is not rewritten
+	mu                sync.RWMutex
+	adapter           Adapter
+	selfExe           string
+	notify            NotifyFunc
+	onUpdate          func(core.StatusSnapshot)
+	relay             *core.RelayServer
+	profileRelays     map[string]*core.RelayServer
+	frozen            bool
+	freezeReason      string
+	wfpLocked         bool
+	watchdogRun       bool
+	cancelWatch       context.CancelFunc
+	cancelUpkeep      context.CancelFunc
+	lastTakeover      time.Time
+	lastSnapshot      core.StatusSnapshot
+	lastPurity        *core.PurityResult
+	lastDesktopLaunch desktopLaunchMeta
+	upd               updateStatus
+	cancelUpdates     context.CancelFunc
+	updateKick        chan struct{}
+	updateCtx         context.Context // the update loop's, which Shutdown cancels
+	cfg               core.ConfigCache
+	savedRelay        core.RelayState // what relay.json holds, so unchanged state is not rewritten
 
 	lastGoodExit    core.ExitInfo
 	lastGoodExitAt  time.Time
@@ -1377,16 +1409,81 @@ func (c *Controller) LaunchProfile(ctx context.Context, id string) error {
 	return nil
 }
 
+func (c *Controller) recordDesktopLaunch(appPath string, port int, proxyURL string, effectiveTZ string, localeAlign bool) {
+	st := c.adapter.InspectClaudeDesktop(appPath, port, proxyURL)
+	c.mu.Lock()
+	c.lastDesktopLaunch = desktopLaunchMeta{
+		PIDs:        append([]int(nil), st.MainPIDs...),
+		ProxyURL:    strings.TrimSpace(proxyURL),
+		EffectiveTZ: strings.TrimSpace(effectiveTZ),
+		LocaleAlign: localeAlign,
+	}
+	c.mu.Unlock()
+}
+
+func (c *Controller) desktopEnvChanged(mainPIDs []int, effectiveTZ string, localeAlign bool) bool {
+	c.mu.RLock()
+	meta := c.lastDesktopLaunch
+	c.mu.RUnlock()
+	if meta.ProxyURL == "" {
+		return false
+	}
+	if len(meta.PIDs) > 0 && len(mainPIDs) > 0 && !slices.Equal(meta.PIDs, mainPIDs) {
+		return false
+	}
+	return meta.EffectiveTZ != strings.TrimSpace(effectiveTZ) || meta.LocaleAlign != localeAlign
+}
+
+func buildDesktopRestartPrompt(reason DesktopRestartReason, currentProxy, targetProxy string) (title, message, confirmLabel string) {
+	switch reason {
+	case RestartUnprotected:
+		return "重启 Claude 以接入保护？",
+			"当前打开的 Claude 未接入防直连代理，存在真实 IP 暴露风险。重启后将立即切换到当前安全通道（未发送草稿请先保存）。",
+			"安全重启"
+	case RestartProxyChange:
+		cur := strings.TrimSpace(currentProxy)
+		if cur == "" {
+			cur = "旧代理通道"
+		}
+		return "重启 Claude 以切换代理？",
+			fmt.Sprintf("当前打开的 Claude 仍在使用 %s，需要重启才能切换到 %s（独立账号分身不受影响）。", cur, strings.TrimSpace(targetProxy)),
+			"重启并切换"
+	default:
+		return "重启 Claude 使设置生效？",
+			"虚拟时区或语言对齐设置已变更，需要重启 Claude 才能生效。点取消可保持现有窗口继续使用。",
+			"重启 Claude"
+	}
+}
+
 func (c *Controller) OpenClaudeDesktop(ctx context.Context) error {
+	_, err := c.openClaudeDesktop(ctx, true, false)
+	return err
+}
+
+// OpenClaudeDesktopInteractive verifies the active proxy/exit, inspects any already-running
+// main Claude Desktop process (macOS & Windows), and either launches fresh, focuses the
+// matching window, asks the UI to confirm a restart (when allowRestart is false and proxy,
+// protection, or TZ/locale differs), or performs a clean main-process restart.
+func (c *Controller) OpenClaudeDesktopInteractive(ctx context.Context, allowRestart bool) (OpenClaudeOutcome, error) {
+	return c.openClaudeDesktop(ctx, allowRestart, false)
+}
+
+// ConfirmRestartClaudeDesktop completes a restart after the user confirmed the UI prompt,
+// reusing the just-verified exit if it is still fresh (<30s) and unchanged for a snappy restart.
+func (c *Controller) ConfirmRestartClaudeDesktop(ctx context.Context) (OpenClaudeOutcome, error) {
+	return c.openClaudeDesktop(ctx, true, true)
+}
+
+func (c *Controller) openClaudeDesktop(ctx context.Context, allowRestart bool, reuseFreshExit bool) (OpenClaudeOutcome, error) {
 	appPath := c.adapter.FindClaudeDesktopApp()
 	if appPath == "" {
-		return fmt.Errorf("未在电脑上找到已安装的 Claude 桌面客户端")
+		return OpenClaudeOutcome{}, fmt.Errorf("未在电脑上找到已安装的 Claude 桌面客户端")
 	}
 
 	cfg := core.LoadConfig()
 	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
 		if _, err := c.ensureRelayRunning(cfg); err != nil {
-			return err
+			return OpenClaudeOutcome{}, err
 		}
 	}
 
@@ -1395,40 +1492,96 @@ func (c *Controller) OpenClaudeDesktop(ctx context.Context) error {
 		core.ClearVerifiedExit()
 		core.AppendEvent("block", "阻止桌面端裸连启动", "未检测到可用代理或专属 IP 通道")
 		if cfg.ChannelMode == core.ChannelUpstream {
-			return fmt.Errorf("请先配置可用的专属静态 IP 后再启动 Claude")
+			return OpenClaudeOutcome{}, fmt.Errorf("请先配置可用的专属静态 IP 后再启动 Claude")
 		}
-		return fmt.Errorf("未检测到运行中的代理软件，已阻止启动 Claude 防止真实 IP 直连暴露")
+		return OpenClaudeOutcome{}, fmt.Errorf("未检测到运行中的代理软件，已阻止启动 Claude 防止真实 IP 直连暴露")
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, fullExitProbeTimeout(port))
-	exitInfo := core.ProbeExitViaProxy(probeCtx, port)
-	cancel()
+	var exitInfo core.ExitInfo
+	reused := false
+	if reuseFreshExit && !c.isFrozen() {
+		if cached, ok := core.LoadFreshVerifiedExit(cfg, port, 30*time.Second); ok {
+			exitInfo = cached
+			reused = true
+		}
+	}
+	if !reused {
+		probeCtx, cancel := context.WithTimeout(ctx, fullExitProbeTimeout(port))
+		exitInfo = c.probeExit(probeCtx, port)
+		cancel()
+	}
 
 	if !exitInfo.Reachable {
 		core.ClearVerifiedExit()
 		core.AppendEvent("block", "阻止桌面端启动", exitInfo.Message)
-		return fmt.Errorf("%s，已阻止启动 Claude", exitInfo.Message)
+		return OpenClaudeOutcome{}, fmt.Errorf("%s，已阻止启动 Claude", exitInfo.Message)
 	}
 	if cfg.BlockRestrictedRegions && exitInfo.Restricted {
 		core.ClearVerifiedExit()
 		core.AppendEvent("block", "地域红线拦截桌面端", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.DisplayIP()))
-		return fmt.Errorf("当前节点位于受限高危地区 [%s · %s]，请切换至美/日/新等支持地区后再启动", exitInfo.CountryName, exitInfo.DisplayIP())
+		return OpenClaudeOutcome{}, fmt.Errorf("当前节点位于受限高危地区 [%s · %s]，请切换至美/日/新等支持地区后再启动", exitInfo.CountryName, exitInfo.DisplayIP())
 	}
 	if !exitInfo.Restricted {
 		_ = core.SaveVerifiedExit(cfg, port, exitInfo)
+	}
+
+	proxyURL := core.ProxyURL(port, exitInfo.Protocol)
+	effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
+	state := c.adapter.InspectClaudeDesktop(appPath, port, proxyURL)
+
+	if !state.MainRunning {
+		if c.isFrozen() {
+			c.adapter.ThawClaudeDesktop()
+			c.clearFrozen()
+		}
+		if err := c.adapter.LaunchClaudeDesktopSafe(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign); err != nil {
+			return OpenClaudeOutcome{}, err
+		}
+		c.recordDesktopLaunch(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign)
+		return OpenClaudeOutcome{Action: "launched"}, nil
+	}
+
+	reason := RestartNone
+	switch {
+	case state.Unprotected:
+		reason = RestartUnprotected
+	case !state.SameProxy:
+		reason = RestartProxyChange
+	case c.desktopEnvChanged(state.MainPIDs, effectiveTZ, cfg.LocaleAlign):
+		reason = RestartEnvChange
+	}
+
+	if reason == RestartNone {
+		if c.isFrozen() {
+			c.adapter.ThawClaudeDesktop()
+			c.clearFrozen()
+		}
+		if err := c.adapter.LaunchClaudeDesktopSafe(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign); err != nil {
+			return OpenClaudeOutcome{}, err
+		}
+		return OpenClaudeOutcome{Action: "focused"}, nil
+	}
+
+	if !allowRestart {
+		title, msg, confirmLabel := buildDesktopRestartPrompt(reason, state.CurrentProxy, proxyURL)
+		return OpenClaudeOutcome{
+			Action:        "confirm_restart",
+			RestartReason: reason,
+			PromptTitle:   title,
+			PromptMessage: msg,
+			ConfirmLabel:  confirmLabel,
+		}, nil
 	}
 
 	if c.isFrozen() {
 		c.adapter.ThawClaudeDesktop()
 		c.clearFrozen()
 	}
-
-	if c.adapter.IsClaudeDesktopUnprotected() {
-		c.adapter.TerminateClaudeDesktop()
+	if err := c.adapter.RestartClaudeDesktopSafe(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign); err != nil {
+		return OpenClaudeOutcome{}, err
 	}
-
-	effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
-	return c.adapter.LaunchClaudeDesktopSafe(appPath, port, core.ProxyURL(port, exitInfo.Protocol), effectiveTZ, cfg.LocaleAlign)
+	c.recordDesktopLaunch(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign)
+	return OpenClaudeOutcome{Action: "restarted", RestartReason: reason}, nil
 }
 
 func (c *Controller) RunCLIShim(args []string) int {
@@ -1870,8 +2023,10 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 					}
 					if appPath := c.adapter.FindClaudeDesktopApp(); appPath != "" {
 						c.adapter.TerminateClaudeDesktop()
+						proxyURL := core.ProxyURL(st.port, exitInfo.Protocol)
 						effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
-						if c.adapter.LaunchClaudeDesktopSafe(appPath, st.port, core.ProxyURL(st.port, exitInfo.Protocol), effectiveTZ, cfg.LocaleAlign) == nil {
+						if c.adapter.LaunchClaudeDesktopSafe(appPath, st.port, proxyURL, effectiveTZ, cfg.LocaleAlign) == nil {
+							c.recordDesktopLaunch(appPath, st.port, proxyURL, effectiveTZ, cfg.LocaleAlign)
 							core.AppendEvent("info", "桌面端裸开自动接管", fmt.Sprintf("已自动重启并锁定至 127.0.0.1:%d (%s)", st.port, exitInfo.CountryCode))
 							if c.notify != nil {
 								c.notify("Claude 已自动切换为受保护模式", fmt.Sprintf("已自动注入防直连代理锁与虚拟时区 (%s)。", exitInfo.CountryName))
