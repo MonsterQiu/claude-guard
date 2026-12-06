@@ -321,3 +321,77 @@ func TestRefreshStatusTransientSpikeSmoothing(t *testing.T) {
 		t.Fatalf("expected changed upstream key to bypass smoothing and report unreachable immediately, got %+v", snap4)
 	}
 }
+
+func TestWatchdogThawProbeThrottlingAndRelayBudgets(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
+
+	if got := watchdogCountryProbeTimeout(core.RelayPortStart); got != 8*time.Second {
+		t.Fatalf("relay country probe timeout = %v, want 8s", got)
+	}
+	if got := watchdogRetryProbeTimeout(core.RelayPortStart); got != 12*time.Second {
+		t.Fatalf("relay retry probe timeout = %v, want 12s", got)
+	}
+	if got := fullExitProbeTimeout(core.RelayPortStart); got != 12*time.Second {
+		t.Fatalf("relay full exit probe timeout = %v, want 12s", got)
+	}
+	if got := watchdogCountryProbeTimeout(7890); got != 6*time.Second {
+		t.Fatalf("local country probe timeout = %v, want 6s", got)
+	}
+
+	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	// Frozen thaw probes throttle to 10s on normal ticks, but run immediately on full network events.
+	if watchdogProbeDue(true, false, base, base.Add(2*time.Second)) {
+		t.Fatal("frozen thaw probe should be throttled at +2s")
+	}
+	if !watchdogProbeDue(true, false, base, base.Add(watchdogThawProbeInterval)) {
+		t.Fatal("frozen thaw probe should fire once thaw interval elapses")
+	}
+	if !watchdogProbeDue(true, true, base, base.Add(1*time.Second)) {
+		t.Fatal("frozen thaw probe must run immediately on full network change event")
+	}
+	// Normal probes throttle to 30s.
+	if watchdogProbeDue(false, false, base, base.Add(15*time.Second)) {
+		t.Fatal("normal probe should stay throttled at +15s")
+	}
+	if !watchdogProbeDue(false, false, base, base.Add(watchdogNormalProbeInterval)) {
+		t.Fatal("normal probe should fire at +30s")
+	}
+
+	port := listenLoopback(t)
+	cfg := core.DefaultConfig()
+	cfg.Enabled = true
+	cfg.AutoPort = false
+	cfg.CustomPort = port
+	if err := core.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	var countryCalls int
+	adapter := &mockWatchdogAdapter{}
+	ctrl := &Controller{
+		adapter:       adapter,
+		profileRelays: map[string]*core.RelayServer{},
+		countryProbeFn: func(context.Context, int) core.ExitInfo {
+			countryCalls++
+			return core.ExitInfo{Reachable: true, CountryCode: "US", CountryName: "美国", RawIP: "9.249.125.89"}
+		},
+		probeExitFn: func(context.Context, int) core.ExitInfo {
+			return core.ExitInfo{Reachable: true, CountryCode: "US", CountryName: "美国", RawIP: "9.249.125.89"}
+		},
+	}
+	ctrl.markFrozen("测试冻结")
+
+	strikes := 0
+	// Throttled tick (probeDue == false) while frozen must not hit outbound network.
+	ctrl.evaluateWatchdogProbe(context.Background(), cfg, port, true, false, &strikes)
+	if countryCalls != 0 || !ctrl.isFrozen() {
+		t.Fatalf("throttled frozen tick must skip probe: countryCalls=%d frozen=%v", countryCalls, ctrl.isFrozen())
+	}
+
+	// Due tick (probeDue == true) probes and thaws immediately.
+	ctrl.evaluateWatchdogProbe(context.Background(), cfg, port, true, true, &strikes)
+	if countryCalls != 1 || ctrl.isFrozen() || adapter.thaws != 1 {
+		t.Fatalf("due frozen tick must probe and thaw: countryCalls=%d frozen=%v thaws=%d", countryCalls, ctrl.isFrozen(), adapter.thaws)
+	}
+}

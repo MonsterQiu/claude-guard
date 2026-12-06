@@ -415,3 +415,161 @@ func TestRelayAutoReportsBothRoutesWhenNeitherReachesNode(t *testing.T) {
 		t.Fatalf("LastChainPort = %d, want %d", p, f.proxy.port)
 	}
 }
+
+// Regression test for Bug 1:
+//   - Chained and direct routes maintain separate detected protocol caches so caching HTTP over
+//     a local proxy never traps direct/TUN fallback in HTTP CONNECT aborts.
+//   - When an active OS TUN is reported on a direct route (even with a real non-Fake-IP address),
+//     auto-negotiation prefers SOCKS5 first so TUN HTTP Host sniffing is avoided.
+//   - If a previously cached protocol starts failing mid-session (e.g. TUN sniffer turned on after
+//     HTTP was cached), dialNodeVia transparently clears the stale route cache and falls back to
+//     the alternate protocol on the same request.
+func TestRelayPerRouteProtocolCacheAndSelfHealingUnderTUN(t *testing.T) {
+	origPorts := CommonProxyPorts
+	CommonProxyPorts = nil
+	t.Cleanup(func() { CommonProxyPorts = origPorts })
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "TUN_OK")
+	}))
+	t.Cleanup(backend.Close)
+	backendAddr := strings.TrimPrefix(backend.URL, "http://")
+	user, pass := "u_"+randomFixtureVal(t), randomFixtureVal(t)
+
+	// Dual-protocol upstream server whose HTTP path can be toggled to simulate
+	// Shadowrocket/Clash TUN HTTP Host sniffing aborting CONNECT with EOF.
+	var abortHTTPOnDirect atomic.Bool
+	var directHTTPAttempts, directSOCKSAttempts atomic.Int32
+
+	directLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = directLn.Close() })
+	go func() {
+		for {
+			c, err := directLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				br := bufio.NewReader(c)
+				first, err := br.Peek(1)
+				if err != nil {
+					_ = c.Close()
+					return
+				}
+				if first[0] == 0x05 {
+					directSOCKSAttempts.Add(1)
+					serveMockSOCKS5Conn(&bufferedConn{Conn: c, r: br}, user, pass, false, backendAddr)
+					return
+				}
+				directHTTPAttempts.Add(1)
+				if abortHTTPOnDirect.Load() {
+					// Simulate TUN HTTP sniffer aborting plaintext CONNECT immediately.
+					_, _ = br.ReadString('\n')
+					_ = c.Close()
+					return
+				}
+				serveMockHTTPProxyConn(&bufferedConn{Conn: c, r: br}, user, pass, false, backendAddr)
+			}(c)
+		}
+	}()
+
+	// Chained path reaches a clean HTTP-only upstream (no TUN sniffing inside proxy tunnel).
+	chainNodeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = chainNodeLn.Close() })
+	go func() {
+		for {
+			c, err := chainNodeLn.Accept()
+			if err != nil {
+				return
+			}
+			go serveMockHTTPProxyConn(c, user, pass, false, backendAddr)
+		}
+	}()
+
+	proxy := startFakeMixedPort(t, chainNodeLn.Addr().String(), "forward")
+	var tunActive atomic.Bool
+	relay := NewRelayServer(
+		UpstreamConfig{
+			Protocol: UpstreamProtoAuto,
+			Host:     "isp.decodo.example",
+			Port:     10002,
+			Username: user,
+			Password: pass,
+			DialMode: DialAuto,
+		},
+		func() int { return proxy.port },
+		WithTunActiveFunc(func() bool { return tunActive.Load() }),
+	)
+	relay.chainAttemptTimeout = 300 * time.Millisecond
+	relay.lookupIPFn = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("149.34.251.120")}}, nil // real IP (always-real-ip)
+	}
+	relay.dialDirectFn = func(ctx context.Context, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", directLn.Addr().String())
+	}
+
+	doGET := func(t *testing.T) {
+		t.Helper()
+		tr := &http.Transport{DialContext: relay.DialUpstream, DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+		resp, err := client.Get(backend.URL)
+		if err != nil {
+			t.Fatalf("GET through relay failed: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if string(body) != "TUN_OK" {
+			t.Fatalf("unexpected body %q", body)
+		}
+	}
+
+	// 1. Chain route works first and caches HTTP ONLY for the chained route.
+	doGET(t)
+	relay.mu.RLock()
+	chainProto, directProto := relay.chainDetectedProto, relay.detectedProto
+	relay.mu.RUnlock()
+	if chainProto != UpstreamProtoHTTP || directProto != "" {
+		t.Fatalf("want chainProto=http directProto=\"\", got chain=%q direct=%q", chainProto, directProto)
+	}
+
+	// 2. Local proxy drops while TUN is active on a real IP (always-real-ip) and aborts HTTP CONNECT:
+	// direct route must negotiate SOCKS5 first (0 HTTP attempts) and succeed without touching chainProto.
+	proxy.mode.Store("drop")
+	tunActive.Store(true)
+	abortHTTPOnDirect.Store(true)
+	doGET(t)
+	if directHTTPAttempts.Load() != 0 || directSOCKSAttempts.Load() == 0 {
+		t.Fatalf("expected active TUN to negotiate SOCKS5 first on real IP: http=%d socks=%d",
+			directHTTPAttempts.Load(), directSOCKSAttempts.Load())
+	}
+	relay.mu.RLock()
+	chainProto, directProto = relay.chainDetectedProto, relay.detectedProto
+	relay.mu.RUnlock()
+	if directProto != UpstreamProtoSOCKS5 || chainProto != UpstreamProtoHTTP {
+		t.Fatalf("want direct=socks5 chain=http, got direct=%q chain=%q", directProto, chainProto)
+	}
+
+	// 3. Self-healing when cached direct protocol ("http") breaks mid-session after TUN sniffer turns on.
+	relay.cacheDetectedProto(false, 0, UpstreamProtoHTTP)
+	tunActive.Store(false)
+	prevHTTP, prevSOCKS := directHTTPAttempts.Load(), directSOCKSAttempts.Load()
+	doGET(t)
+	if directHTTPAttempts.Load() != prevHTTP+1 || directSOCKSAttempts.Load() != prevSOCKS+1 {
+		t.Fatalf("expected stale HTTP cache to fail once and self-heal to SOCKS5: http %d->%d socks %d->%d",
+			prevHTTP, directHTTPAttempts.Load(), prevSOCKS, directSOCKSAttempts.Load())
+	}
+	relay.mu.RLock()
+	healedProto := relay.detectedProto
+	relay.mu.RUnlock()
+	if healedProto != UpstreamProtoSOCKS5 {
+		t.Fatalf("expected healed direct protocol %q, got %q", UpstreamProtoSOCKS5, healedProto)
+	}
+}

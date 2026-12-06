@@ -253,7 +253,7 @@ func runCLI(selfExe, sub string, args []string) int {
 	}
 
 	ctrl := platform.NewController(selfExe, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	if sub == "import-token" {

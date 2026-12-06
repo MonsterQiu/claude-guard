@@ -84,18 +84,30 @@ func WithTrafficMeter(meter *TrafficMeter) RelayOption {
 	}
 }
 
+// WithTunActiveFunc lets the relay detect an active OS TUN interface (Shadowrocket / Clash TUN)
+// so direct dials in auto-protocol mode negotiate SOCKS5 first even when the gateway resolves
+// to a real IP (e.g. always-real-ip), avoiding TUN HTTP-Host sniffing hijacks on CONNECT.
+func WithTunActiveFunc(fn func() bool) RelayOption {
+	return func(r *RelayServer) {
+		r.tunActiveFn = fn
+	}
+}
+
 // RelayServer runs a zero-system-intrusion loopback HTTP/CONNECT proxy on 127.0.0.1
 // that forwards Claude traffic to a configured HTTP/HTTPS/SOCKS5 upstream static IP.
 type RelayServer struct {
-	mu                   sync.RWMutex
-	upstream             UpstreamConfig
-	backup               UpstreamConfig
-	allowClaudeOnly      bool
-	meter                *TrafficMeter
-	sysPortFn            func() int
-	detectedProto        string
-	backupDetectedProto  string
-	primaryFailures      int
+	mu                       sync.RWMutex
+	upstream                 UpstreamConfig
+	backup                   UpstreamConfig
+	allowClaudeOnly          bool
+	meter                    *TrafficMeter
+	sysPortFn                func() int
+	tunActiveFn              func() bool
+	detectedProto            string // direct route (chainPort == 0) cached protocol for primary
+	chainDetectedProto       string // chained route (chainPort > 0) cached protocol for primary
+	backupDetectedProto      string // direct route (chainPort == 0) cached protocol for backup
+	backupChainDetectedProto string // chained route (chainPort > 0) cached protocol for backup
+	primaryFailures          int
 	usingBackup          bool
 	backupSince          time.Time
 	primaryRetryInterval time.Duration
@@ -188,6 +200,7 @@ func (r *RelayServer) UpdateUpstream(u UpstreamConfig) {
 	r.mu.Lock()
 	if r.upstream.Key() != u.Key() {
 		r.detectedProto = ""
+		r.chainDetectedProto = ""
 		r.chainFailedAt = time.Time{}
 		r.primaryFailures = 0
 		r.usingBackup = false
@@ -203,6 +216,7 @@ func (r *RelayServer) SetBackupUpstream(u UpstreamConfig) {
 	r.mu.Lock()
 	if r.backup.Key() != u.Key() {
 		r.backupDetectedProto = ""
+		r.backupChainDetectedProto = ""
 		r.backupChainFailedAt = time.Time{}
 	}
 	r.backup = u
@@ -700,22 +714,64 @@ func (r *RelayServer) autoChainRetryInterval() time.Duration {
 // dialNodeVia connects to node u over one route: through the local proxy on
 // chainPort, or directly when chainPort is 0.
 func (r *RelayServer) dialNodeVia(ctx context.Context, u UpstreamConfig, isBackup bool, chainPort int, targetAddr string) (net.Conn, error) {
-	r.mu.RLock()
-	cachedProto := r.detectedProto
-	if isBackup {
-		cachedProto = r.backupDetectedProto
-	}
-	r.mu.RUnlock()
-
 	proto := strings.ToLower(strings.TrimSpace(u.Protocol))
 	if proto == "" || proto == UpstreamProtoAuto {
-		if cachedProto != "" {
-			proto = cachedProto
-		} else {
+		cachedProto := r.loadCachedProto(isBackup, chainPort)
+		if cachedProto == "" {
 			return r.dialAutoNegotiate(ctx, u, isBackup, chainPort, targetAddr)
 		}
+		carrier, dialErr := r.dialCarrier(ctx, u, chainPort)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		conn, err := handshakeCarrierWithProto(ctx, carrier, u, cachedProto, targetAddr)
+		if err == nil {
+			return conn, nil
+		}
+		// Keep auth errors and caller cancellations as-is; otherwise the cached protocol
+		// may have broken on this route (e.g. TUN HTTP sniffer enabled after HTTP was cached) —
+		// try the alternate protocol once and update the route cache if it succeeds.
+		if ctx.Err() != nil || errors.Is(err, errHTTPProxyAuth) || errors.Is(err, errSOCKS5ProxyAuth) {
+			return nil, err
+		}
+		altProto := alternateAutoProto(cachedProto)
+		altConn, altErr := r.dialWithProtocol(ctx, u, chainPort, altProto, targetAddr)
+		if altErr == nil {
+			r.cacheDetectedProto(isBackup, chainPort, altProto)
+			return altConn, nil
+		}
+		return nil, err
 	}
 	return r.dialWithProtocol(ctx, u, chainPort, proto, targetAddr)
+}
+
+func alternateAutoProto(proto string) string {
+	if proto == UpstreamProtoSOCKS5 {
+		return UpstreamProtoHTTP
+	}
+	return UpstreamProtoSOCKS5
+}
+
+func (r *RelayServer) isTunActive() bool {
+	if r.tunActiveFn == nil {
+		return false
+	}
+	return r.tunActiveFn()
+}
+
+func (r *RelayServer) loadCachedProto(isBackup bool, chainPort int) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if isBackup {
+		if chainPort > 0 {
+			return r.backupChainDetectedProto
+		}
+		return r.backupDetectedProto
+	}
+	if chainPort > 0 {
+		return r.chainDetectedProto
+	}
+	return r.detectedProto
 }
 
 // isFakeIPAddr reports whether ip falls inside RFC 2544 / Clash & Shadowrocket
@@ -765,12 +821,20 @@ func (r *RelayServer) isFakeIPTarget(ctx context.Context, host string, carrier n
 	return false
 }
 
-func (r *RelayServer) cacheDetectedProto(isBackup bool, proto string) {
+func (r *RelayServer) cacheDetectedProto(isBackup bool, chainPort int, proto string) {
 	r.mu.Lock()
 	if isBackup {
-		r.backupDetectedProto = proto
+		if chainPort > 0 {
+			r.backupChainDetectedProto = proto
+		} else {
+			r.backupDetectedProto = proto
+		}
 	} else {
-		r.detectedProto = proto
+		if chainPort > 0 {
+			r.chainDetectedProto = proto
+		} else {
+			r.detectedProto = proto
+		}
 	}
 	r.mu.Unlock()
 }
@@ -783,18 +847,19 @@ func (r *RelayServer) dialAutoNegotiate(ctx context.Context, u UpstreamConfig, i
 		return nil, dialErr
 	}
 
-	// When dialing directly/under TUN (chainPort == 0) and u.Host resolves to Clash/Shadowrocket
-	// Fake-IP 198.18.0.0/15, Fake-IP TUN hijacks plaintext HTTP CONNECT on non-standard ports and
-	// returns HTTP 400 while allowing SOCKS5 — so negotiate SOCKS5 first on Fake-IP TUN.
+	// When dialing directly/under TUN (chainPort == 0), Clash/Shadowrocket TUN hijacks
+	// plaintext HTTP CONNECT (both on Fake-IP 198.18.0.0/15 and on real-IP targets via
+	// HTTP Host sniffing) while letting binary SOCKS5 pass cleanly — so negotiate SOCKS5
+	// first whenever Fake-IP or an active OS TUN interface is detected.
 	firstProto, secondProto := UpstreamProtoHTTP, UpstreamProtoSOCKS5
-	if chainPort == 0 && r.isFakeIPTarget(tryCtx, u.Host, carrier) {
+	if chainPort == 0 && (r.isFakeIPTarget(tryCtx, u.Host, carrier) || r.isTunActive()) {
 		firstProto, secondProto = UpstreamProtoSOCKS5, UpstreamProtoHTTP
 	}
 
 	conn, err := handshakeCarrierWithProto(tryCtx, carrier, u, firstProto, targetAddr)
 	cancel()
 	if err == nil {
-		r.cacheDetectedProto(isBackup, firstProto)
+		r.cacheDetectedProto(isBackup, chainPort, firstProto)
 		return conn, nil
 	}
 	// Do not fallback if explicit proxy credentials failed (HTTP 407 or SOCKS5 RFC1929 auth reject).
@@ -804,10 +869,10 @@ func (r *RelayServer) dialAutoNegotiate(ctx context.Context, u UpstreamConfig, i
 		return nil, err
 	}
 
-	// Fallback to the alternate protocol (also handles Fake-IP TUN quickly returning HTTP 400)
+	// Fallback to the alternate protocol (also handles Fake-IP / real-IP TUN aborting HTTP CONNECT)
 	sConn, sErr := r.dialWithProtocol(ctx, u, chainPort, secondProto, targetAddr)
 	if sErr == nil {
-		r.cacheDetectedProto(isBackup, secondProto)
+		r.cacheDetectedProto(isBackup, chainPort, secondProto)
 		return sConn, nil
 	}
 	return nil, fmt.Errorf("连接专属 IP 失败 (%s: %w; %s: %w)", strings.ToUpper(firstProto), err, strings.ToUpper(secondProto), sErr)

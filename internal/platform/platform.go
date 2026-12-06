@@ -52,7 +52,41 @@ var cliProbeExitFn = core.ProbeExitViaProxy
 const (
 	watchdogFreezeStrikeThreshold = 3
 	goodExitSmoothWindow          = 90 * time.Second
+	watchdogNormalProbeInterval   = 30 * time.Second
+	watchdogThawProbeInterval     = 10 * time.Second
 )
+
+func watchdogCountryProbeTimeout(port int) time.Duration {
+	if core.IsGuardRelayPort(port) {
+		return 8 * time.Second
+	}
+	return 6 * time.Second
+}
+
+func watchdogRetryProbeTimeout(port int) time.Duration {
+	if core.IsGuardRelayPort(port) {
+		return 12 * time.Second
+	}
+	return 8 * time.Second
+}
+
+func fullExitProbeTimeout(port int) time.Duration {
+	if core.IsGuardRelayPort(port) {
+		return 12 * time.Second
+	}
+	return 8 * time.Second
+}
+
+func watchdogProbeDue(currentlyFrozen, full bool, lastProbe, now time.Time) bool {
+	if full || lastProbe.IsZero() {
+		return true
+	}
+	interval := watchdogNormalProbeInterval
+	if currentlyFrozen {
+		interval = watchdogThawProbeInterval
+	}
+	return now.Sub(lastProbe) >= interval
+}
 
 // NotifyFunc delivers OS desktop notifications when emergency freeze/resume or bare-launch takeover triggers.
 type NotifyFunc func(title, body string)
@@ -165,6 +199,14 @@ func (c *Controller) Init(ctx context.Context) core.StatusSnapshot {
 	return c.RefreshStatus(ctx)
 }
 
+func (c *Controller) isTunActive() bool {
+	if c.adapter == nil {
+		return false
+	}
+	_, active := c.adapter.DetectTunInterface()
+	return active
+}
+
 func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
 	u := cfg.Upstream
 	if !u.IsValid() {
@@ -187,6 +229,7 @@ func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
 		core.WithAllowClaudeOnly(cfg.AllowClaudeOnly),
 		core.WithBackupUpstream(cfg.BackupUpstream),
 		core.WithTrafficMeter(core.DefaultTrafficMeter()),
+		core.WithTunActiveFunc(c.isTunActive),
 	)
 	port, err := r.Start()
 	if err != nil {
@@ -295,6 +338,7 @@ func (c *Controller) ensureProfileRelay(id string, u core.UpstreamConfig, allowC
 		c.adapter.DetectSystemProxyPort,
 		core.WithAllowClaudeOnly(allowClaudeOnly),
 		core.WithTrafficMeter(core.DefaultTrafficMeter()),
+		core.WithTunActiveFunc(c.isTunActive),
 	)
 	port, err := r.Start()
 	if err != nil {
@@ -490,7 +534,12 @@ func (c *Controller) TestUpstreamCandidate(ctx context.Context, u core.UpstreamC
 	if !u.IsValid() {
 		return core.UpstreamTestResult{}, fmt.Errorf("请先填写有效的代理主机和端口")
 	}
-	tmpRelay := core.NewRelayServer(u, c.adapter.DetectSystemProxyPort, core.WithAllowClaudeOnly(true))
+	tmpRelay := core.NewRelayServer(
+		u,
+		c.adapter.DetectSystemProxyPort,
+		core.WithAllowClaudeOnly(true),
+		core.WithTunActiveFunc(c.isTunActive),
+	)
 	port, err := tmpRelay.Start()
 	if err != nil {
 		return core.UpstreamTestResult{}, err
@@ -871,7 +920,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 	var exitInfo core.ExitInfo
 	if portOpen {
 		currentKey := goodExitCacheKey(cfg, port)
-		probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		probeCtx, cancel := context.WithTimeout(ctx, fullExitProbeTimeout(port))
 		exitInfo = c.probeExit(probeCtx, port)
 		cancel()
 		now := c.now()
@@ -1078,7 +1127,7 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 		return res
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, fullExitProbeTimeout(port))
 	exitInfo := core.ProbeExitViaProxy(probeCtx, port)
 	cancel()
 
@@ -1286,7 +1335,11 @@ func (c *Controller) LaunchProfile(ctx context.Context, id string) error {
 		}
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 4800*time.Millisecond)
+	profileProbeTimeout := 4800 * time.Millisecond
+	if core.IsGuardRelayPort(port) {
+		profileProbeTimeout = 8 * time.Second
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, profileProbeTimeout)
 	exitInfo := core.ProbeExitViaProxy(probeCtx, port)
 	cancel()
 
@@ -1347,7 +1400,7 @@ func (c *Controller) OpenClaudeDesktop(ctx context.Context) error {
 		return fmt.Errorf("未检测到运行中的代理软件，已阻止启动 Claude 防止真实 IP 直连暴露")
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, fullExitProbeTimeout(port))
 	exitInfo := core.ProbeExitViaProxy(probeCtx, port)
 	cancel()
 
@@ -1413,6 +1466,7 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 			core.WithAllowClaudeOnly(cfg.AllowClaudeOnly),
 			core.WithBackupUpstream(cfg.BackupUpstream),
 			core.WithTrafficMeter(core.DefaultTrafficMeter()),
+			core.WithTunActiveFunc(c.isTunActive),
 		)
 		if rPort, err := inProcRelay.Start(); err == nil {
 			defer func() {
@@ -1454,7 +1508,7 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 		}
 	}
 	if !usedFastCache {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), fullExitProbeTimeout(port))
 		exitInfo = cliProbeExitFn(ctx, port)
 		cancel()
 	}
@@ -1633,9 +1687,12 @@ func (c *Controller) evaluateWatchdogProbe(
 		return
 	}
 
-	// 2. Automatic thaw once a compliant non-restricted exit is restored
+	// 2. Automatic thaw once a compliant non-restricted exit is restored (throttled via probeDue)
 	if c.isFrozen() {
-		probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		if !probeDue {
+			return
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, watchdogCountryProbeTimeout(port))
 		exitInfo := c.probeCountry(probeCtx, port)
 		cancel()
 		if exitInfo.Reachable && (!cfg.BlockRestrictedRegions || !exitInfo.Restricted) {
@@ -1661,7 +1718,7 @@ func (c *Controller) evaluateWatchdogProbe(
 		return
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, watchdogCountryProbeTimeout(port))
 	exitInfo := c.probeCountry(probeCtx, port)
 	cancel()
 
@@ -1684,7 +1741,7 @@ func (c *Controller) evaluateWatchdogProbe(
 		return
 	}
 
-	retryCtx, cancelRetry := context.WithTimeout(ctx, 8*time.Second)
+	retryCtx, cancelRetry := context.WithTimeout(ctx, watchdogRetryProbeTimeout(port))
 	retryInfo := c.probeExit(retryCtx, port)
 	cancelRetry()
 
@@ -1704,6 +1761,7 @@ func (c *Controller) evaluateWatchdogProbe(
 	if retryInfo.Message != "" {
 		exitInfo = retryInfo
 	}
+	*consecutiveProbeFails = 0
 	c.freezeOnWatchdogExit(ctx, exitInfo)
 }
 
@@ -1839,9 +1897,10 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 			}
 		}
 
-		probeDue := !currentlyFrozen && (full || time.Since(lastRegionProbe) >= 30*time.Second)
+		now := c.now()
+		probeDue := watchdogProbeDue(currentlyFrozen, full, lastRegionProbe, now)
 		if probeDue {
-			lastRegionProbe = time.Now()
+			lastRegionProbe = now
 		}
 		c.evaluateWatchdogProbe(ctx, cfg, st.port, channelHealthy, probeDue, &consecutiveProbeFails)
 	}

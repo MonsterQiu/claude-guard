@@ -380,17 +380,52 @@ func ProbeExitCountryViaProxy(ctx context.Context, port int) ExitInfo {
 	return info
 }
 
+type probeBudget struct {
+	tlsHandshake   time.Duration
+	responseHeader time.Duration
+	ipinfo         time.Duration
+	ipwho          time.Duration
+	ipwhoReserve   time.Duration
+	trace          time.Duration
+}
+
+// probeTimeouts scales per-request probe budgets for 2-hop dedicated relays
+// (127.0.0.1:17890..17899 -> local jump proxy -> residential static IP -> target),
+// where normal cross-border handshakes take 3.5-5.5s and would otherwise get cut off
+// prematurely before DialAuto's 5s chain attempt budget finishes or when ipinfo.io returns 429.
+func probeTimeouts(port int) probeBudget {
+	if IsGuardRelayPort(port) {
+		return probeBudget{
+			tlsHandshake:   6500 * time.Millisecond,
+			responseHeader: 7000 * time.Millisecond,
+			ipinfo:         5000 * time.Millisecond,
+			ipwho:          5000 * time.Millisecond,
+			ipwhoReserve:   3500 * time.Millisecond,
+			trace:          6000 * time.Millisecond,
+		}
+	}
+	return probeBudget{
+		tlsHandshake:   4000 * time.Millisecond,
+		responseHeader: 4500 * time.Millisecond,
+		ipinfo:         3500 * time.Millisecond,
+		ipwho:          4000 * time.Millisecond,
+		ipwhoReserve:   2200 * time.Millisecond,
+		trace:          3500 * time.Millisecond,
+	}
+}
+
 func probeExit(ctx context.Context, port int, proto ProxyProtocol, details bool) ExitInfo {
 	proxyURL, err := url.Parse(ProxyURL(port, proto))
 	if err != nil {
 		return ExitInfo{Reachable: false, Message: "代理端口格式无效"}
 	}
 
+	budget := probeTimeouts(port)
 	transport := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DisableKeepAlives:     true,
-		TLSHandshakeTimeout:   4000 * time.Millisecond,
-		ResponseHeaderTimeout: 4500 * time.Millisecond,
+		TLSHandshakeTimeout:   budget.tlsHandshake,
+		ResponseHeaderTimeout: budget.responseHeader,
 	}
 	client := &http.Client{
 		Transport: transport,
@@ -403,7 +438,7 @@ func probeExit(ctx context.Context, port int, proto ProxyProtocol, details bool)
 	// unless ipinfo.io returned HTTP 429 within the last 30 minutes.
 	if details {
 		if !isIPInfoCoolingDown(currentProbeTime()) {
-			ipinfoCtx, cancelIpinfo := context.WithTimeout(ctx, 3500*time.Millisecond)
+			ipinfoCtx, cancelIpinfo := context.WithTimeout(ctx, budget.ipinfo)
 			req, err := http.NewRequestWithContext(ipinfoCtx, http.MethodGet, probeIPInfoURL, nil)
 			if err == nil {
 				req.Header.Set("User-Agent", "curl/8.7.1")
@@ -433,12 +468,12 @@ func probeExit(ctx context.Context, port int, proto ProxyProtocol, details bool)
 		}
 
 		// 1b. Secondary city-level fallback via ipwho.is when ipinfo.io is cooling down (HTTP 429) or fails.
-		ipwhoTimeout := 4000 * time.Millisecond
-		if time.Since(start) >= 2500*time.Millisecond {
+		ipwhoTimeout := budget.ipwho
+		if !IsGuardRelayPort(port) && time.Since(start) >= 2500*time.Millisecond {
 			ipwhoTimeout = 2500 * time.Millisecond
 		}
 		if dl, ok := ctx.Deadline(); ok {
-			if rem := time.Until(dl) - 2200*time.Millisecond; rem < ipwhoTimeout {
+			if rem := time.Until(dl) - budget.ipwhoReserve; rem < ipwhoTimeout {
 				ipwhoTimeout = rem
 			}
 		}
@@ -490,7 +525,7 @@ func probeExit(ctx context.Context, port int, proto ProxyProtocol, details bool)
 
 	// 2. Fallback to Cloudflare cdn-cgi/trace (1.1.1.1 DNS-free first) + per-IP metadata cache enrichment
 	for _, ep := range probeTraceURLs {
-		traceCtx, cancelTrace := context.WithTimeout(ctx, 3500*time.Millisecond)
+		traceCtx, cancelTrace := context.WithTimeout(ctx, budget.trace)
 		tReq, err := http.NewRequestWithContext(traceCtx, http.MethodGet, ep, nil)
 		if err != nil {
 			cancelTrace()
@@ -548,14 +583,23 @@ func ProbeDomainExitTrace(ctx context.Context, port int, proto ProxyProtocol, tr
 	if err != nil {
 		return "", "", false
 	}
+	tlsTimeout := 4500 * time.Millisecond
+	hdrTimeout := 5000 * time.Millisecond
+	clientTimeout := 6000 * time.Millisecond
+	if IsGuardRelayPort(port) {
+		b := probeTimeouts(port)
+		tlsTimeout = b.tlsHandshake
+		hdrTimeout = b.responseHeader
+		clientTimeout = b.responseHeader + time.Second
+	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DisableKeepAlives:     true,
-		TLSHandshakeTimeout:   4500 * time.Millisecond,
-		ResponseHeaderTimeout: 5000 * time.Millisecond,
+		TLSHandshakeTimeout:   tlsTimeout,
+		ResponseHeaderTimeout: hdrTimeout,
 	}
 	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: 6000 * time.Millisecond}
+	client := &http.Client{Transport: tr, Timeout: clientTimeout}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
 	if err != nil {

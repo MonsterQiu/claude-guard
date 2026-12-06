@@ -358,3 +358,20 @@ func TestProbePerIPMetadataCacheEnrichesTraceFallback(t *testing.T) {
 		t.Fatalf("expired cache entry should not be used: got %+v", expired)
 	}
 }
+
+func TestProbeTimeoutsScaleForGuardRelayPort(t *testing.T) {
+	local := probeTimeouts(7890)
+	relay := probeTimeouts(RelayPortStart)
+	if local.trace != 3500*time.Millisecond {
+		t.Fatalf("local trace timeout = %v, want 3.5s", local.trace)
+	}
+	if relay.trace <= autoChainAttemptTimeout {
+		t.Fatalf("2-hop relay trace timeout %v must exceed DialAuto chain timeout %v", relay.trace, autoChainAttemptTimeout)
+	}
+	if relay.tlsHandshake < relay.trace || relay.responseHeader < relay.trace {
+		t.Fatalf("2-hop relay transport timeouts (%+v) must not cut off trace timeout", relay)
+	}
+	if relay.ipwho < 5000*time.Millisecond || relay.ipwhoReserve < 3500*time.Millisecond {
+		t.Fatalf("2-hop relay ipwho fallback budget too tight after ipinfo 429: %+v", relay)
+	}
+}
