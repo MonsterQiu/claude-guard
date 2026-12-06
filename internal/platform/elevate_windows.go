@@ -279,9 +279,7 @@ func (w *windowsAdapter) discoverClaudePaths() []string {
 	if cli := w.FindRealClaudeCLI(core.BinDir()); cli != "" {
 		paths = append(paths, cli)
 	}
-	if app := w.FindClaudeDesktopApp(); app != "" {
-		paths = append(paths, app)
-	}
+	paths = append(paths, w.discoverClaudeDesktopExePaths()...)
 	return validWFPExePaths(paths)
 }
 
@@ -421,7 +419,9 @@ func (w *windowsAdapter) StartElevatedFirewall(selfExe string, claudePaths []str
 	if selfExe != "" {
 		w.setSelfExe(selfExe)
 	}
-	exePaths := validWFPExePaths(claudePaths)
+	merged := append([]string{}, claudePaths...)
+	merged = append(merged, w.discoverClaudePaths()...)
+	exePaths := validWFPExePaths(merged)
 	if len(exePaths) == 0 {
 		return fmt.Errorf("未找到可挂载内核规则的 Claude.exe 程序")
 	}

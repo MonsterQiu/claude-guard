@@ -429,3 +429,399 @@ func TestOnboardingShowsOnlyBeforeSetup(t *testing.T) {
 		}
 	}
 }
+
+func TestReadableProxyRouteDiagAndWatchdogStates(t *testing.T) {
+	// Readable proxy name & route path in channelTile, trayStatusLine, primarySubtitle.
+	snap := sampleSnapshot()
+	snap.ProxyAppName = "Clash Verge"
+	snap.RoutePathSummary = "经 Clash Verge (:7897) 转发"
+	d := &DesktopUI{snap: snap}
+
+	val, capStr, tn := d.channelTile()
+	if val != "Clash Verge" || capStr != "经 Clash Verge (:7897) 转发" || tn != toneGood {
+		t.Fatalf("unexpected local channelTile: val=%q cap=%q tn=%v", val, capStr, tn)
+	}
+	if got := d.trayStatusLine(); !strings.Contains(got, "Clash Verge") || !strings.Contains(got, "198.51.100.24") {
+		t.Fatalf("expected ProxyAppName in trayStatusLine, got %q", got)
+	}
+	if sub := d.primarySubtitle(); sub != "当前路径：经 Clash Verge (:7897) 转发" {
+		t.Fatalf("unexpected primarySubtitle: %q", sub)
+	}
+
+	// Upstream mode with ProxyAppName fallback when RoutePathSummary empty.
+	upSnap := sampleSnapshot()
+	upSnap.ChannelMode = core.ChannelUpstream
+	upSnap.UpstreamConfigured = true
+	upSnap.RelayActive = true
+	upSnap.LocalChainPort = 7890
+	upSnap.ProxyAppName = "Shadowrocket"
+	dUp := &DesktopUI{snap: upSnap}
+	val, capStr, tn = dUp.channelTile()
+	if val != "专属 IP" || capStr != "借道 Shadowrocket (:7890)" || tn != toneGood {
+		t.Fatalf("unexpected upstream channelTile: val=%q cap=%q tn=%v", val, capStr, tn)
+	}
+
+	// Watchdog states: settling / degraded / frozen.
+	wsCases := []struct {
+		state     string
+		wantTone  tone
+		wantTitle string
+		wantBadge string
+	}{
+		{"settling", toneWarn, "网络切换过渡中", "网络切换过渡中"},
+		{"degraded", toneWarn, "通道暂不可用 · 网关已暂停新连", "通道暂不可用 · 网关已暂停新连"},
+		{"frozen", toneBad, "已急停暂停 Claude", "已急停暂停 Claude"},
+	}
+	for _, tc := range wsCases {
+		s := sampleSnapshot()
+		s.WatchdogState = tc.state
+		du := &DesktopUI{snap: s}
+		gotTone, _, gotTitle := du.statusTone()
+		if gotTone != tc.wantTone || gotTitle != tc.wantTitle {
+			t.Errorf("WatchdogState=%q statusTone=(%v, %q), want (%v, %q)", tc.state, gotTone, gotTitle, tc.wantTone, tc.wantTitle)
+		}
+		bTone, bText := du.watchdogBadge()
+		if bTone != tc.wantTone || bText != tc.wantBadge {
+			t.Errorf("WatchdogState=%q watchdogBadge=(%v, %q), want (%v, %q)", tc.state, bTone, bText, tc.wantTone, tc.wantBadge)
+		}
+	}
+
+	// Diagnostic notice derivation & action mapping.
+	diagSnap := sampleSnapshot()
+	diagSnap.ExitReachable = false
+	diagSnap.WatchdogState = "degraded"
+	diagSnap.RouteDiagReason = "已找到 Clash Verge (:7897)，但当前所选节点无法访问外网"
+	diagSnap.RouteDiagAction = "refresh"
+	diagSnap.LastDialError = "dial tcp 127.0.0.1:7897: i/o timeout"
+	dDiag := &DesktopUI{snap: diagSnap}
+	ok, dTone, reason, tip, actLabel, actKind := dDiag.routeDiagBannerState()
+	if !ok || dTone != toneWarn || reason != diagSnap.RouteDiagReason || !strings.Contains(tip, "i/o timeout") || actLabel != "刷新重测" || actKind != "refresh" {
+		t.Fatalf("unexpected diag banner state: ok=%v tn=%v reason=%q tip=%q act=(%q,%q)", ok, dTone, reason, tip, actLabel, actKind)
+	}
+
+	// Config / selftest / none actions.
+	dDiag.snap.RouteDiagAction = "configure_upstream"
+	if _, _, _, _, lbl, kind := dDiag.routeDiagBannerState(); lbl != "配置节点" || kind != "config" {
+		t.Fatalf("expected config action, got (%q, %q)", lbl, kind)
+	}
+	dDiag.snap.RouteDiagAction = "selftest"
+	if _, _, _, _, lbl, kind := dDiag.routeDiagBannerState(); lbl != "运行自检" || kind != "selftest" {
+		t.Fatalf("expected selftest action, got (%q, %q)", lbl, kind)
+	}
+	dDiag.snap.FreezeReason = "出口漂移至受限地区 (CN)"
+	if ok, dTone, reason, _, _, _ := dDiag.routeDiagBannerState(); !ok || dTone != toneBad || reason != "出口漂移至受限地区 (CN)" {
+		t.Fatalf("expected FreezeReason to surface as toneBad, got ok=%v tn=%v reason=%q", ok, dTone, reason)
+	}
+
+	// Render overview & network pages with diag banner in light/dark & normal/min bounds.
+	diagRenderSnap := sampleSnapshot()
+	diagRenderSnap.ProxyAppName = "Clash Verge"
+	diagRenderSnap.RoutePathSummary = "经 Clash Verge (:7897) 转发"
+	diagRenderSnap.WatchdogState = "degraded"
+	diagRenderSnap.RouteDiagReason = "专属 IP 账号或密码验证失败"
+	diagRenderSnap.RouteDiagAction = "config"
+	for _, dark := range []bool{false, true} {
+		for _, page := range []string{pageOverview, pageNetwork, pageGuard} {
+			if b := RenderPreview(Preview{Snap: diagRenderSnap, Page: page, Dark: dark}).Bounds(); b.Dx() != PanelWidth*2 {
+				t.Fatalf("%s normal render failed: %v", page, b)
+			}
+			if b := RenderPreview(Preview{Snap: diagRenderSnap, Page: page, Dark: dark, Width: minPanelWidth, Height: minPanelHeight}).Bounds(); b.Dx() != minPanelWidth*2 {
+				t.Fatalf("%s min render failed: %v", page, b)
+			}
+		}
+	}
+}
+
+func TestHonestKernelWFPAndUnverifiedSplitRouting(t *testing.T) {
+	// Windows WFP active: LeakEnforcedByKernel + DirectVerified && DirectLeakBlocked => toneGood "内核规则已生效 (WFP)".
+	wfpSnap := sampleSnapshot()
+	wfpSnap.Platform = "windows"
+	wfpSnap.LeakEnforcedByKernel = true
+	wfpSnap.ClaudeCLIPath = `C:\Users\demo\AppData\Roaming\npm\claude.cmd`
+	if !isWindowsNpmClaudeCLI(wfpSnap) {
+		t.Fatal("expected Windows npm claude.cmd to be detected")
+	}
+	wfpRes := &core.SelfTestResult{
+		DirectVerified: true, DirectLeakBlocked: true,
+		IPv6Verified: true, IPv6LeakBlocked: true,
+		ProxyPassOK: true, RouteConsistent: true,
+		DirectDetail: "Windows WFP 内核防火墙已生效", IPv6Detail: "Windows WFP 内核防火墙已生效",
+		ProxyDetail: "ok", RouteDetail: "ok",
+	}
+	dWFP := &DesktopUI{snap: wfpSnap, lastTest: wfpRes}
+	items := dWFP.checkItems()
+	foundV4, foundV6 := false, false
+	for _, it := range items {
+		if it.name == "IPv4 直连阻断" {
+			foundV4 = true
+			if it.tone != toneGood || it.result != "内核规则已生效 (WFP)" {
+				t.Fatalf("expected WFP IPv4 toneGood/内核规则已生效 (WFP), got %+v", it)
+			}
+		}
+		if it.name == "IPv6 直连阻断" {
+			foundV6 = true
+			if it.tone != toneGood || it.result != "内核规则已生效 (WFP)" {
+				t.Fatalf("expected WFP IPv6 toneGood/内核规则已生效 (WFP), got %+v", it)
+			}
+		}
+	}
+	if !foundV4 || !foundV6 {
+		t.Fatalf("missing IPv4/IPv6 items: %+v", items)
+	}
+	if got := dWFP.navAlert(pageDiag); got != toneNeutral {
+		t.Fatalf("WFP pass must clear sidebar diag alert, got %v", got)
+	}
+
+	// Unverified split-routing under the real platform contract (RouteConsistent: false + ExitProbeWarning)
+	// must warn (toneWarn / "未能核验") across checkItems, navAlert, selfTestReport, and history — NEVER toneBad!
+	t.Setenv("FURCI_HOME", t.TempDir())
+	unvSnap := sampleSnapshot()
+	unvSnap.RouteConsistentVerified = false
+	unvSnap.ExitProbeWarning = "未能核验 claude.ai 独立分流（边缘受限或超时）"
+	unvRes := &core.SelfTestResult{
+		DirectVerified: true, DirectLeakBlocked: true,
+		ProxyPassOK: true, RouteConsistent: false,
+		DirectDetail: "ok", ProxyDetail: "ok", RouteDetail: "未能核验 claude.ai 独立分流（边缘受限或超时）",
+	}
+	dUnv := &DesktopUI{snap: unvSnap, lastTest: unvRes}
+	for _, it := range dUnv.checkItems() {
+		if it.name == "分流一致性" && (it.tone != toneWarn || it.result != "未能核验") {
+			t.Fatalf("expected unverified split-routing toneWarn/未能核验, got %+v", it)
+		}
+	}
+	if got := dUnv.navAlert(pageDiag); got != toneWarn {
+		t.Fatalf("expected navAlert(pageDiag)=toneWarn for unverified route, got %v", got)
+	}
+	if tn, _ := dUnv.selfTestReport(*unvRes); tn != toneWarn {
+		t.Fatalf("expected selfTestReport=toneWarn for unverified route, got %v", tn)
+	}
+	dUnv.recordSelfTest(*unvRes)
+	if len(dUnv.history) == 0 || dUnv.history[0].Worst != "warn" {
+		t.Fatalf("expected history Worst=\"warn\" for unverified route, got %+v", dUnv.history)
+	}
+
+	// Unverified split-routing via RouteDetail containing "未能核验" with RouteConsistent: false even if snapshot warning is empty.
+	dDetail := &DesktopUI{
+		snap: sampleSnapshot(),
+		lastTest: &core.SelfTestResult{
+			DirectVerified: true, DirectLeakBlocked: true,
+			ProxyPassOK: true, RouteConsistent: false,
+			DirectDetail: "ok", ProxyDetail: "ok", RouteDetail: "未能核验 claude.ai 分流出口",
+		},
+	}
+	for _, it := range dDetail.checkItems() {
+		if it.name == "分流一致性" && (it.tone != toneWarn || it.result != "未能核验") {
+			t.Fatalf("expected RouteDetail '未能核验' with RouteConsistent:false to yield toneWarn, got %+v", it)
+		}
+	}
+	if got := dDetail.navAlert(pageDiag); got != toneWarn {
+		t.Fatalf("expected navAlert(pageDiag)=toneWarn for RouteDetail unverified, got %v", got)
+	}
+	if tn, _ := dDetail.selfTestReport(*dDetail.lastTest); tn != toneWarn {
+		t.Fatalf("expected selfTestReport=toneWarn for RouteDetail unverified, got %v", tn)
+	}
+
+	// Proxy-off real platform contract (ProxyPassOK: false, ExitRestricted: false, RouteConsistent: false)
+	// must warn ("待确认") rather than falsely alerting red ("不一致").
+	proxyOffRes := &core.SelfTestResult{
+		DirectVerified: true, DirectLeakBlocked: true,
+		ProxyPassOK: false, ExitRestricted: false, RouteConsistent: false,
+		DirectDetail: "ok", ProxyDetail: "当前未开启代理通道", RouteDetail: "代理未开启，跳过分流路由核验",
+	}
+	dProxyOff := &DesktopUI{snap: sampleSnapshot(), lastTest: proxyOffRes}
+	for _, it := range dProxyOff.checkItems() {
+		if it.name == "分流一致性" && (it.tone != toneWarn || it.result != "待确认") {
+			t.Fatalf("expected proxy-off route check to yield toneWarn/待确认, got %+v", it)
+		}
+	}
+	if got := dProxyOff.navAlert(pageDiag); got != toneWarn {
+		t.Fatalf("expected navAlert(pageDiag)=toneWarn for proxy-off, got %v", got)
+	}
+	if tn, _ := dProxyOff.selfTestReport(*proxyOffRes); tn != toneWarn {
+		t.Fatalf("expected selfTestReport=toneWarn for proxy-off, got %v", tn)
+	}
+	dProxyOff.recordSelfTest(*proxyOffRes)
+	if len(dProxyOff.history) == 0 || dProxyOff.history[0].Worst != "warn" {
+		t.Fatalf("expected history Worst=\"warn\" for proxy-off, got %+v", dProxyOff.history)
+	}
+
+	// Real split-routing mismatch (ExitRestricted: true, RouteConsistent: false) must STILL alert red (toneBad / "不一致").
+	mismatchRes := &core.SelfTestResult{
+		DirectVerified: true, DirectLeakBlocked: true,
+		ProxyPassOK: false, ExitRestricted: true, RouteConsistent: false,
+		DirectDetail: "ok", ProxyDetail: "分流异常：claude.ai 落在香港", RouteDetail: "分流异常：claude.ai 落在香港",
+	}
+	dMismatch := &DesktopUI{snap: unvSnap, lastTest: mismatchRes} // even with stale ExitProbeWarning on snap!
+	for _, it := range dMismatch.checkItems() {
+		if it.name == "分流一致性" && (it.tone != toneBad || it.result != "不一致") {
+			t.Fatalf("expected real restricted split mismatch to yield toneBad/不一致, got %+v", it)
+		}
+	}
+	if got := dMismatch.navAlert(pageDiag); got != toneBad {
+		t.Fatalf("expected navAlert(pageDiag)=toneBad for restricted mismatch, got %v", got)
+	}
+	if tn, _ := dMismatch.selfTestReport(*mismatchRes); tn != toneBad {
+		t.Fatalf("expected selfTestReport=toneBad for restricted mismatch, got %v", tn)
+	}
+
+	// Render diagnostics & guard pages with Windows WFP + npm claude.cmd.
+	for _, dark := range []bool{false, true} {
+		RenderPreview(Preview{Snap: wfpSnap, Page: pageGuard, Dark: dark})
+		RenderPreview(Preview{Snap: wfpSnap, Page: pageDiag, Dark: dark, Test: wfpRes})
+		RenderPreview(Preview{Snap: unvSnap, Page: pageDiag, Dark: dark, Test: unvRes, Width: minPanelWidth, Height: minPanelHeight})
+	}
+}
+
+func TestConfirmQuitWithClaudeAndOnboardingLocalProxy(t *testing.T) {
+	// Quit confirmation only triggers when Enabled && ClaudeAppRunning.
+	s := sampleSnapshot()
+	s.Enabled, s.ClaudeAppRunning = true, true
+	if !(&DesktopUI{snap: s}).shouldConfirmQuit() {
+		t.Fatal("expected shouldConfirmQuit=true when Enabled && ClaudeAppRunning")
+	}
+	s.ClaudeAppRunning = false
+	if (&DesktopUI{snap: s}).shouldConfirmQuit() {
+		t.Fatal("expected shouldConfirmQuit=false when ClaudeAppRunning=false")
+	}
+	s.Enabled, s.ClaudeAppRunning = false, true
+	if (&DesktopUI{snap: s}).shouldConfirmQuit() {
+		t.Fatal("expected shouldConfirmQuit=false when Enabled=false")
+	}
+
+	// Render quit confirmation dialog in light & dark and min bounds.
+	s.Enabled, s.ClaudeAppRunning = true, true
+	for _, dark := range []bool{false, true} {
+		RenderPreview(Preview{Snap: s, Page: pageOverview, Dark: dark, ConfirmQuitWithClaude: true})
+		RenderPreview(Preview{Snap: s, Page: pageOverview, Dark: dark, ConfirmQuitWithClaude: true, Width: minPanelWidth, Height: minPanelHeight})
+	}
+
+	// Dual-track onboarding with healthy detected local proxy.
+	obSnap := sampleSnapshot()
+	obSnap.Enabled = false
+	obSnap.UpstreamConfigured = false
+	obSnap.OnboardingDone = false
+	obSnap.ProxyPortOpen = true
+	obSnap.ExitReachable = true
+	obSnap.ExitRestricted = false
+	obSnap.ProxyAppName = "Clash Verge"
+	dOb := &DesktopUI{snap: obSnap}
+	if !dOb.showOnboarding() {
+		t.Fatal("expected showOnboarding=true")
+	}
+	if !dOb.hasHealthyLocalProxy() {
+		t.Fatal("expected hasHealthyLocalProxy=true")
+	}
+	if got := dOb.onboardingLocalButtonLabel(); got != "用 Clash Verge 开启保护" {
+		t.Fatalf("unexpected local onboarding CTA: %q", got)
+	}
+	dOb.snap.ProxyAppName = ""
+	if got := dOb.onboardingLocalButtonLabel(); got != "用本地代理开启保护" {
+		t.Fatalf("unexpected fallback local onboarding CTA: %q", got)
+	}
+	dOb.triggerOnboardingLocalEnable()
+	if !dOb.obDone || !dOb.switchOn || dOb.channelSeg != 0 {
+		t.Fatalf("triggerOnboardingLocalEnable should finish onboarding in local mode, got obDone=%v switchOn=%v chan=%d",
+			dOb.obDone, dOb.switchOn, dOb.channelSeg)
+	}
+
+	for _, dark := range []bool{false, true} {
+		RenderPreview(Preview{Snap: obSnap, Page: pageOverview, Dark: dark})
+		RenderPreview(Preview{Snap: obSnap, Page: pageOverview, Dark: dark, Width: minPanelWidth, Height: minPanelHeight})
+	}
+}
+
+func TestSOCKS5SRoundTripAndDialModePreservation(t *testing.T) {
+	// 1. socks5s round-trip via loadUpstreamDraft & selectedProtoMode.
+	cfg := core.DefaultConfig()
+	cfg.Upstream = core.UpstreamConfig{
+		Protocol: core.UpstreamProtoSOCKS5S,
+		Host:     "tls-proxy.example.com",
+		Port:     8443,
+		Username: "u",
+		Password: "p",
+		DialMode: core.DialDirect,
+	}
+	d := &DesktopUI{}
+	d.loadUpstreamDraft(cfg)
+	if got := d.selectedProtoMode(); got != core.UpstreamProtoSOCKS5S {
+		t.Fatalf("loadUpstreamDraft -> selectedProtoMode() = %q, want %q", got, core.UpstreamProtoSOCKS5S)
+	}
+	if d.upDialDirty {
+		t.Fatal("loadUpstreamDraft must reset upDialDirty to false")
+	}
+
+	// 2. applyParsedUpstream with socks5s:// line.
+	parsed, err := core.ParseProxyLine("socks5s://alice:secret@s5s.example.com:9443")
+	if err != nil {
+		t.Fatalf("ParseProxyLine(socks5s) failed: %v", err)
+	}
+	d2 := &DesktopUI{}
+	d2.applyParsedUpstream(parsed)
+	if got := d2.selectedProtoMode(); got != core.UpstreamProtoSOCKS5S {
+		t.Fatalf("applyParsedUpstream -> selectedProtoMode() = %q, want %q", got, core.UpstreamProtoSOCKS5S)
+	}
+
+	// 3. Bundled activation token DialMode must NOT be silently overwritten when upDialDirty==false.
+	tok, err := core.EncodeActivationToken(core.TokenPayload{
+		Label: "直连专线",
+		Upstream: core.UpstreamConfig{
+			Protocol: core.UpstreamProtoSOCKS5S,
+			Host:     "direct.isp.example",
+			Port:     8443,
+			Username: "u",
+			Password: "p",
+			DialMode: core.DialDirect,
+		},
+		AllowClaudeOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("EncodeActivationToken failed: %v", err)
+	}
+	dTok := &DesktopUI{upDialSeg: 1, upDialDirty: false, upQuickLine: tok} // stale DialChain in UI, not dirty
+	uBuilt, err := dTok.buildUpstreamFromDraft()
+	if err != nil {
+		t.Fatalf("buildUpstreamFromDraft(token) failed: %v", err)
+	}
+	if uBuilt.DialMode != core.DialDirect {
+		t.Fatalf("bundled token DialMode was silently overwritten: got %q, want %q", uBuilt.DialMode, core.DialDirect)
+	}
+	// When user explicitly changes dial mode in advanced options (upDialDirty==true), override applies.
+	dTok.upDialDirty = true
+	dTok.upDialSeg = 1 // DialChain
+	uOverride, err := dTok.buildUpstreamFromDraft()
+	if err != nil {
+		t.Fatalf("buildUpstreamFromDraft(override) failed: %v", err)
+	}
+	if uOverride.DialMode != core.DialChain {
+		t.Fatalf("explicit upDialDirty override did not apply: got %q, want %q", uOverride.DialMode, core.DialChain)
+	}
+
+	// 4. Pool nodes must NOT have DialMode silently overwritten when upDialDirty==false.
+	dPool := &DesktopUI{upDialSeg: 2, upDialDirty: false} // stale DialDirect, not dirty
+	pool, err := dPool.parsePoolDraft("node1.isp.example:10002:u:p\n" + tok)
+	if err != nil {
+		t.Fatalf("parsePoolDraft failed: %v", err)
+	}
+	if len(pool) != 2 {
+		t.Fatalf("expected 2 pool entries, got %d", len(pool))
+	}
+	if pool[0].DialMode != core.DialAuto {
+		t.Fatalf("plain pool node DialMode silently overwritten: got %q, want %q", pool[0].DialMode, core.DialAuto)
+	}
+	if pool[1].DialMode != core.DialDirect {
+		t.Fatalf("bundled pool node DialMode silently overwritten: got %q, want %q", pool[1].DialMode, core.DialDirect)
+	}
+	// When user explicitly changes dial mode in advanced options, non-bundled pool node updates while bundled stays intact.
+	dPool.upDialDirty = true
+	dPool.upDialSeg = 1 // DialChain
+	pool2, err := dPool.parsePoolDraft("node1.isp.example:10002:u:p\n" + tok)
+	if err != nil {
+		t.Fatalf("parsePoolDraft(dirty) failed: %v", err)
+	}
+	if pool2[0].DialMode != core.DialChain {
+		t.Fatalf("expected explicit dirty override on plain pool node, got %q", pool2[0].DialMode)
+	}
+	if pool2[1].DialMode != core.DialDirect {
+		t.Fatalf("bundled pool node must preserve its sealed DialMode, got %q", pool2[1].DialMode)
+	}
+}

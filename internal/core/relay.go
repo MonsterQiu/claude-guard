@@ -3,14 +3,18 @@ package core
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,32 +27,51 @@ func IsGuardRelayPort(port int) bool {
 	return port >= RelayPortStart && port <= RelayPortEnd
 }
 
+// RelayBackendMode selects whether RelayServer forwards traffic to a dedicated static IP
+// upstream (BackendUpstream) or transparently bridges to discovered local/system proxies (BackendLocalAuto).
+type RelayBackendMode string
+
+const (
+	BackendUpstream  RelayBackendMode = "upstream"
+	BackendLocalAuto RelayBackendMode = "local_auto"
+)
+
 const (
 	defaultPrimaryFailoverThreshold = 3
 	defaultPrimaryRetryInterval     = 5 * time.Minute
 
 	// How long the relay trusts its last look for a local proxy to tunnel
-	// through: finding one asks the OS for its proxy settings (a scutil
-	// subprocess on macOS) and dials the common ports, which every
-	// connection Claude opens would otherwise repeat. Not finding one is
-	// trusted for less, so a proxy app the user just started is soon used.
+	// through: finding one asks the OS for its proxy settings and probes
+	// candidates concurrently. Not finding one is trusted for less so a proxy
+	// the user just started is soon used.
 	chainPortTTL   = 10 * time.Second
 	noChainPortTTL = 3 * time.Second
 
-	// DialAuto with a local proxy open has two routes to a node: through the
-	// proxy, then direct. Clash / mihomo (FlClash, Clash Verge) answers the
-	// tunnel request before it has reached the node, so a route that cannot
-	// get there shows up only as a handshake that fails or hangs. The route
-	// through the proxy gets this long before the direct route is tried. It
-	// runs detached from the caller, so it still finds out whether the route
-	// works when the caller gives up first: the exit probes give each request
-	// 2.5–3.5 s.
+	// DialAuto with a local proxy open has two route families: through the
+	// local proxy (RouteChain) and direct (RouteDirectOS / RouteDirectBypass).
+	// Clash/mihomo answers CONNECT 200 optimistically before reaching the node,
+	// so a hanging tunnel is raced against fallback after autoChainStaggerDelay
+	// (1.8s, respecting GFW 2-hop RTT to avoid false direct wins) while the
+	// detached chain attempt finishes within autoChainAttemptTimeout (5s).
 	autoChainAttemptTimeout = 5 * time.Second
+	autoChainStaggerDelay   = 1800 * time.Millisecond
 
-	// After the route through the local proxy fails to reach a node, DialAuto
-	// tries the direct route first for this long, then the proxy first again.
-	autoChainRetryInterval = 5 * time.Minute
+	// Legacy default constant kept for backward compatibility; exponential backoff
+	// chainBackoffSteps (15s -> 30s -> 60s -> 120s) replaces the fixed 5m cooldown.
+	autoChainRetryInterval = 15 * time.Second
+
+	localProxyCooldownDuration = 15 * time.Second
+	zeroByteTripThreshold      = 2
+	zeroByteMinClientBytes     = 16
+	directRouteZeroByteBackoff = 30 * time.Second
 )
+
+var chainBackoffSteps = []time.Duration{
+	15 * time.Second,
+	30 * time.Second,
+	60 * time.Second,
+	120 * time.Second,
+}
 
 // The proxy turned the account down: HTTP 407, or a SOCKS5 username/password
 // reject (RFC 1929).
@@ -56,6 +79,10 @@ var (
 	errHTTPProxyAuth   = errors.New("专属 IP 账号或密码认证失败 (407)")
 	errSOCKS5ProxyAuth = errors.New("专属 IP SOCKS5 账号或密码验证失败")
 )
+
+func isProxyAuthError(err error) bool {
+	return errors.Is(err, errHTTPProxyAuth) || errors.Is(err, errSOCKS5ProxyAuth)
+}
 
 // RelayOption configures optional policies on RelayServer.
 type RelayOption func(*RelayServer)
@@ -93,16 +120,62 @@ func WithTunActiveFunc(fn func() bool) RelayOption {
 	}
 }
 
-// RelayServer runs a zero-system-intrusion loopback HTTP/CONNECT proxy on 127.0.0.1
-// that forwards Claude traffic to a configured HTTP/HTTPS/SOCKS5 upstream static IP.
+// WithBackendMode sets the initial backend mode (BackendUpstream or BackendLocalAuto).
+func WithBackendMode(mode RelayBackendMode) RelayOption {
+	return func(r *RelayServer) {
+		if mode == BackendLocalAuto {
+			r.backendMode = BackendLocalAuto
+		} else {
+			r.backendMode = BackendUpstream
+		}
+	}
+}
+
+// WithSysEndpointsFunc provides OS-level proxy endpoints (preserving non-loopback hosts and SOCKS ports).
+func WithSysEndpointsFunc(fn func() []LocalProxyEndpoint) RelayOption {
+	return func(r *RelayServer) {
+		r.sysEndpointsFn = fn
+	}
+}
+
+// WithCustomPortFunc provides the user's configured CustomPort for local proxy discovery.
+func WithCustomPortFunc(fn func() int) RelayOption {
+	return func(r *RelayServer) {
+		r.customPortFn = fn
+	}
+}
+
+// WithDirectDNSResolver attaches a custom IP-literal DoH resolver for RouteDirectBypass.
+func WithDirectDNSResolver(res *DirectDNSResolver) RelayOption {
+	return func(r *RelayServer) {
+		if res != nil {
+			r.directDNS = res
+		}
+	}
+}
+
+type routeHealthState struct {
+	ewmaMs       float64
+	consecFails  int
+	zeroBytes    int
+	backoffUntil time.Time
+}
+
+// RelayServer runs a zero-system-intrusion loopback HTTP/CONNECT proxy on 127.0.0.1:17890..17899
+// operating either as a dedicated static IP tunnel (BackendUpstream) or as a unified local
+// guard gateway bridging HTTP/WebSocket traffic onto local/system HTTP/Mixed/SOCKS5 proxies (BackendLocalAuto).
 type RelayServer struct {
 	mu                       sync.RWMutex
+	backendMode              RelayBackendMode
 	upstream                 UpstreamConfig
 	backup                   UpstreamConfig
 	allowClaudeOnly          bool
 	meter                    *TrafficMeter
 	sysPortFn                func() int
+	sysEndpointsFn           func() []LocalProxyEndpoint
+	customPortFn             func() int
 	tunActiveFn              func() bool
+	directDNS                *DirectDNSResolver
 	detectedProto            string // direct route (chainPort == 0) cached protocol for primary
 	chainDetectedProto       string // chained route (chainPort > 0) cached protocol for primary
 	backupDetectedProto      string // direct route (chainPort == 0) cached protocol for backup
@@ -115,21 +188,48 @@ type RelayServer struct {
 	lastChainPort            atomic.Int32
 	activeTunnels            atomic.Int32 // requests and tunnels in flight; lets tests wait for teardown
 
-	// DialAuto: when the route through the local proxy last failed to reach the
-	// primary / backup node; zero once it works again.
-	chainFailedAt       time.Time
-	backupChainFailedAt time.Time
+	// DialAuto: exponential backoff state for local-proxy chained routes.
+	chainFailedAt        time.Time
+	backupChainFailedAt  time.Time
+	chainFailCount       int
+	backupChainFailCount int
 
+	// Passive telemetry & Fail-Closed state.
+	lastDialOKAt       atomic.Int64 // UnixNano
+	lastUpstreamRxAt   atomic.Int64 // UnixNano
+	consecDialFails    atomic.Int32
+	zeroByteTunnels    atomic.Int32
+	routeGeneration    atomic.Uint64
+	activeRouteKey     string
+	activeRouteSummary string
+	activeLocalHost    string
+	activeLocalPort    int
+	softBlocked        bool
+	softBlockReason    string
+
+	// Per-route EWMA & zero-byte/backoff tracking (protected by mu).
+	routeStats        map[string]*routeHealthState
+	localProxyBackoff map[string]time.Time
+
+	// Active hijacked connections (for instant CloseAllTunnels on restricted-country detection).
+	tunnelsMu   sync.Mutex
+	openTunnels map[net.Conn]struct{}
+
+	// Test hooks.
 	lookupIPFn   func(ctx context.Context, host string) ([]net.IPAddr, error)
 	dialDirectFn func(ctx context.Context, addr string) (net.Conn, error)
+	dialBypassFn func(ctx context.Context, addr string) (net.Conn, error)
+	tlsRootCAs   *x509.CertPool
 
-	// Tests shorten these; zero means autoChainAttemptTimeout / autoChainRetryInterval.
+	// Tests shorten these; zero means autoChainAttemptTimeout / exponential backoff.
 	chainAttemptTimeout time.Duration
 	chainRetryInterval  time.Duration
 
-	chainMu   sync.Mutex // held while looking, so concurrent dials share one look
-	chainPort int
-	chainAt   time.Time
+	registry      *LocalProxyRegistry
+	chainMu       sync.Mutex // held while discovering local proxies so concurrent dials share one look
+	chainPort     int
+	chainProfiles []ProxyProfile
+	chainAt       time.Time
 
 	ln   net.Listener
 	srv  *http.Server
@@ -140,10 +240,45 @@ type RelayServer struct {
 func NewRelayServer(upstream UpstreamConfig, sysPortFn func() int, opts ...RelayOption) *RelayServer {
 	unsealUpstreamInPlace(&upstream)
 	r := &RelayServer{
+		backendMode:          BackendUpstream,
 		upstream:             upstream,
 		meter:                DefaultTrafficMeter(),
 		sysPortFn:            sysPortFn,
+		directDNS:            DefaultDirectDNSResolver(),
 		primaryRetryInterval: defaultPrimaryRetryInterval,
+		routeStats:           make(map[string]*routeHealthState),
+		localProxyBackoff:    make(map[string]time.Time),
+		openTunnels:          make(map[net.Conn]struct{}),
+		registry:             NewLocalProxyRegistry(0),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r
+}
+
+// NewLocalGatewayRelay constructs a unified local guard gateway running in BackendLocalAuto mode.
+// AllowClaudeOnly defaults to false so local proxy users' WebFetch, git/npm, and third-party MCP
+// calls continue working transparently.
+func NewLocalGatewayRelay(
+	sysEndpointsFn func() []LocalProxyEndpoint,
+	customPortFn func() int,
+	opts ...RelayOption,
+) *RelayServer {
+	r := &RelayServer{
+		backendMode:          BackendLocalAuto,
+		allowClaudeOnly:      false,
+		meter:                DefaultTrafficMeter(),
+		sysEndpointsFn:       sysEndpointsFn,
+		customPortFn:         customPortFn,
+		directDNS:            DefaultDirectDNSResolver(),
+		primaryRetryInterval: defaultPrimaryRetryInterval,
+		routeStats:           make(map[string]*routeHealthState),
+		localProxyBackoff:    make(map[string]time.Time),
+		openTunnels:          make(map[net.Conn]struct{}),
+		registry:             NewLocalProxyRegistry(0),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -180,6 +315,9 @@ func (r *RelayServer) Start() (int, error) {
 	tcpAddr := ln.Addr().(*net.TCPAddr)
 	r.ln = ln
 	r.port = tcpAddr.Port
+	if r.registry != nil {
+		r.registry.SetExcludePort(r.port)
+	}
 	srv := &http.Server{
 		Handler:           http.HandlerFunc(r.serveHTTP),
 		ReadHeaderTimeout: 15 * time.Second,
@@ -194,6 +332,147 @@ func (r *RelayServer) Start() (int, error) {
 	return r.port, nil
 }
 
+// SetBackendMode hot-switches between BackendUpstream and BackendLocalAuto without dropping the listener.
+// Switching to BackendLocalAuto automatically resets AllowClaudeOnly to false (pass SetAllowClaudeOnly
+// afterward if an explicit override is desired).
+func (r *RelayServer) SetBackendMode(mode RelayBackendMode) {
+	if mode != BackendLocalAuto {
+		mode = BackendUpstream
+	}
+	r.mu.Lock()
+	changed := r.backendMode != mode
+	r.backendMode = mode
+	if mode == BackendLocalAuto {
+		r.allowClaudeOnly = false
+	}
+	if changed {
+		r.activeRouteKey = ""
+		r.activeRouteSummary = ""
+		r.activeLocalHost = ""
+		r.activeLocalPort = 0
+		r.routeGeneration.Add(1)
+	}
+	r.mu.Unlock()
+}
+
+// BackendMode returns the active backend mode of this RelayServer.
+func (r *RelayServer) BackendMode() RelayBackendMode {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.backendMode == BackendLocalAuto {
+		return BackendLocalAuto
+	}
+	return BackendUpstream
+}
+
+// SetSysEndpointsFunc updates the OS proxy endpoint discovery callback.
+func (r *RelayServer) SetSysEndpointsFunc(fn func() []LocalProxyEndpoint) {
+	r.mu.Lock()
+	r.sysEndpointsFn = fn
+	r.mu.Unlock()
+	r.ForgetLocalProxy()
+}
+
+// SetCustomPortFunc updates the user custom proxy port callback.
+func (r *RelayServer) SetCustomPortFunc(fn func() int) {
+	r.mu.Lock()
+	r.customPortFn = fn
+	r.mu.Unlock()
+	r.ForgetLocalProxy()
+}
+
+// SetSoftBlocked toggles gateway-level Fail-Closed mode: when blocked is true,
+// all new CONNECT and plain HTTP requests are rejected immediately with HTTP 503.
+func (r *RelayServer) SetSoftBlocked(blocked bool, reason string) {
+	r.mu.Lock()
+	r.softBlocked = blocked
+	if blocked {
+		r.softBlockReason = strings.TrimSpace(reason)
+	} else {
+		r.softBlockReason = ""
+	}
+	r.mu.Unlock()
+}
+
+// IsSoftBlocked reports whether gateway Fail-Closed blocking is currently active and its reason.
+func (r *RelayServer) IsSoftBlocked() (bool, string) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.softBlocked, r.softBlockReason
+}
+
+// CloseAllTunnels immediately force-closes every active hijacked connection (CONNECT and WebSocket).
+// Used when a restricted-country drift is confirmed to sever long-lived HTTP/2 sessions immediately.
+func (r *RelayServer) CloseAllTunnels() {
+	r.tunnelsMu.Lock()
+	conns := make([]net.Conn, 0, len(r.openTunnels))
+	for c := range r.openTunnels {
+		conns = append(conns, c)
+	}
+	clear(r.openTunnels)
+	r.tunnelsMu.Unlock()
+
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (r *RelayServer) trackConn(c net.Conn) {
+	if c == nil {
+		return
+	}
+	r.tunnelsMu.Lock()
+	if r.openTunnels == nil {
+		r.openTunnels = make(map[net.Conn]struct{})
+	}
+	r.openTunnels[c] = struct{}{}
+	r.tunnelsMu.Unlock()
+}
+
+func (r *RelayServer) untrackConn(c net.Conn) {
+	if c == nil {
+		return
+	}
+	r.tunnelsMu.Lock()
+	delete(r.openTunnels, c)
+	r.tunnelsMu.Unlock()
+}
+
+// HealthSnapshot returns a thread-safe snapshot of passive gateway health & routing telemetry.
+func (r *RelayServer) HealthSnapshot() RelayHealthSnapshot {
+	r.mu.RLock()
+	summary := r.activeRouteSummary
+	localPort := r.activeLocalPort
+	localHost := r.activeLocalHost
+	softBlocked := r.softBlocked
+	var lastErr string
+	if r.lastDialErr != nil {
+		lastErr = r.lastDialErr.Error()
+	}
+	r.mu.RUnlock()
+
+	var lastDialOK, lastRx time.Time
+	if ns := r.lastDialOKAt.Load(); ns > 0 {
+		lastDialOK = time.Unix(0, ns)
+	}
+	if ns := r.lastUpstreamRxAt.Load(); ns > 0 {
+		lastRx = time.Unix(0, ns)
+	}
+
+	return RelayHealthSnapshot{
+		LastDialOKAt:       lastDialOK,
+		LastUpstreamRxAt:   lastRx,
+		ConsecDialFails:    int(r.consecDialFails.Load()),
+		ZeroByteTunnels:    int(r.zeroByteTunnels.Load()),
+		RouteGeneration:    r.routeGeneration.Load(),
+		ActiveRouteSummary: summary,
+		LastDialErr:        lastErr,
+		ActiveLocalPort:    localPort,
+		ActiveLocalHost:    localHost,
+		SoftBlocked:        softBlocked,
+	}
+}
+
 // UpdateUpstream hot-swaps the upstream target without dropping the listener port.
 func (r *RelayServer) UpdateUpstream(u UpstreamConfig) {
 	unsealUpstreamInPlace(&u)
@@ -202,9 +481,13 @@ func (r *RelayServer) UpdateUpstream(u UpstreamConfig) {
 		r.detectedProto = ""
 		r.chainDetectedProto = ""
 		r.chainFailedAt = time.Time{}
+		r.chainFailCount = 0
 		r.primaryFailures = 0
 		r.usingBackup = false
 		r.backupSince = time.Time{}
+		r.routeStats = make(map[string]*routeHealthState)
+		r.activeRouteKey = ""
+		r.routeGeneration.Add(1)
 	}
 	r.upstream = u
 	r.mu.Unlock()
@@ -218,6 +501,7 @@ func (r *RelayServer) SetBackupUpstream(u UpstreamConfig) {
 		r.backupDetectedProto = ""
 		r.backupChainDetectedProto = ""
 		r.backupChainFailedAt = time.Time{}
+		r.backupChainFailCount = 0
 	}
 	r.backup = u
 	if !u.IsValid() {
@@ -306,6 +590,24 @@ func (r *RelayServer) recordDialResult(err error) {
 	r.mu.Lock()
 	r.lastDialErr = err
 	r.mu.Unlock()
+	if err == nil {
+		r.lastDialOKAt.Store(time.Now().UnixNano())
+		r.consecDialFails.Store(0)
+	} else {
+		r.consecDialFails.Add(1)
+	}
+}
+
+func (r *RelayServer) noteActiveRoute(key, summary, localHost string, localPort int) {
+	r.mu.Lock()
+	if r.activeRouteKey != key {
+		r.activeRouteKey = key
+		r.routeGeneration.Add(1)
+	}
+	r.activeRouteSummary = summary
+	r.activeLocalHost = localHost
+	r.activeLocalPort = localPort
+	r.mu.Unlock()
 }
 
 func (r *RelayServer) UpstreamKey() string {
@@ -329,6 +631,7 @@ func (r *RelayServer) Stop() {
 		_ = srv.Shutdown(ctx)
 		cancel()
 	}
+	r.CloseAllTunnels()
 	if ln != nil {
 		_ = ln.Close()
 	}
@@ -348,6 +651,16 @@ func (r *RelayServer) checkHostAllowed(hostPort string) bool {
 	return true
 }
 
+func (r *RelayServer) writeRelayError(w http.ResponseWriter, err error) {
+	w.Header().Set("X-Furci-Relay", "1")
+	if isProxyAuthError(err) {
+		w.Header().Set("X-Furci-Auth-Error", "1")
+		http.Error(w, "Furci Relay Auth Error: "+err.Error(), http.StatusProxyAuthRequired)
+		return
+	}
+	http.Error(w, "Furci Relay Error: "+err.Error(), http.StatusBadGateway)
+}
+
 func (r *RelayServer) serveHTTP(w http.ResponseWriter, req *http.Request) {
 	if req.Method == http.MethodConnect {
 		r.handleConnect(w, req)
@@ -357,6 +670,16 @@ func (r *RelayServer) serveHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
+	w.Header().Set("X-Furci-Relay", "1")
+	if blocked, reason := r.IsSoftBlocked(); blocked {
+		msg := "Furci Gateway Fail-Closed"
+		if reason != "" {
+			msg += ": " + reason
+		}
+		http.Error(w, msg, http.StatusServiceUnavailable)
+		return
+	}
+
 	target := req.Host
 	if !strings.Contains(target, ":") {
 		target = net.JoinHostPort(target, "443")
@@ -370,10 +693,10 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 	defer r.activeTunnels.Add(-1)
 
 	ctx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
-	upConn, err := r.dialUpstreamTarget(ctx, target)
+	upConn, err := r.dialTarget(ctx, target)
 	cancel()
 	if err != nil {
-		http.Error(w, "Furci Relay Error: "+err.Error(), http.StatusBadGateway)
+		r.writeRelayError(w, err)
 		return
 	}
 	upConn = r.activeMeter().WrapConn(upConn)
@@ -390,7 +713,12 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+	r.trackConn(clientConn)
+	r.trackConn(upConn)
+	defer r.untrackConn(clientConn)
+	defer r.untrackConn(upConn)
+
+	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\nX-Furci-Relay: 1\r\n\r\n")); err != nil {
 		_ = clientConn.Close()
 		_ = upConn.Close()
 		return
@@ -408,9 +736,35 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 	spliceBidirectional(clientConn, upConn)
 }
 
+func isWebSocketUpgrade(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket") {
+		return false
+	}
+	for _, v := range req.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) {
+	w.Header().Set("X-Furci-Relay", "1")
 	if req.URL.Host == "" {
 		http.Error(w, "Furci Local Relay Ready", http.StatusOK)
+		return
+	}
+	if blocked, reason := r.IsSoftBlocked(); blocked {
+		msg := "Furci Gateway Fail-Closed"
+		if reason != "" {
+			msg += ": " + reason
+		}
+		http.Error(w, msg, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -421,6 +775,11 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 	r.activeTunnels.Add(1)
 	defer r.activeTunnels.Add(-1)
 
+	if isWebSocketUpgrade(req) {
+		r.handlePlainWebSocketUpgrade(w, req)
+		return
+	}
+
 	outReq := req.Clone(req.Context())
 	outReq.RequestURI = ""
 	for _, h := range []string{"Proxy-Connection", "Proxy-Authenticate", "Proxy-Authorization", "Connection"} {
@@ -428,10 +787,12 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 	}
 
 	meter := r.activeMeter()
+	var dialErr error
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-			conn, err := r.dialUpstreamTarget(ctx, addr)
+			conn, err := r.dialTarget(ctx, addr)
 			if err != nil {
+				dialErr = err
 				return nil, err
 			}
 			return meter.WrapConn(conn), nil
@@ -444,7 +805,11 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
-		http.Error(w, "Furci Relay Error: "+err.Error(), http.StatusBadGateway)
+		if dialErr != nil {
+			r.writeRelayError(w, dialErr)
+			return
+		}
+		r.writeRelayError(w, err)
 		return
 	}
 	defer resp.Body.Close()
@@ -455,7 +820,282 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	copyWithFlush(w, resp.Body)
+}
+
+func (r *RelayServer) handlePlainWebSocketUpgrade(w http.ResponseWriter, req *http.Request) {
+	targetAddr := req.URL.Host
+	if !strings.Contains(targetAddr, ":") {
+		if strings.EqualFold(req.URL.Scheme, "https") || strings.EqualFold(req.URL.Scheme, "wss") {
+			targetAddr = net.JoinHostPort(targetAddr, "443")
+		} else {
+			targetAddr = net.JoinHostPort(targetAddr, "80")
+		}
+	}
+
+	dialCtx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
+	upConn, err := r.dialTarget(dialCtx, targetAddr)
+	cancel()
+	if err != nil {
+		r.writeRelayError(w, err)
+		return
+	}
+	upConn = r.activeMeter().WrapConn(upConn)
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		_ = upConn.Close()
+		http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, clientBuf, err := hj.Hijack()
+	if err != nil {
+		_ = upConn.Close()
+		return
+	}
+
+	r.trackConn(clientConn)
+	r.trackConn(upConn)
+	defer r.untrackConn(clientConn)
+	defer r.untrackConn(upConn)
+
+	// Rewrite proxy-form URL to origin-form while strictly preserving Upgrade / Connection / Sec-WebSocket-*.
+	outReq := req.Clone(context.Background())
+	outReq.RequestURI = ""
+	outReq.Host = req.URL.Host
+	if outReq.Host == "" {
+		outReq.Host = req.Host
+	}
+	outReq.URL.Scheme = ""
+	outReq.URL.Host = ""
+	for _, h := range []string{"Proxy-Connection", "Proxy-Authenticate", "Proxy-Authorization"} {
+		outReq.Header.Del(h)
+	}
+	if err := outReq.Write(upConn); err != nil {
+		_ = clientConn.Close()
+		_ = upConn.Close()
+		return
+	}
+	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
+		buffered := make([]byte, clientBuf.Reader.Buffered())
+		n, _ := clientBuf.Read(buffered)
+		if n > 0 {
+			_, _ = upConn.Write(buffered[:n])
+		}
+	}
+
+	spliceBidirectional(clientConn, upConn)
+}
+
+func copyWithFlush(w http.ResponseWriter, src io.Reader) {
+	flusher, canFlush := w.(http.Flusher)
+	if !canFlush {
+		_, _ = io.Copy(w, src)
+		return
+	}
+	buf := make([]byte, 32*1024)
+	for {
+		n, rErr := src.Read(buf)
+		if n > 0 {
+			if _, wErr := w.Write(buf[:n]); wErr != nil {
+				return
+			}
+			flusher.Flush()
+		}
+		if rErr != nil {
+			return
+		}
+	}
+}
+
+func (r *RelayServer) dialTarget(ctx context.Context, targetAddr string) (net.Conn, error) {
+	if r.BackendMode() == BackendLocalAuto {
+		return r.dialLocalGatewayTarget(ctx, targetAddr)
+	}
+	return r.dialUpstreamTarget(ctx, targetAddr)
+}
+
+func (r *RelayServer) wrapHealthConn(conn net.Conn, onZeroByte func()) net.Conn {
+	if conn == nil {
+		return nil
+	}
+	return &healthTrackedConn{
+		Conn:       conn,
+		relay:      r,
+		onZeroByte: onZeroByte,
+	}
+}
+
+type healthTrackedConn struct {
+	net.Conn
+	relay      *RelayServer
+	onZeroByte func()
+	clientSent atomic.Int64
+	upstreamRx atomic.Int64
+	closed     atomic.Bool
+}
+
+func (c *healthTrackedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.upstreamRx.Add(int64(n))
+		c.relay.lastUpstreamRxAt.Store(time.Now().UnixNano())
+		c.relay.zeroByteTunnels.Store(0)
+	}
+	return n, err
+}
+
+func (c *healthTrackedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.clientSent.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *healthTrackedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (c *healthTrackedConn) Close() error {
+	err := c.Conn.Close()
+	if c.closed.CompareAndSwap(false, true) {
+		if c.clientSent.Load() >= zeroByteMinClientBytes && c.upstreamRx.Load() == 0 {
+			c.relay.zeroByteTunnels.Add(1)
+			if c.onZeroByte != nil {
+				c.onZeroByte()
+			}
+		}
+	}
+	return err
+}
+
+func (r *RelayServer) discoverLocalProfiles(ctx context.Context, selfPort int) []ProxyProfile {
+	r.mu.RLock()
+	sysEndpointsFn := r.sysEndpointsFn
+	sysPortFn := r.sysPortFn
+	customPortFn := r.customPortFn
+	r.mu.RUnlock()
+
+	var sysEndpoints []LocalProxyEndpoint
+	if sysEndpointsFn != nil {
+		sysEndpoints = sysEndpointsFn()
+	} else if sysPortFn != nil {
+		if p := sysPortFn(); p > 0 && p <= 65535 && p != selfPort && !IsGuardRelayPort(p) {
+			sysEndpoints = []LocalProxyEndpoint{{Host: "127.0.0.1", Port: p, Source: "system"}}
+		}
+	}
+	customPort := 0
+	if customPortFn != nil {
+		customPort = customPortFn()
+	}
+
+	if r.registry == nil {
+		r.registry = NewLocalProxyRegistry(selfPort)
+	} else if selfPort > 0 {
+		r.registry.SetExcludePort(selfPort)
+	}
+
+	// Keep discovery independent of ultra-short caller cancellation unless already canceled,
+	// bounded strictly by registryProbeBudget (<300ms).
+	discCtx := context.Background()
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	return r.registry.Discover(discCtx, sysEndpoints, customPort)
+}
+
+func (r *RelayServer) isLocalProxyBackedOff(addr string) bool {
+	r.mu.RLock()
+	until := r.localProxyBackoff[addr]
+	r.mu.RUnlock()
+	return !until.IsZero() && time.Now().Before(until)
+}
+
+func (r *RelayServer) markLocalProxyBackoff(addr string) {
+	r.mu.Lock()
+	if r.localProxyBackoff == nil {
+		r.localProxyBackoff = make(map[string]time.Time)
+	}
+	r.localProxyBackoff[addr] = time.Now().Add(localProxyCooldownDuration)
+	r.mu.Unlock()
+}
+
+func (r *RelayServer) clearLocalProxyBackoff(addr string) {
+	r.mu.Lock()
+	delete(r.localProxyBackoff, addr)
+	r.mu.Unlock()
+}
+
+func (r *RelayServer) dialLocalGatewayTarget(ctx context.Context, targetAddr string) (net.Conn, error) {
+	selfPort := r.Port()
+	profiles := r.discoverLocalProfiles(ctx, selfPort)
+
+	var usable []ProxyProfile
+	var authRequired []ProxyProfile
+	for _, p := range profiles {
+		if p.IsUsable() {
+			usable = append(usable, p)
+		} else if p.RequiresAuth && !p.SelfLoop {
+			authRequired = append(authRequired, p)
+		}
+	}
+
+	if len(usable) == 0 {
+		if len(authRequired) > 0 {
+			err := fmt.Errorf("本地代理 %s 需要账号密码认证", authRequired[0].Addr())
+			r.recordDialResult(err)
+			return nil, err
+		}
+		err := errors.New("未检测到可用的本地代理端口")
+		r.recordDialResult(err)
+		return nil, err
+	}
+
+	// Order healthy non-backed-off profiles before cooled-down fallback candidates.
+	ordered := make([]ProxyProfile, 0, len(usable))
+	var cooled []ProxyProfile
+	for _, p := range usable {
+		if r.isLocalProxyBackedOff(p.Addr()) {
+			cooled = append(cooled, p)
+		} else {
+			ordered = append(ordered, p)
+		}
+	}
+	ordered = append(ordered, cooled...)
+
+	var lastErr error
+	for _, prof := range ordered {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		conn, err := dialViaLocalProxyProfile(ctx, prof, targetAddr)
+		if err == nil {
+			addr := prof.Addr()
+			r.clearLocalProxyBackoff(addr)
+			r.lastChainPort.Store(int32(prof.Port))
+			summary := fmt.Sprintf("本地代理 %s (%s)", addr, prof.Proto)
+			r.noteActiveRoute("local:"+addr, summary, prof.Host, prof.Port)
+			r.recordDialResult(nil)
+			return r.wrapHealthConn(conn, func() {
+				r.noteRouteZeroByte("local:"+addr, false, false, addr)
+			}), nil
+		}
+		lastErr = err
+		if ctx.Err() == nil {
+			r.markLocalProxyBackoff(prof.Addr())
+		}
+	}
+
+	if lastErr == nil {
+		lastErr = errors.New("本地代理转发失败")
+	}
+	r.recordDialResult(lastErr)
+	return nil, lastErr
 }
 
 func (r *RelayServer) dialUpstreamTarget(ctx context.Context, targetAddr string) (net.Conn, error) {
@@ -500,7 +1140,10 @@ func (r *RelayServer) dialUpstreamTarget(ctx context.Context, targetAddr string)
 			r.usingBackup = false
 			r.backupSince = time.Time{}
 			r.lastDialErr = nil
+			r.routeGeneration.Add(1)
 			r.mu.Unlock()
+			r.lastDialOKAt.Store(time.Now().UnixNano())
+			r.consecDialFails.Store(0)
 			return conn, nil
 		}
 		r.mu.Lock()
@@ -520,6 +1163,8 @@ func (r *RelayServer) dialUpstreamTarget(ctx context.Context, targetAddr string)
 		r.usingBackup = false
 		r.lastDialErr = nil
 		r.mu.Unlock()
+		r.lastDialOKAt.Store(time.Now().UnixNano())
+		r.consecDialFails.Store(0)
 		return conn, nil
 	}
 
@@ -530,6 +1175,7 @@ func (r *RelayServer) dialUpstreamTarget(ctx context.Context, targetAddr string)
 	if shouldFailover {
 		r.usingBackup = true
 		r.backupSince = time.Now()
+		r.routeGeneration.Add(1)
 	}
 	r.mu.Unlock()
 
@@ -548,60 +1194,432 @@ func (r *RelayServer) dialUpstreamTarget(ctx context.Context, targetAddr string)
 	return nil, err
 }
 
-// DialUpstream connects to addr through the dedicated IP, with the relay's failover and protocol
-// detection, but without its Claude-only domain lock: that keeps other apps off the dedicated IP,
-// and this is for the guard's own requests (its updates), never handed to other apps. Its
-// signature is http.Transport's DialContext; network is always TCP.
+// DialUpstream connects to addr through the active backend (dedicated IP or local gateway),
+// without the Claude-only domain lock (for the guard's own internal requests like updates).
+// Its signature matches http.Transport's DialContext; network is always TCP.
 func (r *RelayServer) DialUpstream(ctx context.Context, _ string, addr string) (net.Conn, error) {
-	return r.dialUpstreamTarget(ctx, addr)
+	return r.dialTarget(ctx, addr)
 }
 
-// dialSingleNode connects to node u, trying each of its routes in turn (see nodeRoutes).
-func (r *RelayServer) dialSingleNode(ctx context.Context, u UpstreamConfig, isBackup bool, selfPort int, targetAddr string) (net.Conn, error) {
-	routes, err := r.nodeRoutes(u, isBackup, selfPort)
-	if err != nil {
-		r.lastChainPort.Store(0)
-		return nil, err
+func (r *RelayServer) noteRouteZeroByte(routeKey string, isBackup, isChain bool, localAddr string) {
+	r.mu.Lock()
+	if r.routeStats == nil {
+		r.routeStats = make(map[string]*routeHealthState)
 	}
-	chainPort := 0
-	for _, route := range routes {
-		chainPort = max(chainPort, route)
+	st := r.routeStats[routeKey]
+	if st == nil {
+		st = &routeHealthState{}
+		r.routeStats[routeKey] = st
+	}
+	st.zeroBytes++
+	zb := st.zeroBytes
+	if zb >= zeroByteTripThreshold {
+		if !isChain && localAddr == "" {
+			st.backoffUntil = time.Now().Add(directRouteZeroByteBackoff)
+		}
+	}
+	r.mu.Unlock()
+
+	if zb >= zeroByteTripThreshold {
+		if isChain {
+			r.noteChainRoute(isBackup, false)
+		}
+		if localAddr != "" {
+			r.markLocalProxyBackoff(localAddr)
+		}
+	}
+}
+
+func (r *RelayServer) noteRouteSuccess(routeKey string, elapsed time.Duration) {
+	ms := float64(elapsed.Milliseconds())
+	if ms < 1 {
+		ms = 1
+	}
+	r.mu.Lock()
+	if r.routeStats == nil {
+		r.routeStats = make(map[string]*routeHealthState)
+	}
+	st := r.routeStats[routeKey]
+	if st == nil {
+		st = &routeHealthState{ewmaMs: ms}
+		r.routeStats[routeKey] = st
+	} else {
+		if st.ewmaMs == 0 {
+			st.ewmaMs = ms
+		} else {
+			st.ewmaMs = 0.7*st.ewmaMs + 0.3*ms
+		}
+		st.consecFails = 0
+		st.zeroBytes = 0
+		st.backoffUntil = time.Time{}
+	}
+	r.mu.Unlock()
+}
+
+func (r *RelayServer) isDirectOSPenalized(key string) bool {
+	r.mu.RLock()
+	st := r.routeStats[key]
+	var until time.Time
+	if st != nil {
+		until = st.backoffUntil
+	}
+	r.mu.RUnlock()
+	return !until.IsZero() && time.Now().Before(until)
+}
+
+// dialSingleNode connects to node u using RouteRacer:
+//   - RouteChain (healthy local proxies from LocalProxyRegistry) stays primary in DialAuto
+//     unless currently in exponential backoff.
+//   - Staggered concurrent fallback (1.8s default per critic #9, or test chainAttemptTimeout)
+//     launches RouteDirectOS / RouteDirectBypass if RouteChain stalls, or immediately on fast error.
+//   - Proxy auth errors short-circuit immediately across all routes.
+func (r *RelayServer) dialSingleNode(ctx context.Context, u UpstreamConfig, isBackup bool, selfPort int, targetAddr string) (net.Conn, error) {
+	dialMode := strings.ToLower(strings.TrimSpace(u.DialMode))
+	if dialMode == "" {
+		dialMode = DialAuto
 	}
 
-	var chainErr, directErr error
-	for i, route := range routes {
-		if ctx.Err() != nil {
-			break
+	isLoopbackUpstream := isLoopbackHost(u.Host)
+	if isLoopbackUpstream || dialMode == DialDirect {
+		conn, summary, routeKey, err := r.dialDirectRoutes(ctx, u, isBackup, isLoopbackUpstream, targetAddr)
+		r.lastChainPort.Store(0)
+		if err != nil {
+			return nil, err
 		}
-		var conn net.Conn
-		var err error
-		if route > 0 && i < len(routes)-1 {
-			conn, err = r.dialChainFirst(ctx, u, isBackup, route, targetAddr)
-		} else {
-			conn, err = r.dialNodeVia(ctx, u, isBackup, route, targetAddr)
-			if route > 0 && len(routes) > 1 && (err == nil || ctx.Err() == nil) {
-				r.noteChainRoute(isBackup, err == nil)
+		if isBackup {
+			summary = "备用节点 · " + summary
+		}
+		r.noteActiveRoute(routeKey, summary, "", 0)
+		return r.wrapHealthConn(conn, func() {
+			r.noteRouteZeroByte(routeKey, isBackup, false, "")
+		}), nil
+	}
+
+	profiles := r.discoverChainProfiles(ctx, selfPort)
+	if dialMode == DialChain {
+		if len(profiles) == 0 {
+			r.lastChainPort.Store(0)
+			return nil, fmt.Errorf("未检测到运行中的本地代理软件，无法借道连接专属 IP")
+		}
+		conn, prof, err := r.dialChainProfiles(ctx, u, isBackup, profiles, targetAddr)
+		if err != nil {
+			r.lastChainPort.Store(int32(profiles[0].Port))
+			return nil, err
+		}
+		r.lastChainPort.Store(int32(prof.Port))
+		summary := fmt.Sprintf("借道 :%d", prof.Port)
+		if !prof.IsLoopback() {
+			summary = fmt.Sprintf("借道 %s", prof.Addr())
+		}
+		if isBackup {
+			summary = "备用节点 · " + summary
+		}
+		rKey := fmt.Sprintf("chain:%s:%s", u.Key(), prof.Addr())
+		r.noteActiveRoute(rKey, summary, prof.Host, prof.Port)
+		return r.wrapHealthConn(conn, func() {
+			r.noteRouteZeroByte(rKey, isBackup, true, prof.Addr())
+		}), nil
+	}
+
+	// DialAuto with no local proxy available: go direct directly.
+	if len(profiles) == 0 {
+		conn, summary, routeKey, err := r.dialDirectRoutes(ctx, u, isBackup, false, targetAddr)
+		r.lastChainPort.Store(0)
+		if err != nil {
+			return nil, err
+		}
+		if isBackup {
+			summary = "备用节点 · " + summary
+		}
+		r.noteActiveRoute(routeKey, summary, "", 0)
+		return r.wrapHealthConn(conn, func() {
+			r.noteRouteZeroByte(routeKey, isBackup, false, "")
+		}), nil
+	}
+
+	primaryChainPort := profiles[0].Port
+	if r.isChainBackedOff(isBackup) {
+		// RouteChain is in exponential backoff: try direct first, fall back to RouteChain if direct fails.
+		dConn, dSummary, dKey, dErr := r.dialDirectRoutes(ctx, u, isBackup, false, targetAddr)
+		if dErr == nil {
+			r.lastChainPort.Store(0)
+			if isBackup {
+				dSummary = "备用节点 · " + dSummary
 			}
+			r.noteActiveRoute(dKey, dSummary, "", 0)
+			return r.wrapHealthConn(dConn, func() {
+				r.noteRouteZeroByte(dKey, isBackup, false, "")
+			}), nil
 		}
-		if err == nil {
-			r.lastChainPort.Store(int32(route))
+		if isProxyAuthError(dErr) || ctx.Err() != nil {
+			r.lastChainPort.Store(0)
+			return nil, dErr
+		}
+
+		cConn, prof, cErr := r.dialChainProfiles(ctx, u, isBackup, profiles, targetAddr)
+		if cErr == nil {
+			r.noteChainRoute(isBackup, true)
+			r.lastChainPort.Store(int32(prof.Port))
+			summary := fmt.Sprintf("借道 :%d", prof.Port)
+			if isBackup {
+				summary = "备用节点 · " + summary
+			}
+			rKey := fmt.Sprintf("chain:%s:%s", u.Key(), prof.Addr())
+			r.noteActiveRoute(rKey, summary, prof.Host, prof.Port)
+			return r.wrapHealthConn(cConn, func() {
+				r.noteRouteZeroByte(rKey, isBackup, true, prof.Addr())
+			}), nil
+		}
+		if isProxyAuthError(cErr) {
+			r.lastChainPort.Store(int32(primaryChainPort))
+			return nil, cErr
+		}
+		if ctx.Err() == nil {
+			r.noteChainRoute(isBackup, false)
+		}
+		r.lastChainPort.Store(int32(primaryChainPort))
+		return nil, fmt.Errorf("借道本地代理 :%d 与直连均无法连接专属 IP（借道：%w；直连：%w）", primaryChainPort, cErr, dErr)
+	}
+
+	// RouteChain is primary: race against direct fallback using staggered delay.
+	return r.raceChainPrimaryAuto(ctx, u, isBackup, profiles, targetAddr)
+}
+
+func (r *RelayServer) raceChainPrimaryAuto(
+	ctx context.Context,
+	u UpstreamConfig,
+	isBackup bool,
+	profiles []ProxyProfile,
+	targetAddr string,
+) (net.Conn, error) {
+	primaryChainPort := profiles[0].Port
+
+	type chainOutcome struct {
+		conn net.Conn
+		prof ProxyProfile
+		err  error
+	}
+	type directOutcome struct {
+		conn     net.Conn
+		summary  string
+		routeKey string
+		err      error
+	}
+
+	chainDone := make(chan chainOutcome, 1)
+	go func() {
+		// Bounded and detached from caller ctx so even if a short-timeout probe gives up,
+		// the relay still learns whether the local proxy route can reach the node.
+		attemptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.autoChainAttemptTimeout())
+		defer cancel()
+		conn, prof, err := r.dialChainProfiles(attemptCtx, u, isBackup, profiles, targetAddr)
+		if !isProxyAuthError(err) {
+			r.noteChainRoute(isBackup, err == nil)
+		}
+		chainDone <- chainOutcome{conn: conn, prof: prof, err: err}
+	}()
+
+	stagger := r.autoChainStagger()
+	staggerTimer := time.NewTimer(stagger)
+	defer staggerTimer.Stop()
+
+	var chainErr error
+	chainFinished := false
+
+	// Phase 1: Wait for RouteChain until it finishes, stagger fires, or caller cancels.
+	select {
+	case res := <-chainDone:
+		chainFinished = true
+		if res.err == nil {
 			if ctx.Err() != nil {
-				_ = conn.Close()
+				_ = res.conn.Close()
 				return nil, ctx.Err()
 			}
-			return conn, nil
+			r.lastChainPort.Store(int32(res.prof.Port))
+			summary := fmt.Sprintf("借道 :%d", res.prof.Port)
+			if !res.prof.IsLoopback() {
+				summary = fmt.Sprintf("借道 %s", res.prof.Addr())
+			}
+			if isBackup {
+				summary = "备用节点 · " + summary
+			}
+			rKey := fmt.Sprintf("chain:%s:%s", u.Key(), res.prof.Addr())
+			r.noteActiveRoute(rKey, summary, res.prof.Host, res.prof.Port)
+			return r.wrapHealthConn(res.conn, func() {
+				r.noteRouteZeroByte(rKey, isBackup, true, res.prof.Addr())
+			}), nil
 		}
-		if route > 0 {
-			chainErr = err
-		} else {
-			directErr = err
+		if isProxyAuthError(res.err) {
+			r.lastChainPort.Store(int32(primaryChainPort))
+			return nil, res.err
+		}
+		chainErr = res.err
+	case <-staggerTimer.C:
+		// Stagger elapsed while RouteChain is still pending -> start direct fallback concurrently.
+	case <-ctx.Done():
+		go func() {
+			if res := <-chainDone; res.conn != nil {
+				_ = res.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
+
+	if ctx.Err() != nil {
+		if !chainFinished {
+			go func() {
+				if res := <-chainDone; res.conn != nil {
+					_ = res.conn.Close()
+				}
+			}()
+		}
+		return nil, ctx.Err()
+	}
+
+	// Phase 2: Run direct fallback (concurrently with RouteChain if RouteChain is still pending).
+	directCtx, cancelDirect := context.WithCancel(ctx)
+	defer cancelDirect()
+	directDone := make(chan directOutcome, 1)
+	go func() {
+		conn, summary, rKey, err := r.dialDirectRoutes(directCtx, u, isBackup, false, targetAddr)
+		directDone <- directOutcome{conn: conn, summary: summary, routeKey: rKey, err: err}
+	}()
+
+	var directErr error
+	directFinished := false
+
+	for !chainFinished || !directFinished {
+		if chainFinished && directFinished {
+			break
+		}
+		if chainFinished {
+			select {
+			case dRes := <-directDone:
+				directFinished = true
+				if dRes.err == nil {
+					if ctx.Err() != nil {
+						_ = dRes.conn.Close()
+						return nil, ctx.Err()
+					}
+					r.lastChainPort.Store(0)
+					summary := dRes.summary
+					if isBackup {
+						summary = "备用节点 · " + summary
+					}
+					r.noteActiveRoute(dRes.routeKey, summary, "", 0)
+					return r.wrapHealthConn(dRes.conn, func() {
+						r.noteRouteZeroByte(dRes.routeKey, isBackup, false, "")
+					}), nil
+				}
+				if isProxyAuthError(dRes.err) {
+					r.lastChainPort.Store(0)
+					return nil, dRes.err
+				}
+				directErr = dRes.err
+			case <-ctx.Done():
+				cancelDirect()
+				go func() {
+					if dRes := <-directDone; dRes.conn != nil {
+						_ = dRes.conn.Close()
+					}
+				}()
+				return nil, ctx.Err()
+			}
+			continue
+		}
+
+		// Both RouteChain and direct fallback are in flight.
+		select {
+		case cRes := <-chainDone:
+			chainFinished = true
+			if cRes.err == nil {
+				cancelDirect()
+				go func() {
+					if dRes := <-directDone; dRes.conn != nil {
+						_ = dRes.conn.Close()
+					}
+				}()
+				if ctx.Err() != nil {
+					_ = cRes.conn.Close()
+					return nil, ctx.Err()
+				}
+				r.lastChainPort.Store(int32(cRes.prof.Port))
+				summary := fmt.Sprintf("借道 :%d", cRes.prof.Port)
+				if isBackup {
+					summary = "备用节点 · " + summary
+				}
+				rKey := fmt.Sprintf("chain:%s:%s", u.Key(), cRes.prof.Addr())
+				r.noteActiveRoute(rKey, summary, cRes.prof.Host, cRes.prof.Port)
+				return r.wrapHealthConn(cRes.conn, func() {
+					r.noteRouteZeroByte(rKey, isBackup, true, cRes.prof.Addr())
+				}), nil
+			}
+			if isProxyAuthError(cRes.err) {
+				cancelDirect()
+				go func() {
+					if dRes := <-directDone; dRes.conn != nil {
+						_ = dRes.conn.Close()
+					}
+				}()
+				r.lastChainPort.Store(int32(primaryChainPort))
+				return nil, cRes.err
+			}
+			chainErr = cRes.err
+
+		case dRes := <-directDone:
+			directFinished = true
+			if dRes.err == nil {
+				// Direct won the race against a stalled RouteChain: clean up late chain conn asynchronously.
+				go func() {
+					if cRes := <-chainDone; cRes.conn != nil {
+						_ = cRes.conn.Close()
+					}
+				}()
+				if ctx.Err() != nil {
+					_ = dRes.conn.Close()
+					return nil, ctx.Err()
+				}
+				r.lastChainPort.Store(0)
+				summary := dRes.summary
+				if isBackup {
+					summary = "备用节点 · " + summary
+				}
+				r.noteActiveRoute(dRes.routeKey, summary, "", 0)
+				return r.wrapHealthConn(dRes.conn, func() {
+					r.noteRouteZeroByte(dRes.routeKey, isBackup, false, "")
+				}), nil
+			}
+			if isProxyAuthError(dRes.err) {
+				go func() {
+					if cRes := <-chainDone; cRes.conn != nil {
+						_ = cRes.conn.Close()
+					}
+				}()
+				r.lastChainPort.Store(0)
+				return nil, dRes.err
+			}
+			directErr = dRes.err
+
+		case <-ctx.Done():
+			cancelDirect()
+			go func() {
+				if cRes := <-chainDone; cRes.conn != nil {
+					_ = cRes.conn.Close()
+				}
+			}()
+			go func() {
+				if dRes := <-directDone; dRes.conn != nil {
+					_ = dRes.conn.Close()
+				}
+			}()
+			return nil, ctx.Err()
 		}
 	}
 
-	r.lastChainPort.Store(int32(chainPort))
+	r.lastChainPort.Store(int32(primaryChainPort))
 	switch {
 	case chainErr != nil && directErr != nil:
-		return nil, fmt.Errorf("借道本地代理 :%d 与直连均无法连接专属 IP（借道：%w；直连：%w）", chainPort, chainErr, directErr)
+		return nil, fmt.Errorf("借道本地代理 :%d 与直连均无法连接专属 IP（借道：%w；直连：%w）", primaryChainPort, chainErr, directErr)
 	case chainErr != nil:
 		return nil, chainErr
 	case directErr != nil:
@@ -611,47 +1629,121 @@ func (r *RelayServer) dialSingleNode(ctx context.Context, u UpstreamConfig, isBa
 	}
 }
 
-// dialChainFirst tries the route through the local proxy on chainPort while
-// the direct route is still to try. The attempt is bounded and detached from
-// ctx: if ctx ends first this returns at once, and the attempt carries on in
-// the background only to learn whether the route reaches the node.
-func (r *RelayServer) dialChainFirst(ctx context.Context, u UpstreamConfig, isBackup bool, chainPort int, targetAddr string) (net.Conn, error) {
-	type result struct {
-		conn net.Conn
-		err  error
-	}
-	done := make(chan result, 1)
-	go func() {
-		attemptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.autoChainAttemptTimeout())
-		defer cancel()
-		conn, err := r.dialNodeVia(attemptCtx, u, isBackup, chainPort, targetAddr)
-		r.noteChainRoute(isBackup, err == nil)
-		done <- result{conn, err}
-	}()
-	select {
-	case res := <-done:
-		return res.conn, res.err
-	case <-ctx.Done():
-		go func() {
-			if res := <-done; res.conn != nil {
-				_ = res.conn.Close()
+func (r *RelayServer) dialChainProfiles(
+	ctx context.Context,
+	u UpstreamConfig,
+	isBackup bool,
+	profiles []ProxyProfile,
+	targetAddr string,
+) (net.Conn, ProxyProfile, error) {
+	var lastErr error
+	for _, prof := range profiles {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, ProxyProfile{}, lastErr
 			}
-		}()
-		return nil, ctx.Err()
+			return nil, ProxyProfile{}, ctx.Err()
+		}
+		start := time.Now()
+		conn, err := r.dialNodeViaProfile(ctx, u, isBackup, prof, targetAddr)
+		if err == nil {
+			r.noteRouteSuccess(fmt.Sprintf("chain:%s:%s", u.Key(), prof.Addr()), time.Since(start))
+			return conn, prof, nil
+		}
+		lastErr = err
+		if isProxyAuthError(err) {
+			return nil, prof, err
+		}
 	}
+	if lastErr == nil {
+		lastErr = errors.New("无法通过本地代理连接专属 IP")
+	}
+	return nil, ProxyProfile{}, lastErr
 }
 
-// nodeRoutes lists the routes to node u in the order to try them: the port of
-// a local proxy to tunnel through, or 0 for direct.
+func (r *RelayServer) dialDirectRoutes(
+	ctx context.Context,
+	u UpstreamConfig,
+	isBackup bool,
+	isLoopback bool,
+	targetAddr string,
+) (net.Conn, string, string, error) {
+	osKey := "direct_os:" + u.Key()
+	bypassKey := "direct_bypass:" + u.Key()
+
+	bypassEligible := false
+	if r.dialBypassFn != nil {
+		bypassEligible = true
+	} else if r.dialDirectFn == nil && !isLoopback {
+		if r.isTunActive() || DetectFakeIPDNS(ctx) {
+			bypassEligible = true
+		}
+	}
+
+	tryOS := func() (net.Conn, error) {
+		start := time.Now()
+		conn, err := r.dialNodeVia(ctx, u, isBackup, 0, targetAddr)
+		if err == nil {
+			r.noteRouteSuccess(osKey, time.Since(start))
+		}
+		return conn, err
+	}
+	tryBypass := func() (net.Conn, error) {
+		start := time.Now()
+		conn, err := r.dialNodeViaBypass(ctx, u, isBackup, targetAddr)
+		if err == nil {
+			r.noteRouteSuccess(bypassKey, time.Since(start))
+		}
+		return conn, err
+	}
+
+	if !bypassEligible {
+		conn, err := tryOS()
+		return conn, "直连", osKey, err
+	}
+
+	// If RouteDirectOS was penalized by zero-byte TUN/GFW blackholes, prefer RouteDirectBypass first.
+	if r.isDirectOSPenalized(osKey) {
+		conn, bErr := tryBypass()
+		if bErr == nil {
+			return conn, "直连 (物理网卡)", bypassKey, nil
+		}
+		if isProxyAuthError(bErr) || ctx.Err() != nil {
+			return nil, "", bypassKey, bErr
+		}
+		conn, oErr := tryOS()
+		if oErr == nil {
+			return conn, "直连", osKey, nil
+		}
+		return nil, "", osKey, oErr
+	}
+
+	conn, oErr := tryOS()
+	if oErr == nil {
+		return conn, "直连", osKey, nil
+	}
+	if isProxyAuthError(oErr) || ctx.Err() != nil {
+		return nil, "", osKey, oErr
+	}
+
+	bConn, bErr := tryBypass()
+	if bErr == nil {
+		return bConn, "直连 (物理网卡)", bypassKey, nil
+	}
+	if isProxyAuthError(bErr) {
+		return nil, "", bypassKey, bErr
+	}
+	return nil, "", osKey, oErr
+}
+
+// nodeRoutes lists the legacy route order (local proxy port or 0 for direct) used by tests and diagnostics.
 func (r *RelayServer) nodeRoutes(u UpstreamConfig, isBackup bool, selfPort int) ([]int, error) {
 	dialMode := strings.ToLower(strings.TrimSpace(u.DialMode))
 	if dialMode == "" {
 		dialMode = DialAuto
 	}
 
-	// Never chain if the upstream itself is already on loopback
-	isLoopbackUpstream := u.Host == "127.0.0.1" || strings.EqualFold(u.Host, "localhost") || u.Host == "::1"
-	if isLoopbackUpstream || dialMode == DialDirect {
+	if isLoopbackHost(u.Host) || dialMode == DialDirect {
 		return []int{0}, nil
 	}
 
@@ -663,36 +1755,65 @@ func (r *RelayServer) nodeRoutes(u UpstreamConfig, isBackup bool, selfPort int) 
 		return []int{chainPort}, nil
 	}
 
-	// DialAuto: if a local proxy (e.g. Shadowrocket / Clash / v2rayN) is open, tunnel through it
-	// first so overseas static residential IPs connect reliably without fighting TUN, and dial
-	// directly when it cannot reach the node. Without a local proxy, dial directly.
 	if chainPort <= 0 {
 		return []int{0}, nil
 	}
-	r.mu.RLock()
-	failedAt := r.chainFailedAt
-	if isBackup {
-		failedAt = r.backupChainFailedAt
-	}
-	r.mu.RUnlock()
-	if !failedAt.IsZero() && time.Since(failedAt) < r.autoChainRetryInterval() {
+	if r.isChainBackedOff(isBackup) {
 		return []int{0, chainPort}, nil
 	}
 	return []int{chainPort, 0}, nil
 }
 
-// noteChainRoute records whether the route through the local proxy reached the
-// node, which sets the order DialAuto tries the routes in.
-func (r *RelayServer) noteChainRoute(isBackup, ok bool) {
-	var failedAt time.Time
-	if !ok {
-		failedAt = time.Now()
-	}
-	r.mu.Lock()
+func (r *RelayServer) isChainBackedOff(isBackup bool) bool {
+	r.mu.RLock()
+	failedAt := r.chainFailedAt
+	fails := r.chainFailCount
 	if isBackup {
-		r.backupChainFailedAt = failedAt
+		failedAt = r.backupChainFailedAt
+		fails = r.backupChainFailCount
+	}
+	r.mu.RUnlock()
+	if failedAt.IsZero() {
+		return false
+	}
+	return time.Since(failedAt) < r.chainBackoffDuration(fails)
+}
+
+func (r *RelayServer) chainBackoffDuration(failCount int) time.Duration {
+	if r.chainRetryInterval > 0 {
+		return r.chainRetryInterval
+	}
+	if failCount <= 1 {
+		return chainBackoffSteps[0]
+	}
+	idx := failCount - 1
+	if idx >= len(chainBackoffSteps) {
+		idx = len(chainBackoffSteps) - 1
+	}
+	return chainBackoffSteps[idx]
+}
+
+// noteChainRoute records whether the route through the local proxy reached the node,
+// updating exponential backoff state (15s -> 30s -> 60s -> 120s, reset on success).
+func (r *RelayServer) noteChainRoute(isBackup, ok bool) {
+	r.mu.Lock()
+	if ok {
+		if isBackup {
+			r.backupChainFailedAt = time.Time{}
+			r.backupChainFailCount = 0
+		} else {
+			r.chainFailedAt = time.Time{}
+			r.chainFailCount = 0
+		}
 	} else {
-		r.chainFailedAt = failedAt
+		now := time.Now()
+		if isBackup {
+			r.backupChainFailedAt = now
+			r.backupChainFailCount++
+		} else {
+			r.chainFailedAt = now
+			r.chainFailCount++
+		}
 	}
 	r.mu.Unlock()
 }
@@ -704,52 +1825,105 @@ func (r *RelayServer) autoChainAttemptTimeout() time.Duration {
 	return autoChainAttemptTimeout
 }
 
-func (r *RelayServer) autoChainRetryInterval() time.Duration {
-	if r.chainRetryInterval > 0 {
-		return r.chainRetryInterval
+func (r *RelayServer) autoChainStagger() time.Duration {
+	if r.chainAttemptTimeout > 0 {
+		return r.chainAttemptTimeout
 	}
-	return autoChainRetryInterval
+	return autoChainStaggerDelay
+}
+
+func (r *RelayServer) autoChainRetryInterval() time.Duration {
+	r.mu.RLock()
+	fails := r.chainFailCount
+	r.mu.RUnlock()
+	return r.chainBackoffDuration(fails)
+}
+
+func (r *RelayServer) dialNodeViaProfile(ctx context.Context, u UpstreamConfig, isBackup bool, prof ProxyProfile, targetAddr string) (net.Conn, error) {
+	return r.dialNodeWithCarrier(ctx, u, isBackup, prof.Port, targetAddr, func(c context.Context) (net.Conn, error) {
+		return r.dialCarrierViaProfile(c, u, prof)
+	})
+}
+
+func (r *RelayServer) dialNodeViaBypass(ctx context.Context, u UpstreamConfig, isBackup bool, targetAddr string) (net.Conn, error) {
+	return r.dialNodeWithCarrier(ctx, u, isBackup, 0, targetAddr, func(c context.Context) (net.Conn, error) {
+		return r.dialDirectBypassTCP(c, u)
+	})
 }
 
 // dialNodeVia connects to node u over one route: through the local proxy on
 // chainPort, or directly when chainPort is 0.
 func (r *RelayServer) dialNodeVia(ctx context.Context, u UpstreamConfig, isBackup bool, chainPort int, targetAddr string) (net.Conn, error) {
+	return r.dialNodeWithCarrier(ctx, u, isBackup, chainPort, targetAddr, func(c context.Context) (net.Conn, error) {
+		return r.dialCarrier(c, u, chainPort)
+	})
+}
+
+func (r *RelayServer) dialNodeWithCarrier(
+	ctx context.Context,
+	u UpstreamConfig,
+	isBackup bool,
+	chainPort int,
+	targetAddr string,
+	carrierFn func(context.Context) (net.Conn, error),
+) (net.Conn, error) {
 	proto := strings.ToLower(strings.TrimSpace(u.Protocol))
 	if proto == "" || proto == UpstreamProtoAuto {
 		cachedProto := r.loadCachedProto(isBackup, chainPort)
 		if cachedProto == "" {
-			return r.dialAutoNegotiate(ctx, u, isBackup, chainPort, targetAddr)
+			return r.dialAutoNegotiateWithCarrier(ctx, u, isBackup, chainPort, targetAddr, carrierFn)
 		}
-		carrier, dialErr := r.dialCarrier(ctx, u, chainPort)
+		carrier, dialErr := carrierFn(ctx)
 		if dialErr != nil {
 			return nil, dialErr
 		}
-		conn, err := handshakeCarrierWithProto(ctx, carrier, u, cachedProto, targetAddr)
+		conn, err := r.handshakeCarrierWithProto(ctx, carrier, u, cachedProto, targetAddr)
 		if err == nil {
 			return conn, nil
 		}
-		// Keep auth errors and caller cancellations as-is; otherwise the cached protocol
-		// may have broken on this route (e.g. TUN HTTP sniffer enabled after HTTP was cached) —
-		// try the alternate protocol once and update the route cache if it succeeds.
-		if ctx.Err() != nil || errors.Is(err, errHTTPProxyAuth) || errors.Is(err, errSOCKS5ProxyAuth) {
+		if ctx.Err() != nil || isProxyAuthError(err) {
 			return nil, err
 		}
 		altProto := alternateAutoProto(cachedProto)
-		altConn, altErr := r.dialWithProtocol(ctx, u, chainPort, altProto, targetAddr)
+		altCarrier, altDialErr := carrierFn(ctx)
+		if altDialErr != nil {
+			return nil, err
+		}
+		altConn, altErr := r.handshakeCarrierWithProto(ctx, altCarrier, u, altProto, targetAddr)
 		if altErr == nil {
 			r.cacheDetectedProto(isBackup, chainPort, altProto)
 			return altConn, nil
 		}
+		if isProxyAuthError(altErr) {
+			return nil, altErr
+		}
 		return nil, err
 	}
-	return r.dialWithProtocol(ctx, u, chainPort, proto, targetAddr)
+	carrier, err := carrierFn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return r.handshakeCarrierWithProto(ctx, carrier, u, proto, targetAddr)
 }
 
 func alternateAutoProto(proto string) string {
-	if proto == UpstreamProtoSOCKS5 {
+	switch proto {
+	case UpstreamProtoSOCKS5:
 		return UpstreamProtoHTTP
+	case UpstreamProtoHTTPS:
+		return UpstreamProtoSOCKS5S
+	case UpstreamProtoSOCKS5S:
+		return UpstreamProtoHTTPS
+	default:
+		return UpstreamProtoSOCKS5
 	}
-	return UpstreamProtoSOCKS5
+}
+
+func shouldTryTLSAuto(u UpstreamConfig) bool {
+	if u.Port == 443 || u.Port == 8443 {
+		return true
+	}
+	return strings.TrimSpace(u.SNI) != "" || strings.TrimSpace(u.SPKIPin) != ""
 }
 
 func (r *RelayServer) isTunActive() bool {
@@ -774,11 +1948,17 @@ func (r *RelayServer) loadCachedProto(isBackup bool, chainPort int) string {
 	return r.detectedProto
 }
 
-// isFakeIPAddr reports whether ip falls inside RFC 2544 / Clash & Shadowrocket
-// Fake-IP range 198.18.0.0/15 (198.18.0.0 – 198.19.255.255).
+// isFakeIPAddr reports whether ip falls inside RFC 2544 IPv4 Fake-IP (198.18.0.0/15)
+// or Mihomo/Clash/Sing-box IPv6 Fake-IP (fc00::/18).
 func isFakeIPAddr(ip net.IP) bool {
-	ip4 := ip.To4()
-	return ip4 != nil && ip4[0] == 198 && (ip4[1]&0xfe) == 18
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4[0] == 198 && (ip4[1]&0xfe) == 18
+	}
+	ip16 := ip.To16()
+	return ip16 != nil && ip16[0] == 0xfc && ip16[1] == 0x00 && (ip16[2]&0xc0) == 0x00
 }
 
 func (r *RelayServer) isFakeIPTarget(ctx context.Context, host string, carrier net.Conn) bool {
@@ -839,41 +2019,102 @@ func (r *RelayServer) cacheDetectedProto(isBackup bool, chainPort int, proto str
 	r.mu.Unlock()
 }
 
-func (r *RelayServer) dialAutoNegotiate(ctx context.Context, u UpstreamConfig, isBackup bool, chainPort int, targetAddr string) (net.Conn, error) {
+func (r *RelayServer) dialAutoNegotiateWithCarrier(
+	ctx context.Context,
+	u UpstreamConfig,
+	isBackup bool,
+	chainPort int,
+	targetAddr string,
+	carrierFn func(context.Context) (net.Conn, error),
+) (net.Conn, error) {
+	// If port is 443/8443 or SNI/SPKIPin is configured, probe TLS-encrypted protocols first.
+	if shouldTryTLSAuto(u) {
+		tlsCtx, cancelTLS := context.WithTimeout(ctx, 6500*time.Millisecond)
+		carrier, dialErr := carrierFn(tlsCtx)
+		if dialErr != nil {
+			cancelTLS()
+			return nil, dialErr
+		}
+		tlsConn, tlsErr := r.wrapUpstreamTLS(tlsCtx, carrier, u)
+		if tlsErr == nil {
+			// TLS succeeded: try HTTPS CONNECT first; if non-auth failure, try SOCKS5-over-TLS.
+			hConn, hErr := handshakeHTTPConnect(tlsCtx, tlsConn, u.Username, u.Password, targetAddr)
+			cancelTLS()
+			if hErr == nil {
+				r.cacheDetectedProto(isBackup, chainPort, UpstreamProtoHTTPS)
+				return hConn, nil
+			}
+			_ = tlsConn.Close()
+			if isProxyAuthError(hErr) {
+				return nil, hErr
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			sCarrier, sDialErr := carrierFn(ctx)
+			if sDialErr == nil {
+				sConn, sErr := r.handshakeCarrierWithProto(ctx, sCarrier, u, UpstreamProtoSOCKS5S, targetAddr)
+				if sErr == nil {
+					r.cacheDetectedProto(isBackup, chainPort, UpstreamProtoSOCKS5S)
+					return sConn, nil
+				}
+				if isProxyAuthError(sErr) {
+					return nil, sErr
+				}
+				// If SNI/SPKIPin was explicitly configured, don't silently downgrade to plaintext.
+				if strings.TrimSpace(u.SNI) != "" || strings.TrimSpace(u.SPKIPin) != "" {
+					return nil, fmt.Errorf("连接加密专属 IP 失败 (HTTPS: %w; SOCKS5S: %w)", hErr, sErr)
+				}
+			}
+		} else {
+			cancelTLS()
+			// If SNI/SPKIPin was explicitly pinned, return the TLS error directly.
+			if strings.TrimSpace(u.SNI) != "" || strings.TrimSpace(u.SPKIPin) != "" {
+				return nil, tlsErr
+			}
+		}
+	}
+
 	tryCtx, cancel := context.WithTimeout(ctx, 6500*time.Millisecond)
-	carrier, dialErr := r.dialCarrier(tryCtx, u, chainPort)
+	carrier, dialErr := carrierFn(tryCtx)
 	if dialErr != nil {
 		cancel()
 		return nil, dialErr
 	}
 
 	// When dialing directly/under TUN (chainPort == 0), Clash/Shadowrocket TUN hijacks
-	// plaintext HTTP CONNECT (both on Fake-IP 198.18.0.0/15 and on real-IP targets via
-	// HTTP Host sniffing) while letting binary SOCKS5 pass cleanly — so negotiate SOCKS5
-	// first whenever Fake-IP or an active OS TUN interface is detected.
+	// plaintext HTTP CONNECT (both on Fake-IP and real-IP targets via HTTP Host sniffing)
+	// while letting binary SOCKS5 pass cleanly — so negotiate SOCKS5 first whenever Fake-IP
+	// or an active OS TUN interface is detected.
 	firstProto, secondProto := UpstreamProtoHTTP, UpstreamProtoSOCKS5
 	if chainPort == 0 && (r.isFakeIPTarget(tryCtx, u.Host, carrier) || r.isTunActive()) {
 		firstProto, secondProto = UpstreamProtoSOCKS5, UpstreamProtoHTTP
 	}
 
-	conn, err := handshakeCarrierWithProto(tryCtx, carrier, u, firstProto, targetAddr)
+	conn, err := r.handshakeCarrierWithProto(tryCtx, carrier, u, firstProto, targetAddr)
 	cancel()
 	if err == nil {
 		r.cacheDetectedProto(isBackup, chainPort, firstProto)
 		return conn, nil
 	}
-	// Do not fallback if explicit proxy credentials failed (HTTP 407 or SOCKS5 RFC1929 auth reject).
-	// Matched by identity, not text: a reset reads "read tcp 127.0.0.1:54072->…", and "407"
-	// in a port number must not stop the SOCKS5 attempt.
-	if errors.Is(err, errHTTPProxyAuth) || errors.Is(err, errSOCKS5ProxyAuth) {
+	if isProxyAuthError(err) {
 		return nil, err
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 
-	// Fallback to the alternate protocol (also handles Fake-IP / real-IP TUN aborting HTTP CONNECT)
-	sConn, sErr := r.dialWithProtocol(ctx, u, chainPort, secondProto, targetAddr)
+	secondCarrier, sDialErr := carrierFn(ctx)
+	if sDialErr != nil {
+		return nil, fmt.Errorf("连接专属 IP 失败 (%s: %w; %s: %w)", strings.ToUpper(firstProto), err, strings.ToUpper(secondProto), sDialErr)
+	}
+	sConn, sErr := r.handshakeCarrierWithProto(ctx, secondCarrier, u, secondProto, targetAddr)
 	if sErr == nil {
 		r.cacheDetectedProto(isBackup, chainPort, secondProto)
 		return sConn, nil
+	}
+	if isProxyAuthError(sErr) {
+		return nil, sErr
 	}
 	return nil, fmt.Errorf("连接专属 IP 失败 (%s: %w; %s: %w)", strings.ToUpper(firstProto), err, strings.ToUpper(secondProto), sErr)
 }
@@ -883,24 +2124,107 @@ func (r *RelayServer) dialWithProtocol(ctx context.Context, u UpstreamConfig, ch
 	if err != nil {
 		return nil, err
 	}
-	return handshakeCarrierWithProto(ctx, carrier, u, proto, targetAddr)
+	return r.handshakeCarrierWithProto(ctx, carrier, u, proto, targetAddr)
 }
 
-func handshakeCarrierWithProto(ctx context.Context, carrier net.Conn, u UpstreamConfig, proto, targetAddr string) (net.Conn, error) {
-	if proto == UpstreamProtoHTTPS {
-		tlsConn := tls.Client(carrier, &tls.Config{
-			ServerName: u.Host,
-			MinVersion: tls.VersionTLS12,
-		})
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			_ = carrier.Close()
-			return nil, fmt.Errorf("专属代理 TLS 握手失败: %w", err)
+func (r *RelayServer) wrapUpstreamTLS(ctx context.Context, carrier net.Conn, u UpstreamConfig) (*tls.Conn, error) {
+	cfg := r.buildUpstreamTLSConfig(u)
+	tlsConn := tls.Client(carrier, cfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = carrier.Close()
+		return nil, fmt.Errorf("专属代理 TLS 握手失败: %w", err)
+	}
+	return tlsConn, nil
+}
+
+func (r *RelayServer) buildUpstreamTLSConfig(u UpstreamConfig) *tls.Config {
+	serverName := strings.TrimSpace(u.SNI)
+	if serverName == "" {
+		serverName = strings.TrimSpace(u.Host)
+	}
+	pin := strings.TrimSpace(u.SPKIPin)
+
+	r.mu.RLock()
+	rootCAs := r.tlsRootCAs
+	r.mu.RUnlock()
+
+	cfg := &tls.Config{
+		ServerName: serverName,
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    rootCAs,
+	}
+
+	if pin != "" {
+		// When pinning SPKI against an IP-literal upstream without a domain SNI,
+		// bypass hostname/CA matching and strictly enforce the pinned SPKI hash.
+		if strings.TrimSpace(u.SNI) == "" && net.ParseIP(strings.TrimSpace(u.Host)) != nil {
+			cfg.InsecureSkipVerify = true
+		}
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if !matchesSPKIPin(cs.PeerCertificates, pin) {
+				return fmt.Errorf("专属代理证书 SPKI 指纹不匹配")
+			}
+			return nil
+		}
+	}
+	return cfg
+}
+
+func matchesSPKIPin(certs []*x509.Certificate, pin string) bool {
+	want, ok := decodeSPKIPin(pin)
+	if !ok {
+		return false
+	}
+	for _, cert := range certs {
+		if cert == nil {
+			continue
+		}
+		sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+		if slices.Equal(sum[:], want) {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeSPKIPin(pin string) ([]byte, bool) {
+	s := strings.TrimSpace(pin)
+	s = strings.TrimPrefix(s, "pin-sha256=")
+	s = strings.TrimPrefix(s, "sha256/")
+	s = strings.TrimPrefix(s, "SHA256:")
+	s = strings.Trim(s, "\"'")
+	if s == "" {
+		return nil, false
+	}
+	if len(s) == 64 {
+		if raw, err := hex.DecodeString(s); err == nil && len(raw) == 32 {
+			return raw, true
+		}
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if raw, err := enc.DecodeString(s); err == nil && len(raw) == 32 {
+			return raw, true
+		}
+	}
+	return nil, false
+}
+
+func (r *RelayServer) handshakeCarrierWithProto(ctx context.Context, carrier net.Conn, u UpstreamConfig, proto, targetAddr string) (net.Conn, error) {
+	if proto == UpstreamProtoHTTPS || proto == UpstreamProtoSOCKS5S {
+		tlsConn, err := r.wrapUpstreamTLS(ctx, carrier, u)
+		if err != nil {
+			return nil, err
 		}
 		carrier = tlsConn
 	}
 
 	switch proto {
-	case UpstreamProtoSOCKS5:
+	case UpstreamProtoSOCKS5, UpstreamProtoSOCKS5S:
 		conn, err := handshakeSOCKS5(ctx, carrier, u.Username, u.Password, targetAddr)
 		if err != nil {
 			_ = carrier.Close()
@@ -925,6 +2249,51 @@ func (r *RelayServer) dialDirectTCP(ctx context.Context, addr string) (net.Conn,
 	return d.DialContext(ctx, "tcp", addr)
 }
 
+func (r *RelayServer) dialDirectBypassTCP(ctx context.Context, u UpstreamConfig) (net.Conn, error) {
+	host := strings.TrimSpace(u.Host)
+	portStr := strconv.Itoa(u.Port)
+	targetAddr := net.JoinHostPort(host, portStr)
+
+	// IP-literal upstreams pay zero DNS cost; domain upstreams resolve via IP-literal DoH :443
+	// ONLY when Fake-IP DNS is detected so TUN cannot poison upstream gateway resolution.
+	if net.ParseIP(host) == nil && (r.isFakeIPTarget(ctx, host, nil) || DetectFakeIPDNS(ctx)) {
+		resolver := r.directDNS
+		if resolver == nil {
+			resolver = DefaultDirectDNSResolver()
+		}
+		ips, err := resolver.ResolveHost(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("物理网卡直连解析上游域名失败: %w", err)
+		}
+		targetAddr = net.JoinHostPort(ips[0].String(), portStr)
+	}
+
+	if r.dialBypassFn != nil {
+		return r.dialBypassFn(ctx, targetAddr)
+	}
+	return DialPhysicalBypass(ctx, targetAddr)
+}
+
+func (r *RelayServer) dialCarrierViaProfile(ctx context.Context, u UpstreamConfig, prof ProxyProfile) (net.Conn, error) {
+	upstreamAddr := net.JoinHostPort(u.Host, strconv.Itoa(u.Port))
+	chainCtx := ctx
+	if !strings.EqualFold(strings.TrimSpace(u.DialMode), DialChain) {
+		var cancel context.CancelFunc
+		chainCtx, cancel = context.WithTimeout(ctx, 4500*time.Millisecond)
+		defer cancel()
+	}
+	conn, err := dialViaLocalProxyProfile(chainCtx, prof, upstreamAddr)
+	if err != nil {
+		if ctx.Err() == nil {
+			// Local proxy listener itself failed to accept/connect: clear discovery cache only
+			// (do NOT erase chainFailedAt backoff).
+			r.invalidateLocalDiscoveryOnly()
+		}
+		return nil, err
+	}
+	return conn, nil
+}
+
 // dialCarrier opens the TCP connection to node u's gateway: through the local
 // proxy on chainPort, or directly when chainPort is 0.
 func (r *RelayServer) dialCarrier(ctx context.Context, u UpstreamConfig, chainPort int) (net.Conn, error) {
@@ -935,19 +2304,60 @@ func (r *RelayServer) dialCarrier(ctx context.Context, u UpstreamConfig, chainPo
 
 	chainCtx := ctx
 	if !strings.EqualFold(strings.TrimSpace(u.DialMode), DialChain) {
-		// DialAuto: the local proxy itself has to take the tunnel promptly.
 		var cancel context.CancelFunc
 		chainCtx, cancel = context.WithTimeout(ctx, 4500*time.Millisecond)
 		defer cancel()
 	}
 	conn, err := dialViaLocalHTTPProxy(chainCtx, chainPort, upstreamAddr)
 	if err != nil {
-		if ctx.Err() == nil { // the proxy failed, not the caller giving up
-			r.ForgetLocalProxy()
+		if ctx.Err() == nil {
+			r.invalidateLocalDiscoveryOnly()
 		}
 		return nil, err
 	}
 	return conn, nil
+}
+
+func (r *RelayServer) invalidateLocalDiscoveryOnly() {
+	r.chainMu.Lock()
+	r.chainAt = time.Time{}
+	r.chainProfiles = nil
+	r.chainMu.Unlock()
+	if r.registry != nil {
+		r.registry.Invalidate()
+	}
+}
+
+func (r *RelayServer) discoverChainProfilesLocked(ctx context.Context, selfPort int) []ProxyProfile {
+	ttl := chainPortTTL
+	if r.chainPort <= 0 {
+		ttl = noChainPortTTL
+	}
+	if !r.chainAt.IsZero() && time.Since(r.chainAt) < ttl {
+		return slices.Clone(r.chainProfiles)
+	}
+
+	profiles := r.discoverLocalProfiles(ctx, selfPort)
+	usable := make([]ProxyProfile, 0, len(profiles))
+	for _, p := range profiles {
+		if p.IsUsable() {
+			usable = append(usable, p)
+		}
+	}
+	r.chainProfiles = slices.Clone(usable)
+	if len(usable) > 0 {
+		r.chainPort = usable[0].Port
+	} else {
+		r.chainPort = 0
+	}
+	r.chainAt = time.Now()
+	return usable
+}
+
+func (r *RelayServer) discoverChainProfiles(ctx context.Context, selfPort int) []ProxyProfile {
+	r.chainMu.Lock()
+	defer r.chainMu.Unlock()
+	return r.discoverChainProfilesLocked(ctx, selfPort)
 }
 
 // localChainPort returns the local proxy port to tunnel through, or 0 for
@@ -955,16 +2365,11 @@ func (r *RelayServer) dialCarrier(ctx context.Context, u UpstreamConfig, chainPo
 func (r *RelayServer) localChainPort(selfPort int) int {
 	r.chainMu.Lock()
 	defer r.chainMu.Unlock()
-	ttl := chainPortTTL
-	if r.chainPort <= 0 {
-		ttl = noChainPortTTL
+	profiles := r.discoverChainProfilesLocked(context.Background(), selfPort)
+	if len(profiles) > 0 {
+		return profiles[0].Port
 	}
-	if !r.chainAt.IsZero() && time.Since(r.chainAt) < ttl {
-		return r.chainPort
-	}
-	r.chainPort = DetectLocalProxyExcluding(selfPort, r.sysPortFn)
-	r.chainAt = time.Now()
-	return r.chainPort
+	return 0
 }
 
 // FoundLocalProxyPort is the local proxy port the last look for one found, 0
@@ -975,12 +2380,34 @@ func (r *RelayServer) FoundLocalProxyPort() int {
 	return r.chainPort
 }
 
-// ForgetLocalProxy makes the next connection look for the local proxy
-// again, as after a network change or a failed dial through it.
+// ForgetLocalProxy clears all cached local proxy discovery, chain backoff timers,
+// per-route protocol caches, failure counters, and physical interface caches so
+// the next connection starts fresh after a network change or proxy restart.
 func (r *RelayServer) ForgetLocalProxy() {
 	r.chainMu.Lock()
 	r.chainAt = time.Time{}
+	r.chainPort = 0
+	r.chainProfiles = nil
 	r.chainMu.Unlock()
+
+	r.mu.Lock()
+	r.chainFailedAt = time.Time{}
+	r.backupChainFailedAt = time.Time{}
+	r.chainFailCount = 0
+	r.backupChainFailCount = 0
+	r.chainDetectedProto = ""
+	r.backupChainDetectedProto = ""
+	r.primaryFailures = 0
+	r.routeStats = make(map[string]*routeHealthState)
+	r.localProxyBackoff = make(map[string]time.Time)
+	r.mu.Unlock()
+
+	if r.registry != nil {
+		r.registry.Invalidate()
+	} else {
+		InvalidateProxyProtocolCache()
+	}
+	InvalidatePhysicalInterfaceCache()
 }
 
 // DetectLocalProxyExcluding finds an open local proxy port (OS proxy or CommonProxyPorts) concurrently
@@ -989,11 +2416,23 @@ func DetectLocalProxyExcluding(excludePort int, sysPortFn func() int) int {
 	isExcluded := func(p int) bool {
 		return p <= 0 || p > 65535 || p == excludePort || IsGuardRelayPort(p)
 	}
-	var candidates []int
+	var sysEndpoints []LocalProxyEndpoint
 	if sysPortFn != nil {
 		if sp := sysPortFn(); !isExcluded(sp) {
-			candidates = append(candidates, sp)
+			sysEndpoints = append(sysEndpoints, LocalProxyEndpoint{Host: "127.0.0.1", Port: sp, Source: "system"})
 		}
+	}
+	reg := NewLocalProxyRegistry(excludePort)
+	profiles := reg.Discover(context.Background(), sysEndpoints, 0)
+	for _, p := range profiles {
+		if p.IsUsable() && p.IsLoopback() {
+			return p.Port
+		}
+	}
+	// Fallback to plain port check only when nothing answered protocol probes (preserves compatibility with bare TCP mocks).
+	var candidates []int
+	for _, ep := range sysEndpoints {
+		candidates = append(candidates, ep.Port)
 	}
 	for _, p := range CommonProxyPorts {
 		if !isExcluded(p) {
@@ -1006,9 +2445,46 @@ func DetectLocalProxyExcluding(excludePort int, sysPortFn func() int) int {
 	return 0
 }
 
-func dialViaLocalHTTPProxy(ctx context.Context, localPort int, targetAddr string) (net.Conn, error) {
+type httpProxyStatusError struct {
+	code int
+}
+
+func (e httpProxyStatusError) Error() string {
+	return fmt.Sprintf("代理握手返回状态码 %d", e.code)
+}
+
+func dialViaLocalProxyProfile(ctx context.Context, prof ProxyProfile, targetAddr string) (net.Conn, error) {
+	addr := prof.Addr()
 	d := net.Dialer{Timeout: 2500 * time.Millisecond}
-	conn, err := d.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", localPort))
+
+	proto := prof.Proto
+	if proto == ProtoUnknown {
+		probed := ProbeProxyEndpoint(ctx, prof.Host, prof.Port)
+		if probed.SelfLoop {
+			return nil, errors.New("检测到本地回环自环代理端口")
+		}
+		if probed.RequiresAuth {
+			return nil, fmt.Errorf("本地代理 %s 需要账号密码认证", addr)
+		}
+		proto = probed.Proto
+	}
+
+	// Pure SOCKS5 port (e.g. v2rayN :10808, Surge :6153): speak SOCKS5h directly on byte 0!
+	if proto == ProtoSOCKS5 {
+		sConn, err := d.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		sTun, err := handshakeSOCKS5(ctx, sConn, "", "", targetAddr)
+		if err != nil {
+			_ = sConn.Close()
+			return nil, err
+		}
+		return sTun, nil
+	}
+
+	// HTTP or Mixed port: speak HTTP CONNECT first.
+	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -1018,17 +2494,34 @@ func dialViaLocalHTTPProxy(ctx context.Context, localPort int, targetAddr string
 	}
 	_ = conn.Close()
 
-	// Fallback if the user's local proxy port (e.g. v2rayN 10808) speaks SOCKS5 only
-	sConn, sErr := d.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", localPort))
+	// Do NOT blindly retry SOCKS5 if the port is pure HTTP or returned an explicit HTTP proxy error (407/403/502/503).
+	if proto == ProtoHTTP || isProxyAuthError(err) || ctx.Err() != nil {
+		return nil, err
+	}
+	var stErr httpProxyStatusError
+	if errors.As(err, &stErr) && (stErr.code == http.StatusForbidden || stErr.code == http.StatusBadGateway || stErr.code == http.StatusServiceUnavailable) {
+		return nil, err
+	}
+
+	// Mixed or Unknown fallback to SOCKS5h.
+	sConn, sErr := d.DialContext(ctx, "tcp", addr)
 	if sErr != nil {
 		return nil, err
 	}
 	sTun, sErr := handshakeSOCKS5(ctx, sConn, "", "", targetAddr)
 	if sErr != nil {
 		_ = sConn.Close()
-		return nil, err
+		return nil, sErr
 	}
 	return sTun, nil
+}
+
+func dialViaLocalHTTPProxy(ctx context.Context, localPort int, targetAddr string) (net.Conn, error) {
+	prof := ProbeProxyEndpoint(ctx, "127.0.0.1", localPort)
+	if prof.Proto == ProtoUnknown {
+		prof = ProxyProfile{Host: "127.0.0.1", Port: localPort, Proto: ProtoUnknown}
+	}
+	return dialViaLocalProxyProfile(ctx, prof, targetAddr)
 }
 
 func handshakeHTTPConnect(ctx context.Context, conn net.Conn, user, pass, targetAddr string) (net.Conn, error) {
@@ -1036,6 +2529,8 @@ func handshakeHTTPConnect(ctx context.Context, conn net.Conn, user, pass, target
 		_ = conn.SetDeadline(dl)
 		defer func() { _ = conn.SetDeadline(time.Time{}) }()
 	}
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
 
 	var hdr strings.Builder
 	fmt.Fprintf(&hdr, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: keep-alive\r\n", targetAddr, targetAddr)
@@ -1061,7 +2556,7 @@ func handshakeHTTPConnect(ctx context.Context, conn net.Conn, user, pass, target
 		return nil, errHTTPProxyAuth
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("代理握手返回状态码 %d", resp.StatusCode)
+		return nil, httpProxyStatusError{code: resp.StatusCode}
 	}
 	if br.Buffered() > 0 {
 		return &bufferedConn{Conn: conn, r: br}, nil
@@ -1074,6 +2569,8 @@ func handshakeSOCKS5(ctx context.Context, conn net.Conn, user, pass, targetAddr 
 		_ = conn.SetDeadline(dl)
 		defer func() { _ = conn.SetDeadline(time.Time{}) }()
 	}
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
 
 	hasAuth := user != "" || pass != ""
 	var greet []byte
@@ -1098,6 +2595,9 @@ func handshakeSOCKS5(ctx context.Context, conn net.Conn, user, pass, targetAddr 
 	case 0x00:
 		// No authentication required
 	case 0x02:
+		if !hasAuth {
+			return nil, errSOCKS5ProxyAuth
+		}
 		if len(user) > 255 || len(pass) > 255 {
 			return nil, fmt.Errorf("SOCKS5 账号或密码长度超出限制")
 		}

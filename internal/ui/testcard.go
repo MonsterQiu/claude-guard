@@ -12,7 +12,7 @@ import (
 // testResultCard shows what testing a node found: where it exits, its latency,
 // purity and route when it works; in plain words what went wrong and what to do
 // when it does not.
-func testResultCard(c *ui.Context, p palette, r core.UpstreamTestResult) {
+func testResultCard(c *ui.Context, p palette, r core.UpstreamTestResult, proxyAppName string) {
 	tn := toneGood
 	switch {
 	case !r.OK:
@@ -37,7 +37,10 @@ func testResultCard(c *ui.Context, p palette, r core.UpstreamTestResult) {
 			ui.Column(c).Gap(2).Grow(1).Shrink(1).Children(func() {
 				title := "连通正常"
 				if !r.OK {
-					title = r.Problem
+					title = strings.TrimSpace(r.Problem)
+					if title == "" {
+						title = "节点不可用"
+					}
 				}
 				ui.Text(c, title).FontSize(textBody).FontWeight(bold).TextColor(p.label).SingleLine()
 				where := strings.TrimSpace(r.Exit.CountryName)
@@ -87,7 +90,14 @@ func testResultCard(c *ui.Context, p palette, r core.UpstreamTestResult) {
 				}
 			}
 			metric(c, p, "纯净度", purity, col, tip)
-			metric(c, p, "线路", r.RouteText(), p.label, "")
+			routeVal, routeTip := r.RouteText(), ""
+			if r.ChainPort > 0 {
+				if app := strings.TrimSpace(proxyAppName); app != "" {
+					routeVal = "借道 " + app
+					routeTip = fmt.Sprintf("借道 %s (:%d)", app, r.ChainPort)
+				}
+			}
+			metric(c, p, "线路", routeVal, p.label, routeTip)
 		})
 
 		if r.OK && r.Problem != "" {
@@ -104,10 +114,14 @@ func testResultCard(c *ui.Context, p palette, r core.UpstreamTestResult) {
 }
 
 func failureBody(c *ui.Context, p palette, r core.UpstreamTestResult, text ui.Color) {
+	problem := strings.TrimSpace(r.Problem)
+	if problem == "" {
+		problem = "节点连接失败"
+	}
 	ui.Row(c).Gap(10).AlignItems(ui.Start).Children(func() {
 		ui.Icon(c, WarnSVG).FontSize(18).TextColor(text).Shrink(0).Margin(1, 0, 0, 0)
 		ui.Column(c).Gap(4).Grow(1).Shrink(1).Children(func() {
-			ui.Text(c, r.Problem).FontSize(textBody).FontWeight(bold).TextColor(p.label).MaxLines(2)
+			ui.Text(c, problem).FontSize(textBody).FontWeight(bold).TextColor(p.label).MaxLines(2)
 			if r.Fix != "" {
 				ui.Text(c, r.Fix).FontSize(13).LineHeight(1.45).TextColor(p.secondary).MaxLines(3)
 			}

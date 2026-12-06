@@ -150,6 +150,38 @@ func ShouldSwitchStickyPrimary(current PoolCandidateResult, challenger PoolCandi
 	return challenger.CompositeScore-current.CompositeScore >= StickySwitchDeltaThreshold
 }
 
+// PoolEvalOption configures optional runtime hooks for EvaluateUpstreamPoolWithOptions.
+type PoolEvalOption func(*poolEvalOptions)
+
+type poolEvalOptions struct {
+	tunActiveFn    func() bool
+	sysEndpointsFn func() []LocalProxyEndpoint
+	customPortFn   func() int
+}
+
+// WithPoolTunActiveFunc propagates OS TUN detection to the temporary relays used during pool evaluation
+// so direct probes under Shadowrocket/Clash real-IP TUN negotiate SOCKS5 first instead of getting HTTP-sniffed.
+func WithPoolTunActiveFunc(fn func() bool) PoolEvalOption {
+	return func(o *poolEvalOptions) {
+		o.tunActiveFn = fn
+	}
+}
+
+// WithPoolSysEndpointsFunc propagates rich system proxy endpoints (including non-loopback hosts and SOCKS ports)
+// into the temporary relays used during pool evaluation.
+func WithPoolSysEndpointsFunc(fn func() []LocalProxyEndpoint) PoolEvalOption {
+	return func(o *poolEvalOptions) {
+		o.sysEndpointsFn = fn
+	}
+}
+
+// WithPoolCustomPortFunc propagates the user's configured CustomPort into pool evaluation relays.
+func WithPoolCustomPortFunc(fn func() int) PoolEvalOption {
+	return func(o *poolEvalOptions) {
+		o.customPortFn = fn
+	}
+}
+
 // EvaluateUpstreamPool probes all candidates via bounded-concurrency temporary local RelayServers,
 // scores purity and latency, applies sticky primary hysteresis when current matches a pool candidate,
 // and selects PrimaryIndex plus a same-country-preferred BackupIndex.
@@ -159,6 +191,36 @@ func EvaluateUpstreamPool(
 	current *UpstreamConfig,
 	sysProxyPortFn func() int,
 ) (PoolSelection, error) {
+	return EvaluateUpstreamPoolWithOptions(ctx, candidates, current, sysProxyPortFn)
+}
+
+// EvaluateUpstreamPoolWithTun is a convenience wrapper around EvaluateUpstreamPoolWithOptions
+// that propagates tunActiveFn to every temporary candidate probe RelayServer.
+func EvaluateUpstreamPoolWithTun(
+	ctx context.Context,
+	candidates []UpstreamConfig,
+	current *UpstreamConfig,
+	sysProxyPortFn func() int,
+	tunActiveFn func() bool,
+) (PoolSelection, error) {
+	return EvaluateUpstreamPoolWithOptions(ctx, candidates, current, sysProxyPortFn, WithPoolTunActiveFunc(tunActiveFn))
+}
+
+// EvaluateUpstreamPoolWithOptions probes all candidates with additional optional runtime hooks
+// (such as TUN state and multi-endpoint system proxy discovery).
+func EvaluateUpstreamPoolWithOptions(
+	ctx context.Context,
+	candidates []UpstreamConfig,
+	current *UpstreamConfig,
+	sysProxyPortFn func() int,
+	opts ...PoolEvalOption,
+) (PoolSelection, error) {
+	var evalOpts poolEvalOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&evalOpts)
+		}
+	}
 	if len(candidates) == 0 {
 		return PoolSelection{
 			PrimaryIndex: -1,
@@ -201,7 +263,7 @@ func EvaluateUpstreamPool(
 				}
 				return
 			}
-			rawResults[idx] = probeSinglePoolCandidate(ctx, idx, cand, sysProxyPortFn)
+			rawResults[idx] = probeSinglePoolCandidate(ctx, idx, cand, sysProxyPortFn, evalOpts)
 		}(i, candidates[i])
 	}
 	wg.Wait()
@@ -363,6 +425,7 @@ func probeSinglePoolCandidate(
 	index int,
 	candidate UpstreamConfig,
 	sysProxyPortFn func() int,
+	evalOpts poolEvalOptions,
 ) PoolCandidateResult {
 	u := normalizePoolCandidate(candidate)
 	label := poolCandidateLabel(u, index)
@@ -395,7 +458,17 @@ func probeSinglePoolCandidate(
 		}
 	}
 
-	srv := NewRelayServer(u, sysProxyPortFn, WithTrafficMeter(newEphemeralProbeMeter()))
+	relayOpts := []RelayOption{WithTrafficMeter(newEphemeralProbeMeter())}
+	if evalOpts.tunActiveFn != nil {
+		relayOpts = append(relayOpts, WithTunActiveFunc(evalOpts.tunActiveFn))
+	}
+	if evalOpts.sysEndpointsFn != nil {
+		relayOpts = append(relayOpts, WithSysEndpointsFunc(evalOpts.sysEndpointsFn))
+	}
+	if evalOpts.customPortFn != nil {
+		relayOpts = append(relayOpts, WithCustomPortFunc(evalOpts.customPortFn))
+	}
+	srv := NewRelayServer(u, sysProxyPortFn, relayOpts...)
 	port, err := srv.Start()
 	if err != nil {
 		return PoolCandidateResult{

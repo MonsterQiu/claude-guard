@@ -39,6 +39,8 @@ type sealedUpstreamPayload struct {
 	Port     int    `json:"pt"`
 	Username string `json:"u,omitempty"`
 	Password string `json:"pw,omitempty"`
+	SNI      string `json:"sni,omitempty"`
+	SPKIPin  string `json:"spki,omitempty"`
 	Label    string `json:"l,omitempty"`
 	DialMode string `json:"d,omitempty"`
 }
@@ -289,6 +291,8 @@ func SealUpstreamSecret(u UpstreamConfig) (string, error) {
 		Port:     u.Port,
 		Username: u.Username,
 		Password: u.Password,
+		SNI:      strings.TrimSpace(u.SNI),
+		SPKIPin:  strings.TrimSpace(u.SPKIPin),
 		Label:    strings.TrimSpace(u.Label),
 		DialMode: strings.TrimSpace(u.DialMode),
 	}
@@ -336,6 +340,8 @@ func UnsealUpstreamSecret(sealed string) (UpstreamConfig, error) {
 		Port:         payload.Port,
 		Username:     payload.Username,
 		Password:     payload.Password,
+		SNI:          strings.TrimSpace(payload.SNI),
+		SPKIPin:      strings.TrimSpace(payload.SPKIPin),
 		Label:        strings.TrimSpace(payload.Label),
 		DialMode:     dial,
 		Bundled:      true,
@@ -359,6 +365,8 @@ func SealBundledUpstream(u UpstreamConfig) (UpstreamConfig, error) {
 	u.Port = 0
 	u.Username = ""
 	u.Password = ""
+	u.SNI = ""
+	u.SPKIPin = ""
 	return u, nil
 }
 
@@ -397,6 +405,8 @@ func sealUpstreamForDisk(u *UpstreamConfig) error {
 		u.Port = 0
 		u.Username = ""
 		u.Password = ""
+		u.SNI = ""
+		u.SPKIPin = ""
 	}
 	return nil
 }
@@ -417,6 +427,12 @@ func unsealUpstreamInPlace(u *UpstreamConfig) {
 	}
 	if pr := strings.TrimSpace(u.Protocol); pr != "" && pr != UpstreamProtoAuto {
 		restored.Protocol = pr
+	}
+	if sni := strings.TrimSpace(u.SNI); sni != "" {
+		restored.SNI = sni
+	}
+	if pin := strings.TrimSpace(u.SPKIPin); pin != "" {
+		restored.SPKIPin = pin
 	}
 	*u = restored
 }

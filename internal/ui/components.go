@@ -186,6 +186,29 @@ func segmented(c *ui.Context, p palette, selected *int, label string, labels ...
 	return track.Changed()
 }
 
+// segmentedCompact is segmented without the wide per-item minimum, for 5+ short choices inside modals.
+func segmentedCompact(c *ui.Context, p palette, selected *int, label string, labels ...string) bool {
+	parts := ui.SegmentedBase(c, selected, len(labels))
+	track := parts.Track.Label(label).Padding(2).Gap(2).Radius(8).Background(p.fill)
+	track.Children(func() {
+		for i, text := range labels {
+			s := parts.Segment(i).Padding(5, 9).Radius(6).Justify(ui.Center).Cursor(ui.CursorPointer)
+			weight, col := 400, p.secondary
+			if i == *selected {
+				weight, col = medium, p.label
+				s.Background(p.segSelected).Shadow(0, 1, 3, 0, ui.RGBA(0, 0, 0, 0.12))
+			} else if s.Hovered() {
+				s.Background(p.hover)
+			}
+			s.Transition(ui.ElementTransition{Colors: true, Shadows: true, Duration: 160 * time.Millisecond})
+			s.Children(func() {
+				ui.Text(c, text).FontSize(textSmall).FontWeight(weight).TextColor(col).SingleLine()
+			})
+		}
+	})
+	return track.Changed()
+}
+
 // buttonKind selects the look of a button.
 type buttonKind int
 

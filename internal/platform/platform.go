@@ -3,9 +3,13 @@ package platform
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +20,9 @@ import (
 // Adapter abstracts OS-specific anti-leak enforcement across macOS and Windows.
 type Adapter interface {
 	DetectSystemProxyPort() int
+	DetectSystemProxies() []OSProxyCandidate
+	DetectLocalProxyAppName(port int) string
+	IsKernelWFPActive() bool
 	DetectTunInterface() (iface string, active bool)
 	KernelLockMode() string
 	FindRealClaudeCLI(shimDir string) string
@@ -53,10 +60,28 @@ type Adapter interface {
 var cliProbeExitFn = core.ProbeExitViaProxy
 
 const (
+	WatchdogHealthy  = "healthy"
+	WatchdogSettling = "settling"
+	WatchdogDegraded = "degraded"
+	WatchdogFrozen   = "frozen"
+)
+
+const (
+	localGatewayRelayKey          = "local-gateway"
+	claudeSplitTraceURL           = "https://claude.ai/cdn-cgi/trace"
+	claudeSplitUnverifiedWarning  = "未能核验 claude.ai 独立分流（边缘受限或超时）"
+	claudeTraceCacheTTL           = 5 * time.Minute
+	sysProxyCacheTTL              = 2 * time.Second
 	watchdogFreezeStrikeThreshold = 3
 	goodExitSmoothWindow          = 90 * time.Second
 	watchdogNormalProbeInterval   = 30 * time.Second
+	watchdogUpstreamQuietInterval = 120 * time.Second
+	watchdogDegradedProbeInterval = 5 * time.Second
 	watchdogThawProbeInterval     = 10 * time.Second
+	watchdogNetEventDebounce      = 1500 * time.Millisecond
+	watchdogSettlingWindow        = 6 * time.Second
+	watchdogUpstreamRxQuietWindow = 30 * time.Second
+	watchdogUpstreamRxSoftWindow  = 15 * time.Second
 )
 
 func watchdogCountryProbeTimeout(port int) time.Duration {
@@ -91,6 +116,50 @@ func watchdogProbeDue(currentlyFrozen, full bool, lastProbe, now time.Time) bool
 	return now.Sub(lastProbe) >= interval
 }
 
+func watchdogProbeInterval(cfg core.Config, state string, health core.RelayHealthSnapshot, routeGenUnchanged bool, now time.Time) time.Duration {
+	switch state {
+	case WatchdogFrozen:
+		return watchdogThawProbeInterval
+	case WatchdogDegraded:
+		return watchdogDegradedProbeInterval
+	}
+	// STRICT RED LINE: Only ChannelUpstream may relax steady country checks based on active traffic.
+	// ChannelLocal must ALWAYS keep the 30s lightweight country check to catch mid-session region switches.
+	if cfg.ChannelMode == core.ChannelUpstream &&
+		routeGenUnchanged &&
+		!health.LastUpstreamRxAt.IsZero() &&
+		now.Sub(health.LastUpstreamRxAt) < watchdogUpstreamRxQuietWindow {
+		return watchdogUpstreamQuietInterval
+	}
+	return watchdogNormalProbeInterval
+}
+
+func watchdogProbeDueForState(
+	cfg core.Config,
+	state string,
+	full bool,
+	health core.RelayHealthSnapshot,
+	routeGenUnchanged bool,
+	lastProbe, now time.Time,
+) bool {
+	if full || lastProbe.IsZero() {
+		return true
+	}
+	interval := watchdogProbeInterval(cfg, state, health, routeGenUnchanged, now)
+	return now.Sub(lastProbe) >= interval
+}
+
+func shouldSuppressUpstreamProbeTimeout(cfg core.Config, health core.RelayHealthSnapshot, now time.Time) bool {
+	// STRICT RED LINE: Never suppress probe failures in ChannelLocal.
+	if cfg.ChannelMode != core.ChannelUpstream {
+		return false
+	}
+	if health.ConsecDialFails != 0 || health.LastUpstreamRxAt.IsZero() {
+		return false
+	}
+	return now.Sub(health.LastUpstreamRxAt) < watchdogUpstreamRxSoftWindow
+}
+
 // NotifyFunc delivers OS desktop notifications when emergency freeze/resume or bare-launch takeover triggers.
 type NotifyFunc func(title, body string)
 
@@ -122,7 +191,16 @@ type desktopLaunchMeta struct {
 	LocaleAlign bool
 }
 
-// Controller coordinates config persistence, built-in upstream relay, low-cost watchdog protection, and UI snapshots.
+type detectedLocalProxy struct {
+	Host         string
+	Port         int
+	Proto        core.ProxyProtocol
+	Open         bool
+	RequiresAuth bool
+	Source       string
+}
+
+// Controller coordinates config persistence, unified local guard gateway, 4-state watchdog protection, and UI snapshots.
 type Controller struct {
 	mu                sync.RWMutex
 	adapter           Adapter
@@ -131,8 +209,14 @@ type Controller struct {
 	onUpdate          func(core.StatusSnapshot)
 	relay             *core.RelayServer
 	profileRelays     map[string]*core.RelayServer
+	localRegistry     *core.LocalProxyRegistry
 	frozen            bool
 	freezeReason      string
+	watchdogState     string
+	degradedReason    string
+	settlingUntil     time.Time
+	watchdogSoftWarn  string
+	watchdogRefreshCh chan struct{}
 	wfpLocked         bool
 	watchdogRun       bool
 	cancelWatch       context.CancelFunc
@@ -148,13 +232,23 @@ type Controller struct {
 	cfg               core.ConfigCache
 	savedRelay        core.RelayState // what relay.json holds, so unchanged state is not rewritten
 
-	lastGoodExit    core.ExitInfo
-	lastGoodExitAt  time.Time
-	lastGoodExitKey string
+	sysProxiesMu     sync.Mutex
+	sysProxiesCached []OSProxyCandidate
+	sysProxiesAt     time.Time
+
+	lastGoodExit          core.ExitInfo
+	lastGoodExitAt        time.Time
+	lastGoodExitKey       string
+	lastGoodRouteVerified bool
+
+	lastClaudeTrace    core.DomainTraceResult
+	lastClaudeTraceAt  time.Time
+	lastClaudeTraceKey string
 
 	nowFn          func() time.Time
 	probeExitFn    func(context.Context, int) core.ExitInfo
 	countryProbeFn func(context.Context, int) core.ExitInfo
+	domainTraceFn  func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult
 }
 
 func (c *Controller) now() time.Time {
@@ -164,9 +258,110 @@ func (c *Controller) now() time.Time {
 	return time.Now()
 }
 
+func serveBypassProbeProxy(r *core.RelayServer) (port int, cleanup func(), err error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, nil, err
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 10 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.Method != http.MethodConnect {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			target := req.Host
+			if !strings.Contains(target, ":") {
+				target = net.JoinHostPort(target, "443")
+			}
+			dialCtx, cancel := context.WithTimeout(req.Context(), 10*time.Second)
+			upConn, dialErr := r.DialUpstream(dialCtx, "tcp", target)
+			cancel()
+			if dialErr != nil {
+				if strings.Contains(dialErr.Error(), "账号或密码") || strings.Contains(dialErr.Error(), "407") {
+					w.Header().Set("X-Furci-Auth-Error", "1")
+					http.Error(w, dialErr.Error(), http.StatusProxyAuthRequired)
+					return
+				}
+				http.Error(w, dialErr.Error(), http.StatusBadGateway)
+				return
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				_ = upConn.Close()
+				http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+				return
+			}
+			clientConn, clientBuf, err := hj.Hijack()
+			if err != nil {
+				_ = upConn.Close()
+				return
+			}
+			if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+				_ = clientConn.Close()
+				_ = upConn.Close()
+				return
+			}
+			if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
+				buf := make([]byte, clientBuf.Reader.Buffered())
+				if n, _ := clientBuf.Read(buf); n > 0 {
+					_, _ = upConn.Write(buf[:n])
+				}
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			copyOne := func(dst, src net.Conn) {
+				defer wg.Done()
+				_, _ = io.Copy(dst, src)
+				if tc, ok := dst.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+			}
+			go copyOne(upConn, clientConn)
+			go copyOne(clientConn, upConn)
+			wg.Wait()
+			_ = clientConn.Close()
+			_ = upConn.Close()
+		}),
+	}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	cleanup = func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		_ = srv.Shutdown(shutCtx)
+		cancel()
+		_ = ln.Close()
+	}
+	return ln.Addr().(*net.TCPAddr).Port, cleanup, nil
+}
+
+func (c *Controller) softBlockedRelayForPort(port int) *core.RelayServer {
+	c.mu.RLock()
+	r := c.relay
+	c.mu.RUnlock()
+	if r == nil || r.Port() != port {
+		return nil
+	}
+	if blocked, _ := r.IsSoftBlocked(); blocked {
+		return r
+	}
+	return nil
+}
+
 func (c *Controller) probeExit(ctx context.Context, port int) core.ExitInfo {
 	if c.probeExitFn != nil {
 		return c.probeExitFn(ctx, port)
+	}
+	if r := c.softBlockedRelayForPort(port); r != nil {
+		if bypassPort, cleanup, err := serveBypassProbeProxy(r); err == nil {
+			defer cleanup()
+			info := core.ProbeExitViaProxy(ctx, bypassPort)
+			if info.Protocol == "" {
+				info.Protocol = core.ProtoHTTP
+			}
+			return info
+		}
 	}
 	return core.ProbeExitViaProxy(ctx, port)
 }
@@ -175,7 +370,38 @@ func (c *Controller) probeCountry(ctx context.Context, port int) core.ExitInfo {
 	if c.countryProbeFn != nil {
 		return c.countryProbeFn(ctx, port)
 	}
+	if r := c.softBlockedRelayForPort(port); r != nil {
+		if bypassPort, cleanup, err := serveBypassProbeProxy(r); err == nil {
+			defer cleanup()
+			info := core.ProbeExitCountryViaProxy(ctx, bypassPort)
+			if info.Protocol == "" {
+				info.Protocol = core.ProtoHTTP
+			}
+			return info
+		}
+	}
 	return core.ProbeExitCountryViaProxy(ctx, port)
+}
+
+func (c *Controller) probeDomainTrace(ctx context.Context, port int, proto core.ProxyProtocol, traceURL string) core.DomainTraceResult {
+	if c.domainTraceFn != nil {
+		return c.domainTraceFn(ctx, port, proto, traceURL)
+	}
+	if r := c.softBlockedRelayForPort(port); r != nil {
+		if bypassPort, cleanup, err := serveBypassProbeProxy(r); err == nil {
+			defer cleanup()
+			return core.ProbeDomainExitTraceDetailed(ctx, bypassPort, core.ProtoHTTP, traceURL)
+		}
+	}
+	return core.ProbeDomainExitTraceDetailed(ctx, port, proto, traceURL)
+}
+
+func (c *Controller) clearClaudeTraceCache() {
+	c.mu.Lock()
+	c.lastClaudeTrace = core.DomainTraceResult{}
+	c.lastClaudeTraceAt = time.Time{}
+	c.lastClaudeTraceKey = ""
+	c.mu.Unlock()
 }
 
 func goodExitCacheKey(cfg core.Config, proxyPort int) string {
@@ -195,6 +421,7 @@ func NewController(selfExe string, notify NotifyFunc) *Controller {
 		selfExe:       selfExe,
 		notify:        notify,
 		profileRelays: make(map[string]*core.RelayServer),
+		localRegistry: core.NewLocalProxyRegistry(0),
 	}
 }
 
@@ -204,7 +431,7 @@ func (c *Controller) SetOnUpdate(fn func(core.StatusSnapshot)) {
 	c.mu.Unlock()
 }
 
-// Init imports any bundled preset.json / trailer once, restores relay + shims + IDE wrapper, and syncs status.
+// Init imports any bundled preset.json / trailer once, restores unified gateway + shims + IDE wrapper, and syncs status.
 func (c *Controller) Init(ctx context.Context) core.StatusSnapshot {
 	c.noteStartedVersion()
 	if applied, preset := core.ApplyPresetIfNeeded(c.selfExe); applied {
@@ -218,6 +445,10 @@ func (c *Controller) Init(ctx context.Context) core.StatusSnapshot {
 	}
 	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
 		_, _ = c.ensureRelayRunning(cfg)
+	} else if cfg.ChannelMode == core.ChannelLocal {
+		if cfg.Enabled || c.detectLocalProxy(cfg, true).Open {
+			_, _ = c.ensureRelayRunning(cfg)
+		}
 	}
 	if cfg.Enabled {
 		_ = c.adapter.InstallCLIShim(c.selfExe)
@@ -239,27 +470,289 @@ func (c *Controller) isTunActive() bool {
 	return active
 }
 
-func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
-	u := cfg.Upstream
-	if !u.IsValid() {
-		return 0, fmt.Errorf("未配置有效的专属静态 IP")
+func (c *Controller) detectSystemProxies(force bool) []OSProxyCandidate {
+	if c.adapter == nil {
+		return nil
+	}
+	now := c.now()
+	c.sysProxiesMu.Lock()
+	if !force && !c.sysProxiesAt.IsZero() && now.Sub(c.sysProxiesAt) < sysProxyCacheTTL {
+		out := slices.Clone(c.sysProxiesCached)
+		c.sysProxiesMu.Unlock()
+		return out
+	}
+	c.sysProxiesMu.Unlock()
+
+	cands := c.adapter.DetectSystemProxies()
+
+	c.sysProxiesMu.Lock()
+	c.sysProxiesCached = slices.Clone(cands)
+	c.sysProxiesAt = now
+	c.sysProxiesMu.Unlock()
+	return cands
+}
+
+func osCandidatesToCoreEndpoints(cands []OSProxyCandidate) []core.LocalProxyEndpoint {
+	if len(cands) == 0 {
+		return nil
+	}
+	out := make([]core.LocalProxyEndpoint, 0, len(cands))
+	for _, cand := range cands {
+		if cand.Port <= 0 || cand.Port > 65535 {
+			continue
+		}
+		host := strings.TrimSpace(cand.Host)
+		if host == "" {
+			host = "127.0.0.1"
+		}
+		var proto core.ProxyProtocol
+		switch strings.ToLower(strings.TrimSpace(cand.Scheme)) {
+		case "socks5", "socks5h", "socks":
+			proto = core.ProtoSOCKS5
+		case "http", "https":
+			proto = core.ProtoHTTP
+		}
+		out = append(out, core.LocalProxyEndpoint{
+			Host:   host,
+			Port:   cand.Port,
+			Proto:  proto,
+			Source: "system",
+		})
+	}
+	return out
+}
+
+func (c *Controller) systemProxyEndpoints() []core.LocalProxyEndpoint {
+	return osCandidatesToCoreEndpoints(c.detectSystemProxies(false))
+}
+
+func (c *Controller) localCustomPort() int {
+	cfg := c.cfg.Get()
+	if !cfg.AutoPort && cfg.CustomPort > 0 && cfg.CustomPort <= 65535 && !core.IsGuardRelayPort(cfg.CustomPort) {
+		return cfg.CustomPort
+	}
+	return 0
+}
+
+func (c *Controller) gatewaySysEndpoints() []core.LocalProxyEndpoint {
+	cfg := c.cfg.Get()
+	sys := c.systemProxyEndpoints()
+	if cfg.ChannelMode == core.ChannelLocal && !cfg.AutoPort && cfg.CustomPort > 0 && !core.IsGuardRelayPort(cfg.CustomPort) {
+		pinned := core.LocalProxyEndpoint{
+			Host:   "127.0.0.1",
+			Port:   cfg.CustomPort,
+			Source: "system",
+		}
+		return append([]core.LocalProxyEndpoint{pinned}, sys...)
+	}
+	return sys
+}
+
+func (c *Controller) getLocalRegistry() *core.LocalProxyRegistry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	exclude := 0
+	if c.relay != nil {
+		exclude = c.relay.Port()
+	}
+	if c.localRegistry == nil {
+		c.localRegistry = core.NewLocalProxyRegistry(exclude)
+	} else if exclude > 0 {
+		c.localRegistry.SetExcludePort(exclude)
+	}
+	return c.localRegistry
+}
+
+func (c *Controller) invalidateLocalDiscoveryCaches() {
+	c.sysProxiesMu.Lock()
+	c.sysProxiesAt = time.Time{}
+	c.sysProxiesCached = nil
+	c.sysProxiesMu.Unlock()
+
+	c.mu.RLock()
+	reg := c.localRegistry
+	c.mu.RUnlock()
+	if reg != nil {
+		reg.Invalidate()
+	}
+}
+
+func isEndpointTCPReachable(host string, port int, timeout time.Duration) bool {
+	if port <= 0 || port > 65535 {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" || isLoopbackProxyHost(host) {
+		return core.IsLocalPortOpen(port, timeout)
+	}
+	if timeout <= 0 {
+		timeout = 300 * time.Millisecond
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), timeout)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func (c *Controller) detectLocalProxy(cfg core.Config, forceRefresh bool) detectedLocalProxy {
+	if !cfg.AutoPort && cfg.CustomPort > 0 && !core.IsGuardRelayPort(cfg.CustomPort) {
+		open := core.IsLocalPortOpen(cfg.CustomPort, 300*time.Millisecond)
+		return detectedLocalProxy{
+			Host:   "127.0.0.1",
+			Port:   cfg.CustomPort,
+			Open:   open,
+			Source: "custom",
+		}
 	}
 
-	c.mu.Lock()
-	if c.relay != nil && c.relay.Port() > 0 {
-		c.relay.UpdateUpstream(u)
-		c.relay.SetBackupUpstream(cfg.BackupUpstream)
-		c.relay.SetAllowClaudeOnly(cfg.AllowClaudeOnly)
-		port := c.relay.Port()
+	reg := c.getLocalRegistry()
+	if forceRefresh {
+		reg.Invalidate()
+	}
+	sysEndpoints := osCandidatesToCoreEndpoints(c.detectSystemProxies(forceRefresh))
+	profiles := reg.Discover(context.Background(), sysEndpoints, 0)
+
+	var authProfile *core.ProxyProfile
+	for i := range profiles {
+		p := profiles[i]
+		if p.IsUsable() {
+			return detectedLocalProxy{
+				Host:   p.Host,
+				Port:   p.Port,
+				Proto:  p.Proto,
+				Open:   true,
+				Source: p.Source,
+			}
+		}
+		if p.RequiresAuth && !p.SelfLoop && authProfile == nil {
+			cp := p
+			authProfile = &cp
+		}
+	}
+
+	if authProfile != nil {
+		return detectedLocalProxy{
+			Host:         authProfile.Host,
+			Port:         authProfile.Port,
+			Proto:        authProfile.Proto,
+			Open:         false,
+			RequiresAuth: true,
+			Source:       authProfile.Source,
+		}
+	}
+
+	fallbackPort := cfg.CustomPort
+	if fallbackPort <= 0 || core.IsGuardRelayPort(fallbackPort) {
+		fallbackPort = 7890
+	}
+	return detectedLocalProxy{
+		Host: "127.0.0.1",
+		Port: fallbackPort,
+		Open: false,
+	}
+}
+
+func (c *Controller) expectedRelayKey(cfg core.Config) string {
+	if cfg.ChannelMode == core.ChannelUpstream {
+		return cfg.Upstream.Key()
+	}
+	return localGatewayRelayKey
+}
+
+func (c *Controller) hasExternalLiveRelay(cfg core.Config) (int, bool) {
+	c.mu.RLock()
+	hasInProc := c.relay != nil && c.relay.Port() > 0
+	c.mu.RUnlock()
+	if hasInProc {
+		return 0, false
+	}
+	st, ok := core.LoadRelayState()
+	if !ok || st.PID == os.Getpid() || st.Port <= 0 {
+		return 0, false
+	}
+	wantKey := c.expectedRelayKey(cfg)
+	if wantKey == "" || st.UpstreamKey != wantKey {
+		return 0, false
+	}
+	if !core.IsLocalPortOpen(st.Port, 180*time.Millisecond) {
+		return 0, false
+	}
+	return st.Port, true
+}
+
+func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
+	if cfg.ChannelMode == core.ChannelUpstream {
+		u := cfg.Upstream
+		if !u.IsValid() {
+			return 0, fmt.Errorf("未配置有效的专属静态 IP")
+		}
+
+		c.mu.Lock()
+		if c.relay != nil && c.relay.Port() > 0 {
+			prevMode := c.relay.BackendMode()
+			c.relay.SetBackendMode(core.BackendUpstream)
+			c.relay.UpdateUpstream(u)
+			c.relay.SetBackupUpstream(cfg.BackupUpstream)
+			c.relay.SetAllowClaudeOnly(cfg.AllowClaudeOnly)
+			c.relay.SetSysEndpointsFunc(c.gatewaySysEndpoints)
+			c.relay.SetCustomPortFunc(c.localCustomPort)
+			if prevMode != core.BackendUpstream {
+				c.relay.SetSoftBlocked(false, "")
+			}
+			port := c.relay.Port()
+			c.mu.Unlock()
+			c.saveRelayState(port, u.Key())
+			return port, nil
+		}
+		r := core.NewRelayServer(
+			u,
+			c.adapter.DetectSystemProxyPort,
+			core.WithBackendMode(core.BackendUpstream),
+			core.WithAllowClaudeOnly(cfg.AllowClaudeOnly),
+			core.WithBackupUpstream(cfg.BackupUpstream),
+			core.WithTrafficMeter(core.DefaultTrafficMeter()),
+			core.WithTunActiveFunc(c.isTunActive),
+			core.WithSysEndpointsFunc(c.gatewaySysEndpoints),
+			core.WithCustomPortFunc(c.localCustomPort),
+		)
+		port, err := r.Start()
+		if err != nil {
+			c.mu.Unlock()
+			return 0, err
+		}
+		c.relay = r
+		if c.localRegistry != nil {
+			c.localRegistry.SetExcludePort(port)
+		}
 		c.mu.Unlock()
-		c.saveRelayState(port, u)
+
+		c.saveRelayState(port, u.Key())
 		return port, nil
 	}
-	r := core.NewRelayServer(
-		u,
-		c.adapter.DetectSystemProxyPort,
-		core.WithAllowClaudeOnly(cfg.AllowClaudeOnly),
-		core.WithBackupUpstream(cfg.BackupUpstream),
+
+	// ChannelLocal: unified local guard gateway on 127.0.0.1:17890 in BackendLocalAuto mode.
+	// AllowClaudeOnly is strictly false so WebFetch, git/npm, and third-party MCP keep working.
+	c.mu.Lock()
+	if c.relay != nil && c.relay.Port() > 0 {
+		prevMode := c.relay.BackendMode()
+		c.relay.SetBackendMode(core.BackendLocalAuto)
+		c.relay.SetAllowClaudeOnly(false)
+		c.relay.SetSysEndpointsFunc(c.gatewaySysEndpoints)
+		c.relay.SetCustomPortFunc(c.localCustomPort)
+		if prevMode != core.BackendLocalAuto {
+			c.relay.SetSoftBlocked(false, "")
+			c.relay.ForgetLocalProxy()
+		}
+		port := c.relay.Port()
+		c.mu.Unlock()
+		c.saveRelayState(port, localGatewayRelayKey)
+		return port, nil
+	}
+	r := core.NewLocalGatewayRelay(
+		c.gatewaySysEndpoints,
+		c.localCustomPort,
 		core.WithTrafficMeter(core.DefaultTrafficMeter()),
 		core.WithTunActiveFunc(c.isTunActive),
 	)
@@ -269,16 +762,19 @@ func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
 		return 0, err
 	}
 	c.relay = r
+	if c.localRegistry != nil {
+		c.localRegistry.SetExcludePort(port)
+	}
 	c.mu.Unlock()
 
-	c.saveRelayState(port, u)
+	c.saveRelayState(port, localGatewayRelayKey)
 	return port, nil
 }
 
 // saveRelayState tells CLI shims which relay to reuse, writing relay.json only
 // when that changes: the watchdog confirms the relay every 2 seconds.
-func (c *Controller) saveRelayState(port int, u core.UpstreamConfig) {
-	st := core.RelayState{Port: port, PID: os.Getpid(), UpstreamKey: u.Key()}
+func (c *Controller) saveRelayState(port int, key string) {
+	st := core.RelayState{Port: port, PID: os.Getpid(), UpstreamKey: key}
 	c.mu.Lock()
 	same := c.savedRelay == st
 	c.savedRelay = st
@@ -288,9 +784,12 @@ func (c *Controller) saveRelayState(port int, u core.UpstreamConfig) {
 	}
 }
 
-// forgetLocalProxies makes every relay look for the local proxy app again on
-// its next connection, as the network just changed.
+// forgetLocalProxies invalidates cached proxy discovery and makes every relay clear
+// its backoff/protocol/failure caches on the next connection after a network change.
 func (c *Controller) forgetLocalProxies() {
+	c.invalidateLocalDiscoveryCaches()
+	c.clearClaudeTraceCache()
+
 	c.mu.RLock()
 	relays := make([]*core.RelayServer, 0, 1+len(c.profileRelays))
 	if c.relay != nil {
@@ -361,6 +860,8 @@ func (c *Controller) ensureProfileRelay(id string, u core.UpstreamConfig, allowC
 	if r := c.profileRelays[id]; r != nil && r.Port() > 0 {
 		r.UpdateUpstream(u)
 		r.SetAllowClaudeOnly(allowClaudeOnly)
+		r.SetSysEndpointsFunc(c.systemProxyEndpoints)
+		r.SetCustomPortFunc(c.localCustomPort)
 		port := r.Port()
 		c.mu.Unlock()
 		return port, nil
@@ -371,6 +872,8 @@ func (c *Controller) ensureProfileRelay(id string, u core.UpstreamConfig, allowC
 		core.WithAllowClaudeOnly(allowClaudeOnly),
 		core.WithTrafficMeter(core.DefaultTrafficMeter()),
 		core.WithTunActiveFunc(c.isTunActive),
+		core.WithSysEndpointsFunc(c.systemProxyEndpoints),
+		core.WithCustomPortFunc(c.localCustomPort),
 	)
 	port, err := r.Start()
 	if err != nil {
@@ -384,13 +887,21 @@ func (c *Controller) ensureProfileRelay(id string, u core.UpstreamConfig, allowC
 
 func (c *Controller) resolveActiveChannelPort(cfg core.Config) (port int, open bool) {
 	if cfg.ChannelMode == core.ChannelUpstream {
+		return c.resolveActiveChannelPortWithLocal(cfg, detectedLocalProxy{})
+	}
+	local := c.detectLocalProxy(cfg, false)
+	return c.resolveActiveChannelPortWithLocal(cfg, local)
+}
+
+func (c *Controller) resolveActiveChannelPortWithLocal(cfg core.Config, local detectedLocalProxy) (port int, open bool) {
+	if cfg.ChannelMode == core.ChannelUpstream {
 		if !cfg.Upstream.IsValid() {
 			return 0, false
 		}
 		c.mu.RLock()
 		r := c.relay
 		c.mu.RUnlock()
-		if r != nil && r.Port() > 0 {
+		if r != nil && r.Port() > 0 && r.BackendMode() == core.BackendUpstream {
 			return r.Port(), true
 		}
 		if st, ok := core.LoadRelayState(); ok && st.UpstreamKey == cfg.Upstream.Key() && core.IsLocalPortOpen(st.Port, 180*time.Millisecond) {
@@ -398,7 +909,20 @@ func (c *Controller) resolveActiveChannelPort(cfg core.Config) (port int, open b
 		}
 		return 0, false
 	}
-	return core.DetectProxyPort(cfg, c.adapter.DetectSystemProxyPort)
+
+	if !local.Open {
+		return local.Port, false
+	}
+	c.mu.RLock()
+	r := c.relay
+	c.mu.RUnlock()
+	if r != nil && r.Port() > 0 && r.BackendMode() == core.BackendLocalAuto {
+		return r.Port(), true
+	}
+	if st, ok := core.LoadRelayState(); ok && st.UpstreamKey == localGatewayRelayKey && core.IsLocalPortOpen(st.Port, 180*time.Millisecond) {
+		return st.Port, true
+	}
+	return local.Port, true
 }
 
 func (c *Controller) syncIDEProtection(cfg core.Config) []string {
@@ -415,7 +939,25 @@ func (c *Controller) Enable(ctx context.Context, customPort int, autoPort bool) 
 			cfg.CustomPort = customPort
 		}
 	}
+	c.invalidateLocalDiscoveryCaches()
+	c.clearClaudeTraceCache()
+
+	var localProxy detectedLocalProxy
+	if cfg.ChannelMode == core.ChannelLocal {
+		localProxy = c.detectLocalProxy(cfg, true)
+		if localProxy.Open && cfg.AutoPort && localProxy.Port > 0 && !core.IsGuardRelayPort(localProxy.Port) && isLoopbackProxyHost(localProxy.Host) {
+			cfg.CustomPort = localProxy.Port
+		}
+	}
+	if err := core.SaveConfig(cfg); err != nil {
+		return c.RefreshStatus(ctx), err
+	}
+
 	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
+		if _, err := c.ensureRelayRunning(cfg); err != nil {
+			return c.RefreshStatus(ctx), err
+		}
+	} else if cfg.ChannelMode == core.ChannelLocal {
 		if _, err := c.ensureRelayRunning(cfg); err != nil {
 			return c.RefreshStatus(ctx), err
 		}
@@ -423,13 +965,7 @@ func (c *Controller) Enable(ctx context.Context, customPort int, autoPort bool) 
 	if err := c.adapter.InstallCLIShim(c.selfExe); err != nil {
 		return c.RefreshStatus(ctx), err
 	}
-	port, open := c.resolveActiveChannelPort(cfg)
-	if cfg.ChannelMode == core.ChannelLocal && open && cfg.AutoPort {
-		cfg.CustomPort = port
-	}
-	if err := core.SaveConfig(cfg); err != nil {
-		return c.RefreshStatus(ctx), err
-	}
+	port, _ := c.resolveActiveChannelPortWithLocal(cfg, localProxy)
 	core.ClearVerifiedExit()
 	c.syncIDEProtection(cfg)
 	c.applyKernelFirewall(port)
@@ -445,6 +981,10 @@ func (c *Controller) Disable(ctx context.Context) (core.StatusSnapshot, error) {
 	core.ClearVerifiedExit()
 
 	c.stopWatchdog()
+	c.clearGatewaySoftBlock()
+	c.setWatchdogState("", "")
+	c.setWatchdogSoftWarning("")
+	c.clearSettling()
 	c.syncIDEProtection(cfg)
 	c.adapter.DisableKernelFirewall()
 	c.mu.Lock()
@@ -460,20 +1000,50 @@ func (c *Controller) Disable(ctx context.Context) (core.StatusSnapshot, error) {
 func (c *Controller) SetChannelMode(ctx context.Context, mode string) (core.StatusSnapshot, error) {
 	cfg := core.LoadConfig()
 	core.ClearVerifiedExit()
+	c.clearClaudeTraceCache()
+	c.invalidateLocalDiscoveryCaches()
+	c.setWatchdogSoftWarning("")
+
 	if mode == core.ChannelUpstream {
 		cfg.ChannelMode = core.ChannelUpstream
-		if cfg.Upstream.IsValid() {
-			if _, err := c.ensureRelayRunning(cfg); err != nil {
-				return c.RefreshStatus(ctx), err
-			}
-		}
 	} else {
 		cfg.ChannelMode = core.ChannelLocal
-		c.stopRelay()
 	}
 	if err := core.SaveConfig(cfg); err != nil {
 		return c.RefreshStatus(ctx), err
 	}
+
+	if cfg.ChannelMode == core.ChannelUpstream {
+		if cfg.Upstream.IsValid() {
+			if _, err := c.ensureRelayRunning(cfg); err != nil {
+				return c.RefreshStatus(ctx), err
+			}
+		} else {
+			// Keep listener alive (zero-restart) while switching backend to upstream
+			// with empty config so traffic cannot fall back to the local proxy unexpectedly.
+			c.mu.RLock()
+			r := c.relay
+			c.mu.RUnlock()
+			if r != nil && r.Port() > 0 {
+				r.SetBackendMode(core.BackendUpstream)
+				r.UpdateUpstream(core.UpstreamConfig{})
+				r.SetAllowClaudeOnly(cfg.AllowClaudeOnly)
+				c.saveRelayState(r.Port(), "")
+			}
+		}
+	} else {
+		// Hot-switch existing gateway listener to BackendLocalAuto (AllowClaudeOnly=false)
+		// without calling stopRelay, enabling zero-restart channel switching for Claude.
+		c.mu.RLock()
+		hasRelay := c.relay != nil && c.relay.Port() > 0
+		c.mu.RUnlock()
+		if hasRelay || cfg.Enabled || c.detectLocalProxy(cfg, true).Open {
+			if _, err := c.ensureRelayRunning(cfg); err != nil {
+				return c.RefreshStatus(ctx), err
+			}
+		}
+	}
+
 	if cfg.Enabled {
 		port, _ := c.resolveActiveChannelPort(cfg)
 		c.applyKernelFirewall(port)
@@ -510,6 +1080,8 @@ func (c *Controller) SaveUpstreamWithBackup(ctx context.Context, primary, backup
 		return c.RefreshStatus(ctx), err
 	}
 	core.ClearVerifiedExit()
+	c.clearClaudeTraceCache()
+	c.setWatchdogSoftWarning("")
 	cfg = core.LoadConfig()
 	if cfg.ChannelMode == core.ChannelUpstream {
 		port, err := c.ensureRelayRunning(cfg)
@@ -530,9 +1102,10 @@ func (c *Controller) applyActivationPayload(ctx context.Context, cfg core.Config
 		return c.RefreshStatus(ctx), err
 	}
 	core.ClearVerifiedExit()
+	c.clearClaudeTraceCache()
+	c.setWatchdogSoftWarning("")
 	cfg = core.LoadConfig()
 
-	c.stopRelay()
 	port, err := c.ensureRelayRunning(cfg)
 	if err != nil {
 		return c.RefreshStatus(ctx), err
@@ -571,6 +1144,8 @@ func (c *Controller) TestUpstreamCandidate(ctx context.Context, u core.UpstreamC
 		c.adapter.DetectSystemProxyPort,
 		core.WithAllowClaudeOnly(true),
 		core.WithTunActiveFunc(c.isTunActive),
+		core.WithSysEndpointsFunc(c.systemProxyEndpoints),
+		core.WithCustomPortFunc(c.localCustomPort),
 	)
 	port, err := tmpRelay.Start()
 	if err != nil {
@@ -612,9 +1187,16 @@ func (c *Controller) UpdatePortPreference(ctx context.Context, customPort int, a
 		return c.RefreshStatus(ctx), err
 	}
 	core.ClearVerifiedExit()
-	c.stopRelay()
+	c.forgetLocalProxies()
+
+	c.mu.RLock()
+	hasRelay := c.relay != nil && c.relay.Port() > 0
+	c.mu.RUnlock()
+	if hasRelay || cfg.Enabled || c.detectLocalProxy(cfg, true).Open {
+		_, _ = c.ensureRelayRunning(cfg)
+	}
 	if cfg.Enabled {
-		port, _ := core.DetectProxyPort(cfg, c.adapter.DetectSystemProxyPort)
+		port, _ := c.resolveActiveChannelPort(cfg)
 		c.applyKernelFirewall(port)
 	}
 	return c.RefreshStatus(ctx), nil
@@ -652,7 +1234,7 @@ func (c *Controller) UpdateGuardPolicy(ctx context.Context, policyKey string, en
 		c.mu.RLock()
 		r := c.relay
 		c.mu.RUnlock()
-		if r != nil {
+		if r != nil && cfg.ChannelMode == core.ChannelUpstream {
 			r.SetAllowClaudeOnly(enabled)
 		}
 	case "fastTerminalLaunch":
@@ -792,7 +1374,15 @@ func (c *Controller) SelectBestFromPool(ctx context.Context) (core.PoolSelection
 		cur := cfg.Upstream
 		currentPtr = &cur
 	}
-	sel, err := core.EvaluateUpstreamPool(ctx, cfg.UpstreamPool, currentPtr, c.adapter.DetectSystemProxyPort)
+	sel, err := core.EvaluateUpstreamPoolWithOptions(
+		ctx,
+		cfg.UpstreamPool,
+		currentPtr,
+		c.adapter.DetectSystemProxyPort,
+		core.WithPoolTunActiveFunc(c.isTunActive),
+		core.WithPoolSysEndpointsFunc(c.systemProxyEndpoints),
+		core.WithPoolCustomPortFunc(c.localCustomPort),
+	)
 	if err != nil {
 		return sel, err
 	}
@@ -830,12 +1420,13 @@ func (c *Controller) SelectBestFromPool(ctx context.Context) (core.PoolSelection
 	cfg = core.LoadConfig()
 	if primaryChanged || backupChanged {
 		core.ClearVerifiedExit()
+		c.clearClaudeTraceCache()
 	}
 
 	c.mu.RLock()
 	r := c.relay
 	c.mu.RUnlock()
-	if !primaryChanged && r != nil && r.Port() > 0 {
+	if !primaryChanged && r != nil && r.Port() > 0 && r.BackendMode() == core.BackendUpstream {
 		if backupChanged {
 			r.SetBackupUpstream(cfg.BackupUpstream)
 		}
@@ -887,6 +1478,7 @@ func (c *Controller) markFrozen(reason string) {
 	c.mu.Lock()
 	c.frozen = true
 	c.freezeReason = reason
+	c.watchdogState = WatchdogFrozen
 	c.mu.Unlock()
 	core.ClearVerifiedExit()
 	core.MarkClaudeFrozen(reason)
@@ -908,8 +1500,111 @@ func (c *Controller) clearFrozen() {
 	c.mu.Lock()
 	c.frozen = false
 	c.freezeReason = ""
+	if c.watchdogState == WatchdogFrozen {
+		c.watchdogState = WatchdogHealthy
+	}
 	c.mu.Unlock()
 	core.ClearClaudeFrozen()
+}
+
+func (c *Controller) setWatchdogState(state, reason string) {
+	c.mu.Lock()
+	c.watchdogState = state
+	if state == WatchdogDegraded {
+		c.degradedReason = strings.TrimSpace(reason)
+	} else {
+		c.degradedReason = ""
+	}
+	if state == WatchdogFrozen && strings.TrimSpace(reason) != "" && c.freezeReason == "" {
+		c.freezeReason = strings.TrimSpace(reason)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Controller) getWatchdogState() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.frozen {
+		return WatchdogFrozen
+	}
+	return c.watchdogState
+}
+
+func (c *Controller) isWatchdogDegraded() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.frozen && c.watchdogState == WatchdogDegraded
+}
+
+func (c *Controller) enterSettling(now time.Time) {
+	c.mu.Lock()
+	if !c.frozen {
+		c.settlingUntil = now.Add(watchdogSettlingWindow)
+		c.watchdogState = WatchdogSettling
+		c.degradedReason = ""
+	}
+	c.mu.Unlock()
+}
+
+func (c *Controller) clearSettling() {
+	c.mu.Lock()
+	c.settlingUntil = time.Time{}
+	c.mu.Unlock()
+}
+
+func (c *Controller) isInSettling(now time.Time) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.frozen && !c.settlingUntil.IsZero() && now.Before(c.settlingUntil)
+}
+
+func (c *Controller) setWatchdogSoftWarning(warn string) {
+	c.mu.Lock()
+	c.watchdogSoftWarn = strings.TrimSpace(warn)
+	c.mu.Unlock()
+}
+
+func (c *Controller) hasActiveGateway() bool {
+	c.mu.RLock()
+	r := c.relay
+	c.mu.RUnlock()
+	return r != nil && r.Port() > 0
+}
+
+func (c *Controller) relayHealthSnapshot() core.RelayHealthSnapshot {
+	c.mu.RLock()
+	r := c.relay
+	c.mu.RUnlock()
+	if r == nil {
+		return core.RelayHealthSnapshot{}
+	}
+	return r.HealthSnapshot()
+}
+
+func (c *Controller) clearGatewaySoftBlock() {
+	c.mu.RLock()
+	r := c.relay
+	c.mu.RUnlock()
+	if r != nil {
+		r.SetSoftBlocked(false, "")
+	}
+}
+
+func (c *Controller) triggerWatchdogRefresh(ctx context.Context) {
+	c.mu.RLock()
+	ch := c.watchdogRefreshCh
+	c.mu.RUnlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+		return
+	}
+	// When called directly outside watchdogLoop (e.g. synchronous unit tests), refresh inline.
+	if ctx != nil && ctx.Err() == nil {
+		c.RefreshStatus(ctx)
+	}
 }
 
 // recoverFreeze handles a freeze left by a guard that stopped without
@@ -932,42 +1627,348 @@ func (c *Controller) recoverFreeze(cfg core.Config) {
 	c.mu.Lock()
 	c.frozen = true
 	c.freezeReason = reason
+	c.watchdogState = WatchdogFrozen
 	c.mu.Unlock()
 	core.AppendEvent("info", "接管上次遗留的 Claude 暂停", "出口恢复合规后自动解冻")
 }
 
-func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
-	cfg := core.LoadConfig()
-	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
-		_, _ = c.ensureRelayRunning(cfg)
+type claudeSplitCheckOutcome struct {
+	Trace           core.DomainTraceResult
+	Verified        bool
+	Warning         string
+	AlignedCountry  bool
+	OrigCountryCode string
+	OrigRawIP       string
+}
+
+// applyClaudeSplitRoutingCheck runs the 3-state claude.ai/cdn-cgi/trace split-routing check:
+//  1. Reachable + restricted country -> hard block (exitInfo.Restricted = true).
+//  2. Reachable + compliant country  -> align exitInfo country/timezone to claude.ai and mark Verified=true.
+//  3. Unreachable (403 edge challenge or timeout) -> keep compliant main exit, mark Verified=false with Warning, never falsely block.
+func (c *Controller) applyClaudeSplitRoutingCheck(
+	ctx context.Context,
+	cfg core.Config,
+	port int,
+	exitInfo *core.ExitInfo,
+	useCache bool,
+) claudeSplitCheckOutcome {
+	origCC := strings.ToUpper(strings.TrimSpace(exitInfo.CountryCode))
+	origIP := strings.TrimSpace(exitInfo.RawIP)
+	out := claudeSplitCheckOutcome{
+		OrigCountryCode: origCC,
+		OrigRawIP:       origIP,
+	}
+	if !exitInfo.Reachable || exitInfo.Restricted {
+		return out
 	}
 
-	port, portOpen := c.resolveActiveChannelPort(cfg)
+	now := c.now()
+	routeGen := c.relayHealthSnapshot().RouteGeneration
+	cacheKey := fmt.Sprintf("%s|%d|%d|%s|%s", cfg.ChannelMode, port, routeGen, origCC, exitInfo.MaskedIP)
+
+	var traceRes core.DomainTraceResult
+	cacheHit := false
+	if useCache {
+		c.mu.RLock()
+		if c.lastClaudeTraceKey == cacheKey && !c.lastClaudeTraceAt.IsZero() && now.Sub(c.lastClaudeTraceAt) < claudeTraceCacheTTL {
+			traceRes = c.lastClaudeTrace
+			cacheHit = true
+		}
+		c.mu.RUnlock()
+	}
+
+	if !cacheHit {
+		proto := core.ProtoHTTP
+		if !core.IsGuardRelayPort(port) && exitInfo.Protocol != "" {
+			proto = exitInfo.Protocol
+		}
+		routeCtx, cancelRoute := context.WithTimeout(ctx, 6*time.Second)
+		traceRes = c.probeDomainTrace(routeCtx, port, proto, claudeSplitTraceURL)
+		cancelRoute()
+
+		// Cache compliant or edge-blocked outcomes for 5 min; never cache restricted results
+		// so fixing a proxy split rule takes effect immediately on the next refresh.
+		cacheable := false
+		if traceRes.Reachable {
+			if restricted, _ := core.IsRestrictedCountry(traceRes.Country); !restricted {
+				cacheable = true
+			}
+		} else if traceRes.BlockedByEdge {
+			cacheable = true
+		}
+		if cacheable {
+			c.mu.Lock()
+			c.lastClaudeTrace = traceRes
+			c.lastClaudeTraceAt = now
+			c.lastClaudeTraceKey = cacheKey
+			c.mu.Unlock()
+		}
+	}
+
+	out.Trace = traceRes
+	if traceRes.Reachable {
+		cc := strings.ToUpper(strings.TrimSpace(traceRes.Country))
+		if restricted, rName := core.IsRestrictedCountry(cc); restricted {
+			exitInfo.Restricted = true
+			exitInfo.CountryCode = cc
+			exitInfo.CountryName = rName
+			if traceRes.RawIP != "" {
+				exitInfo.RawIP = traceRes.RawIP
+				exitInfo.MaskedIP = core.MaskIP(traceRes.RawIP)
+			}
+			exitInfo.Message = fmt.Sprintf("分流危险：常规出口为 %s，但 claude.ai 实际走向受限区 %s (%s)！", origCC, rName, exitInfo.DisplayIP())
+			out.Verified = true
+			return out
+		}
+		out.Verified = true
+		if cc != "" && !strings.EqualFold(cc, origCC) {
+			exitInfo.CountryCode = cc
+			exitInfo.CountryName = core.CountryDisplayName(cc)
+			if tz := core.DefaultTimezoneForCountry(cc); tz != "" {
+				exitInfo.Timezone = tz
+			}
+			out.AlignedCountry = true
+		}
+		return out
+	}
+
+	out.Verified = false
+	out.Warning = claudeSplitUnverifiedWarning
+	return out
+}
+
+func formatProxyEndpointLabel(appName, host string, port int) string {
+	appName = strings.TrimSpace(appName)
+	host = strings.TrimSpace(host)
+	ep := ""
+	if port > 0 {
+		if host != "" && !isLoopbackProxyHost(host) {
+			ep = fmt.Sprintf("%s:%d", host, port)
+		} else {
+			ep = fmt.Sprintf(":%d", port)
+		}
+	}
+	switch {
+	case appName != "" && ep != "":
+		return fmt.Sprintf("%s (%s)", appName, ep)
+	case appName != "":
+		return appName
+	case ep != "":
+		return ep
+	default:
+		return ""
+	}
+}
+
+func buildRoutePathSummary(
+	cfg core.Config,
+	exitInfo core.ExitInfo,
+	localProxy detectedLocalProxy,
+	health core.RelayHealthSnapshot,
+	chainPort int,
+	usingBackup bool,
+	proxyAppName string,
+) string {
+	if cfg.ChannelMode == core.ChannelUpstream {
+		if !cfg.Upstream.IsValid() {
+			return ""
+		}
+		prefix := ""
+		if usingBackup {
+			prefix = "备用节点 · "
+		}
+		if chainPort > 0 {
+			label := formatProxyEndpointLabel(proxyAppName, health.ActiveLocalHost, chainPort)
+			if label != "" {
+				return prefix + fmt.Sprintf("经 %s 借道", label)
+			}
+			return prefix + fmt.Sprintf("经 :%d 借道", chainPort)
+		}
+		if strings.Contains(health.ActiveRouteSummary, "旁路") {
+			return prefix + "经物理网卡旁路直连专属 IP"
+		}
+		if exitInfo.Reachable {
+			return prefix + "直连专属 IP"
+		}
+		if s := strings.TrimSpace(health.ActiveRouteSummary); s != "" {
+			return s
+		}
+		return ""
+	}
+
+	targetHost := health.ActiveLocalHost
+	targetPort := health.ActiveLocalPort
+	if targetPort <= 0 && chainPort > 0 {
+		targetPort = chainPort
+	}
+	if targetPort <= 0 && localProxy.Open {
+		targetHost = localProxy.Host
+		targetPort = localProxy.Port
+	}
+	if !localProxy.Open && targetPort <= 0 {
+		return ""
+	}
+	label := formatProxyEndpointLabel(proxyAppName, targetHost, targetPort)
+	if label != "" {
+		return fmt.Sprintf("经 %s 转发", label)
+	}
+	return "经本地代理转发"
+}
+
+func buildRouteDiagnosis(
+	cfg core.Config,
+	portOpen bool,
+	exitInfo core.ExitInfo,
+	localProxy detectedLocalProxy,
+	chainPort int,
+	rawDialErr error,
+	expStatus string,
+	watchdogState string,
+	degradedReason string,
+	softBlockReason string,
+) (reason, action string) {
+	if exitInfo.Restricted {
+		reason = strings.TrimSpace(exitInfo.Message)
+		if reason == "" {
+			reason = fmt.Sprintf("当前出口位于受限地区 %s (%s)，请切换至支持地区", exitInfo.CountryName, exitInfo.CountryCode)
+		}
+		if cfg.ChannelMode == core.ChannelUpstream {
+			return reason, "config"
+		}
+		return reason, "refresh"
+	}
+
+	if cfg.ChannelMode == core.ChannelUpstream && !cfg.Upstream.IsValid() {
+		return "尚未配置专属静态 IP", "config"
+	}
+
+	if cfg.ChannelMode == core.ChannelLocal && !portOpen {
+		if localProxy.RequiresAuth {
+			return "本地代理开启了账号密码鉴权，请在代理软件关闭本地认证或改用专属 IP", "config"
+		}
+		return "未检测到运行中的本地代理软件，请先启动代理客户端或改用专属 IP", "refresh"
+	}
+
+	if !exitInfo.Reachable {
+		if cfg.ChannelMode == core.ChannelUpstream {
+			if expStatus == core.ExpiryStatusExpired {
+				if strings.TrimSpace(cfg.SubscriptionURL) != "" {
+					return "专属节点已到期，续费后请点击「更新订阅」", "subscription"
+				}
+				return "专属节点已到期，续费后请重新配置或导入激活码", "config"
+			}
+			localPort := 0
+			if localProxy.Open {
+				localPort = localProxy.Port
+			}
+			tr := core.UpstreamTestResult{
+				Exit:       exitInfo,
+				ChainPort:  chainPort,
+				LocalProxy: localPort,
+				DialMode:   cfg.Upstream.DialMode,
+			}
+			core.ExplainUpstreamTest(&tr, rawDialErr, false)
+			if tr.Problem != "" {
+				reason = tr.Problem
+				if tr.Fix != "" {
+					reason += "：" + tr.Fix
+				}
+			} else {
+				reason = strings.TrimSpace(exitInfo.Message)
+			}
+			switch {
+			case strings.Contains(tr.Problem, "账号或密码"):
+				if strings.TrimSpace(cfg.SubscriptionURL) != "" {
+					return reason, "subscription"
+				}
+				return reason, "config"
+			case strings.Contains(tr.Problem, "拒绝连接") || strings.Contains(tr.Problem, "协议不匹配"):
+				return reason, "config"
+			default:
+				return reason, "refresh"
+			}
+		}
+
+		reason = strings.TrimSpace(exitInfo.Message)
+		if reason == "" {
+			reason = "本地代理端口已监听，但当前节点无法连通海外网络"
+		}
+		return reason, "refresh"
+	}
+
+	if watchdogState == WatchdogDegraded {
+		reason = strings.TrimSpace(degradedReason)
+		if reason == "" {
+			reason = strings.TrimSpace(softBlockReason)
+		}
+		if reason == "" {
+			reason = "通道暂不可用，本地守护网关已暂停新连接等待自动恢复"
+		}
+		return reason, "refresh"
+	}
+
+	return "", ""
+}
+
+func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
+	cfg := core.LoadConfig()
+	localProxy := c.detectLocalProxy(cfg, true)
+
+	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
+		if _, ext := c.hasExternalLiveRelay(cfg); !ext {
+			_, _ = c.ensureRelayRunning(cfg)
+		}
+	} else if cfg.ChannelMode == core.ChannelLocal && localProxy.Open {
+		if _, ext := c.hasExternalLiveRelay(cfg); !ext {
+			_, _ = c.ensureRelayRunning(cfg)
+		}
+	}
+
+	port, portOpen := c.resolveActiveChannelPortWithLocal(cfg, localProxy)
 	tunIface, tunActive := c.adapter.DetectTunInterface()
 	cliPath := c.adapter.FindRealClaudeCLI(core.BinDir())
 	appPath := c.adapter.FindClaudeDesktopApp()
 	appRunning := c.adapter.IsClaudeDesktopRunning()
 	protectedIDEs := DetectProtectedIDEs(c.adapter.IDEWrapperPath())
+	kernelWFP := c.adapter.IsKernelWFPActive()
 
 	var exitInfo core.ExitInfo
+	var routeVerified bool
+	var probeWarning string
+
 	if portOpen {
 		currentKey := goodExitCacheKey(cfg, port)
 		probeCtx, cancel := context.WithTimeout(ctx, fullExitProbeTimeout(port))
 		exitInfo = c.probeExit(probeCtx, port)
 		cancel()
+		if core.IsGuardRelayPort(port) && exitInfo.Protocol == "" {
+			exitInfo.Protocol = core.ProtoHTTP
+		}
+		if exitInfo.Reachable && !exitInfo.Restricted {
+			if cfg.ChannelMode == core.ChannelLocal {
+				split := c.applyClaudeSplitRoutingCheck(ctx, cfg, port, &exitInfo, true)
+				routeVerified = split.Verified
+				probeWarning = split.Warning
+			} else {
+				routeVerified = true
+			}
+		}
+
 		now := c.now()
 		if exitInfo.Reachable && !exitInfo.Restricted {
 			c.mu.Lock()
 			c.lastGoodExit = exitInfo
 			c.lastGoodExitAt = now
 			c.lastGoodExitKey = currentKey
+			c.lastGoodRouteVerified = routeVerified
 			c.mu.Unlock()
 			_ = core.SaveVerifiedExit(cfg, port, exitInfo)
-		} else if !exitInfo.Reachable && !exitInfo.Restricted && !c.isFrozen() {
+		} else if !exitInfo.Reachable && !exitInfo.Restricted && !c.isFrozen() && !c.isWatchdogDegraded() {
 			smoothed := false
 			c.mu.RLock()
 			if c.lastGoodExitKey == currentKey && !c.lastGoodExitAt.IsZero() && now.Sub(c.lastGoodExitAt) <= goodExitSmoothWindow {
 				exitInfo = c.lastGoodExit
+				routeVerified = c.lastGoodRouteVerified
 				smoothed = true
 			}
 			c.mu.RUnlock()
@@ -980,6 +1981,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 				c.lastGoodExit = core.ExitInfo{}
 				c.lastGoodExitAt = time.Time{}
 				c.lastGoodExitKey = ""
+				c.lastGoodRouteVerified = false
 				c.mu.Unlock()
 			}
 			core.ClearVerifiedExit()
@@ -992,20 +1994,42 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		}
 	} else {
 		core.ClearVerifiedExit()
+		msg := "未检测到运行中的本地代理端口"
+		if localProxy.RequiresAuth {
+			msg = "检测到本地代理需要账号密码认证"
+		}
 		exitInfo = core.ExitInfo{
 			Reachable: false,
-			Message:   "未检测到运行中的本地代理端口",
+			Message:   msg,
 		}
 	}
 
 	c.mu.RLock()
 	frozen := c.frozen
+	freezeReason := c.freezeReason
 	wdActive := c.watchdogRun
+	wdState := c.watchdogState
+	degradedReason := c.degradedReason
+	wdSoftWarn := c.watchdogSoftWarn
 	wfpLocked := c.wfpLocked
 	r := c.relay
 	c.mu.RUnlock()
 
+	if frozen && freezeReason == "" {
+		if diskReason, ok := core.ClaudeFrozenMark(); ok {
+			freezeReason = diskReason
+		}
+	}
+	if frozen {
+		wdState = WatchdogFrozen
+	} else if wdState == "" && cfg.Enabled && wdActive {
+		wdState = WatchdogHealthy
+	}
+
 	var relayPort, chainPort int
+	var health core.RelayHealthSnapshot
+	var rawDialErr error
+	var softBlockReason string
 	relayActive := false
 	usingBackup := false
 	backupConfigured := cfg.BackupUpstream.IsValid()
@@ -1017,13 +2041,47 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		if r.BackupConfigured() {
 			backupConfigured = true
 		}
+		health = r.HealthSnapshot()
+		rawDialErr = r.LastDialError()
+		_, softBlockReason = r.IsSoftBlocked()
+	}
+
+	appDetectPort := 0
+	if cfg.ChannelMode == core.ChannelLocal {
+		if health.ActiveLocalPort > 0 {
+			appDetectPort = health.ActiveLocalPort
+		} else if chainPort > 0 {
+			appDetectPort = chainPort
+		} else if localProxy.Open && localProxy.Port > 0 {
+			appDetectPort = localProxy.Port
+		}
+	} else {
+		if chainPort > 0 {
+			appDetectPort = chainPort
+		} else if health.ActiveLocalPort > 0 {
+			appDetectPort = health.ActiveLocalPort
+		} else if localProxy.Open && localProxy.Port > 0 {
+			appDetectPort = localProxy.Port
+		}
+	}
+	proxyAppName := ""
+	if appDetectPort > 0 || tunActive {
+		proxyAppName = strings.TrimSpace(c.adapter.DetectLocalProxyAppName(appDetectPort))
+	}
+
+	if probeWarning == "" && wdSoftWarn != "" && cfg.ChannelMode == core.ChannelUpstream {
+		probeWarning = wdSoftWarn
 	}
 
 	tStats := core.LoadTrafficStats()
 	daysLeft, expStatus, _ := core.EvaluateExpiry(cfg.ExpiresAt, time.Now())
 
+	routePathSummary := buildRoutePathSummary(cfg, exitInfo, localProxy, health, chainPort, usingBackup, proxyAppName)
+	diagReason, diagAction := buildRouteDiagnosis(cfg, portOpen, exitInfo, localProxy, chainPort, rawDialErr, expStatus, wdState, degradedReason, softBlockReason)
+	lastDialErrStr := core.SanitizeDiagText(health.LastDialErr)
+
 	lockMode := c.adapter.KernelLockMode()
-	if runtime.GOOS == "windows" && wfpLocked {
+	if runtime.GOOS == "windows" && (wfpLocked || kernelWFP) {
 		lockMode = "Windows WFP 动态内核防火墙已焊死 + 急停守护"
 	}
 
@@ -1039,66 +2097,76 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 	}
 
 	snap := core.StatusSnapshot{
-		Version:              core.Version,
-		Platform:             runtime.GOOS,
-		Enabled:              cfg.Enabled,
-		ChannelMode:          cfg.ChannelMode,
-		UpstreamConfigured:   cfg.Upstream.IsValid(),
-		UpstreamSummary:      cfg.Upstream.MaskedSummary(),
-		UpstreamDialMode:     cfg.Upstream.DialMode,
-		UsingBackupIP:        usingBackup,
-		BackupConfigured:     backupConfigured,
-		AllowClaudeOnly:      cfg.AllowClaudeOnly,
-		ExpiresAt:            cfg.ExpiresAt,
-		DaysRemaining:        daysLeft,
-		ExpiryStatus:         expStatus,
-		SubscriptionURL:      cfg.SubscriptionURL,
-		TodayTrafficBytes:    tStats.TodayBytes,
-		TotalTrafficBytes:    tStats.TotalBytes,
-		BlockedDomainCount:   tStats.BlockedReqs,
-		RelayPort:            relayPort,
-		RelayActive:          relayActive,
-		LocalChainPort:       chainPort,
-		WatchdogActive:       wdActive,
-		KernelLockMode:       lockMode,
-		ProxyPort:            port,
-		ProxyPortOpen:        portOpen,
-		ProxyProtocol:        string(exitInfo.Protocol),
-		AutoPort:             cfg.AutoPort,
-		TunInterface:         tunIface,
-		TunActive:            tunActive,
-		ExitReachable:        exitInfo.Reachable,
-		ExitIP:               exitInfo.RawIP,
-		ExitIPMasked:         exitInfo.MaskedIP,
-		ExitCountry:          exitInfo.CountryCode,
-		ExitCountryName:      exitInfo.CountryName,
-		ExitTimezone:         exitInfo.Timezone,
-		ExitOrg:              exitInfo.Org,
-		ExitNodeType:         exitInfo.NodeType,
-		ExitNodeLabel:        exitInfo.NodeLabel,
-		ExitLatencyMs:        exitInfo.LatencyMillis,
-		TimezoneMode:         cfg.TimezoneMode,
-		EffectiveTimezone:    effectiveTZ,
-		LocaleAlign:          cfg.LocaleAlign,
-		AutoStart:            c.adapter.IsAutoStartEnabled(),
-		GuardDesktopLaunch:   cfg.GuardDesktopLaunch,
-		ProtectIDEExtensions: cfg.ProtectIDEExtensions,
-		FastTerminalLaunch:   cfg.FastTerminalLaunchEnabled(),
-		OnboardingDone:       cfg.OnboardingDone,
-		KernelAutoTask:       c.adapter.IsKernelAutoTaskInstalled(),
-		PoolCount:            len(cfg.UpstreamPool),
-		ProtectedIDEs:        protectedIDEs,
-		ExitRestricted:       exitInfo.Restricted,
-		StatusNote:           exitInfo.Message,
-		ClaudeCLIPath:        cliPath,
-		ClaudeAppPath:        appPath,
-		ClaudeAppInstalled:   appPath != "",
-		ClaudeAppRunning:     appRunning,
-		ClaudeAppFrozen:      frozen,
-		ElevationAvailable:   cfg.Enabled && c.adapter.ElevationAvailable(),
-		LastEventSummary:     lastEvSummary,
-		EventCount:           len(events),
-		UpdatedAt:            time.Now().Format("15:04:05"),
+		Version:                 core.Version,
+		Platform:                runtime.GOOS,
+		Enabled:                 cfg.Enabled,
+		ChannelMode:             cfg.ChannelMode,
+		UpstreamConfigured:      cfg.Upstream.IsValid(),
+		UpstreamSummary:         cfg.Upstream.MaskedSummary(),
+		UpstreamDialMode:        cfg.Upstream.DialMode,
+		UsingBackupIP:           usingBackup,
+		BackupConfigured:        backupConfigured,
+		AllowClaudeOnly:         cfg.AllowClaudeOnly,
+		ExpiresAt:               cfg.ExpiresAt,
+		DaysRemaining:           daysLeft,
+		ExpiryStatus:            expStatus,
+		SubscriptionURL:         cfg.SubscriptionURL,
+		TodayTrafficBytes:       tStats.TodayBytes,
+		TotalTrafficBytes:       tStats.TotalBytes,
+		BlockedDomainCount:      tStats.BlockedReqs,
+		RelayPort:               relayPort,
+		RelayActive:             relayActive,
+		LocalChainPort:          chainPort,
+		WatchdogActive:          wdActive,
+		KernelLockMode:          lockMode,
+		ProxyPort:               port,
+		ProxyPortOpen:           portOpen,
+		ProxyProtocol:           string(exitInfo.Protocol),
+		AutoPort:                cfg.AutoPort,
+		TunInterface:            tunIface,
+		TunActive:               tunActive,
+		ExitReachable:           exitInfo.Reachable,
+		ExitIP:                  exitInfo.RawIP,
+		ExitIPMasked:            exitInfo.MaskedIP,
+		ExitCountry:             exitInfo.CountryCode,
+		ExitCountryName:         exitInfo.CountryName,
+		ExitTimezone:            exitInfo.Timezone,
+		ExitOrg:                 exitInfo.Org,
+		ExitNodeType:            exitInfo.NodeType,
+		ExitNodeLabel:           exitInfo.NodeLabel,
+		ExitLatencyMs:           exitInfo.LatencyMillis,
+		TimezoneMode:            cfg.TimezoneMode,
+		EffectiveTimezone:       effectiveTZ,
+		LocaleAlign:             cfg.LocaleAlign,
+		AutoStart:               c.adapter.IsAutoStartEnabled(),
+		GuardDesktopLaunch:      cfg.GuardDesktopLaunch,
+		ProtectIDEExtensions:    cfg.ProtectIDEExtensions,
+		FastTerminalLaunch:      cfg.FastTerminalLaunchEnabled(),
+		OnboardingDone:          cfg.OnboardingDone,
+		KernelAutoTask:          c.adapter.IsKernelAutoTaskInstalled(),
+		PoolCount:               len(cfg.UpstreamPool),
+		ProtectedIDEs:           protectedIDEs,
+		ExitRestricted:          exitInfo.Restricted,
+		StatusNote:              exitInfo.Message,
+		ClaudeCLIPath:           cliPath,
+		ClaudeAppPath:           appPath,
+		ClaudeAppInstalled:      appPath != "",
+		ClaudeAppRunning:        appRunning,
+		ClaudeAppFrozen:         frozen,
+		ElevationAvailable:      cfg.Enabled && c.adapter.ElevationAvailable(),
+		LastEventSummary:        lastEvSummary,
+		EventCount:              len(events),
+		UpdatedAt:               time.Now().Format("15:04:05"),
+		ProxyAppName:            proxyAppName,
+		RoutePathSummary:        routePathSummary,
+		RouteDiagReason:         diagReason,
+		RouteDiagAction:         diagAction,
+		LastDialError:           lastDialErrStr,
+		FreezeReason:            freezeReason,
+		WatchdogState:           wdState,
+		LeakEnforcedByKernel:    kernelWFP,
+		RouteConsistentVerified: routeVerified,
+		ExitProbeWarning:        probeWarning,
 	}
 
 	c.mu.Lock()
@@ -1120,27 +2188,56 @@ func (c *Controller) LastSnapshot() core.StatusSnapshot {
 }
 
 // RunSelfTest executes the honest 5-point anti-leak and IP purity drill:
-//  1. IPv4 direct bypass kernel check (3-state: Blocked / Unverified / Open)
-//  2. IPv6 direct bypass kernel check (3-state: Blocked / Unverified / Open)
+//  1. IPv4 direct bypass kernel check (3-state: Blocked / Unverified / Open; or Kernel WFP enforced)
+//  2. IPv6 direct bypass kernel check (3-state: Blocked / Unverified / Open; or Kernel WFP enforced)
 //  3. Proxy/Relay exit country, ASN (ISP vs Hosting), and timezone check
-//  4. Split-routing consistency check against claude.ai Cloudflare edge trace
+//  4. Split-routing consistency check against claude.ai Cloudflare edge trace (honest 3-state)
 //  5. Deep IP purity, native-vs-broadcast consistency, and RTT jitter score
 func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 	cfg := core.LoadConfig()
+	localProxy := c.detectLocalProxy(cfg, true)
 	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
-		_, _ = c.ensureRelayRunning(cfg)
+		if _, ext := c.hasExternalLiveRelay(cfg); !ext {
+			_, _ = c.ensureRelayRunning(cfg)
+		}
+	} else if cfg.ChannelMode == core.ChannelLocal && localProxy.Open {
+		if _, ext := c.hasExternalLiveRelay(cfg); !ext {
+			_, _ = c.ensureRelayRunning(cfg)
+		}
 	}
-	port, portOpen := c.resolveActiveChannelPort(cfg)
+	port, portOpen := c.resolveActiveChannelPortWithLocal(cfg, localProxy)
 
 	checkV4, directDetail := c.adapter.TestDirectLeakBlocked(ctx, port)
 	checkV6, ipv6Detail := c.adapter.TestIPv6LeakBlocked(ctx)
+	kernelWFP := c.adapter.IsKernelWFPActive()
+
+	directBlocked := checkV4 == core.LeakBlocked || checkV4 == core.LeakEnforcedByKernel
+	directVerified := checkV4 != core.LeakUnverified
+	ipv6Blocked := checkV6 == core.LeakBlocked || checkV6 == core.LeakEnforcedByKernel
+	ipv6Verified := checkV6 != core.LeakUnverified
+
+	if kernelWFP {
+		directBlocked = true
+		directVerified = true
+		if !strings.Contains(directDetail, "Windows WFP 内核防火墙已生效") {
+			directDetail = "Windows WFP 内核防火墙已生效（仅放行 127.0.0.0/8 本地回环，已封锁外部 IPv4 直连与 Fake-IP 旁路）"
+		}
+		ipv6Blocked = true
+		ipv6Verified = true
+		if !strings.Contains(ipv6Detail, "Windows WFP") {
+			ipv6Detail = "Windows WFP 内核防火墙已生效（ALEConnectV6 仅放行 ::1 本地回环，已封锁公网 IPv6 直连）"
+		}
+		c.mu.Lock()
+		c.lastSnapshot.LeakEnforcedByKernel = true
+		c.mu.Unlock()
+	}
 
 	res := core.SelfTestResult{
-		DirectLeakBlocked: checkV4 == core.LeakBlocked,
-		DirectVerified:    checkV4 != core.LeakUnverified,
-		IPv6LeakBlocked:   checkV6 == core.LeakBlocked,
-		IPv6Verified:      checkV6 != core.LeakUnverified,
-		RouteConsistent:   true,
+		DirectLeakBlocked: directBlocked,
+		DirectVerified:    directVerified,
+		IPv6LeakBlocked:   ipv6Blocked,
+		IPv6Verified:      ipv6Verified,
+		RouteConsistent:   false,
 		ChannelMode:       cfg.ChannelMode,
 		ProxyPort:         port,
 		DirectDetail:      directDetail,
@@ -1160,8 +2257,11 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, fullExitProbeTimeout(port))
-	exitInfo := core.ProbeExitViaProxy(probeCtx, port)
+	exitInfo := c.probeExit(probeCtx, port)
 	cancel()
+	if core.IsGuardRelayPort(port) && exitInfo.Protocol == "" {
+		exitInfo.Protocol = core.ProtoHTTP
+	}
 
 	if !exitInfo.Reachable {
 		core.ClearVerifiedExit()
@@ -1171,13 +2271,12 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 		return res
 	}
 
-	effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
 	res.ExitCountry = exitInfo.CountryCode
 	res.ExitCountryName = exitInfo.CountryName
 	res.ExitIP = exitInfo.RawIP
 	res.ExitIPMasked = exitInfo.MaskedIP
 	res.ExitNodeLabel = exitInfo.NodeLabel
-	res.EffectiveTimezone = effectiveTZ
+	res.EffectiveTimezone = core.ResolveEffectiveTimezone(cfg, exitInfo)
 	res.ExitRestricted = exitInfo.Restricted
 
 	if exitInfo.Restricted {
@@ -1189,43 +2288,62 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 		return res
 	}
 
-	routeCtx, cancelRoute := context.WithTimeout(ctx, 6*time.Second)
-	claudeIP, claudeCC, traceOK := core.ProbeDomainExitTrace(routeCtx, port, exitInfo.Protocol, "https://claude.ai/cdn-cgi/trace")
-	cancelRoute()
-
-	if traceOK {
-		if restricted, rName := core.IsRestrictedCountry(claudeCC); restricted {
+	split := c.applyClaudeSplitRoutingCheck(ctx, cfg, port, &exitInfo, false)
+	if split.Trace.Reachable {
+		if exitInfo.Restricted {
 			core.ClearVerifiedExit()
+			res.ExitRestricted = true
 			res.ProxyPassOK = false
 			res.RouteConsistent = false
-			res.RouteDetail = fmt.Sprintf("分流危险：常规出口为 %s，但 claude.ai 实际走向受限区 %s (%s)！", exitInfo.CountryCode, rName, claudeIP)
+			res.RouteDetail = exitInfo.Message
 			res.ProxyDetail = res.RouteDetail
 			core.AppendEvent("block", "自检发现分流规则漏配", res.RouteDetail)
 			return res
 		}
-		if !strings.EqualFold(claudeCC, exitInfo.CountryCode) {
-			res.RouteConsistent = true
-			res.RouteDetail = fmt.Sprintf("常规出口 %s，claude.ai 独立走向 %s (%s)", exitInfo.CountryCode, core.CountryDisplayName(claudeCC), claudeIP)
-		} else if claudeIP != "" && exitInfo.RawIP != "" && claudeIP != exitInfo.RawIP {
-			res.RouteConsistent = true
+		claudeCC := strings.ToUpper(strings.TrimSpace(split.Trace.Country))
+		claudeIP := strings.TrimSpace(split.Trace.RawIP)
+		res.RouteConsistent = true
+		if split.AlignedCountry {
+			res.RouteDetail = fmt.Sprintf("常规出口 %s，claude.ai 独立走向 %s (%s)，虚拟时区已自动对齐", split.OrigCountryCode, core.CountryDisplayName(claudeCC), claudeIP)
+		} else if claudeIP != "" && split.OrigRawIP != "" && claudeIP != split.OrigRawIP {
 			res.RouteDetail = fmt.Sprintf("claude.ai 已独立分流至 %s (%s)", core.CountryDisplayName(claudeCC), claudeIP)
 		} else {
-			res.RouteConsistent = true
 			res.RouteDetail = "claude.ai 路由出口与主节点一致"
 		}
 	} else {
-		res.RouteDetail = "未能读取边缘路由回执（出口国家校验已通过）"
+		// Honest 3-state: NEVER mark RouteConsistent=true when claude.ai trace failed or was edge-blocked.
+		res.RouteConsistent = false
+		if split.Trace.BlockedByEdge {
+			res.RouteDetail = fmt.Sprintf("%s（HTTP %d，主出口校验已通过）", claudeSplitUnverifiedWarning, split.Trace.StatusCode)
+		} else {
+			res.RouteDetail = claudeSplitUnverifiedWarning
+		}
 	}
 
-	purityCtx, cancelPurity := context.WithTimeout(ctx, 6500*time.Millisecond)
-	purity := core.ProbeIPPurity(purityCtx, port, exitInfo.Protocol, exitInfo)
-	cancelPurity()
-	core.ApplyPurityToExit(&exitInfo, purity)
-	res.Purity = &purity
+	effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
+	res.ExitCountry = exitInfo.CountryCode
+	res.ExitCountryName = exitInfo.CountryName
+	res.EffectiveTimezone = effectiveTZ
+
 	c.mu.Lock()
-	purityCopy := purity
-	c.lastPurity = &purityCopy
+	c.lastSnapshot.RouteConsistentVerified = split.Verified
+	c.lastSnapshot.ExitProbeWarning = split.Warning
 	c.mu.Unlock()
+
+	purityCtx, cancelPurity := context.WithTimeout(ctx, 6500*time.Millisecond)
+	var purity core.PurityResult
+	if c.probeExitFn == nil {
+		purity = core.ProbeIPPurity(purityCtx, port, exitInfo.Protocol, exitInfo)
+	}
+	cancelPurity()
+	if purity.Checked {
+		core.ApplyPurityToExit(&exitInfo, purity)
+		res.Purity = &purity
+		c.mu.Lock()
+		purityCopy := purity
+		c.lastPurity = &purityCopy
+		c.mu.Unlock()
+	}
 
 	if exitInfo.Restricted {
 		core.ClearVerifiedExit()
@@ -1355,12 +2473,19 @@ func (c *Controller) LaunchProfile(ctx context.Context, id string) error {
 		port = rPort
 		portOpen = true
 	} else {
+		localProxy := c.detectLocalProxy(cfg, true)
 		if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
-			if _, err := c.ensureRelayRunning(cfg); err != nil {
-				return err
+			if _, ext := c.hasExternalLiveRelay(cfg); !ext {
+				if _, err := c.ensureRelayRunning(cfg); err != nil {
+					return err
+				}
+			}
+		} else if cfg.ChannelMode == core.ChannelLocal && localProxy.Open {
+			if _, ext := c.hasExternalLiveRelay(cfg); !ext {
+				_, _ = c.ensureRelayRunning(cfg)
 			}
 		}
-		port, portOpen = c.resolveActiveChannelPort(cfg)
+		port, portOpen = c.resolveActiveChannelPortWithLocal(cfg, localProxy)
 		if !portOpen {
 			core.AppendEvent("block", "阻止分身裸连启动", fmt.Sprintf("分身=%s 未检测到可用通道", prof.Name))
 			return fmt.Errorf("未检测到可用代理或专属 IP 通道，已阻止启动分身「%s」防止真实 IP 暴露", prof.Name)
@@ -1372,10 +2497,16 @@ func (c *Controller) LaunchProfile(ctx context.Context, id string) error {
 		profileProbeTimeout = 8 * time.Second
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, profileProbeTimeout)
-	exitInfo := core.ProbeExitViaProxy(probeCtx, port)
+	exitInfo := c.probeExit(probeCtx, port)
 	cancel()
+	if core.IsGuardRelayPort(port) {
+		exitInfo.Protocol = core.ProtoHTTP
+	}
 
 	usingProfileUpstream := prof.ChannelMode == core.ProfileChannelUpstream && prof.Upstream.IsValid()
+	if !usingProfileUpstream && cfg.ChannelMode == core.ChannelLocal && exitInfo.Reachable && !exitInfo.Restricted {
+		_ = c.applyClaudeSplitRoutingCheck(ctx, cfg, port, &exitInfo, false)
+	}
 	if !exitInfo.Reachable {
 		if !usingProfileUpstream {
 			core.ClearVerifiedExit()
@@ -1481,13 +2612,22 @@ func (c *Controller) openClaudeDesktop(ctx context.Context, allowRestart bool, r
 	}
 
 	cfg := core.LoadConfig()
+	localProxy := c.detectLocalProxy(cfg, true)
 	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
-		if _, err := c.ensureRelayRunning(cfg); err != nil {
-			return OpenClaudeOutcome{}, err
+		if _, ext := c.hasExternalLiveRelay(cfg); !ext {
+			if _, err := c.ensureRelayRunning(cfg); err != nil {
+				return OpenClaudeOutcome{}, err
+			}
+		}
+	} else if cfg.ChannelMode == core.ChannelLocal && localProxy.Open {
+		if _, ext := c.hasExternalLiveRelay(cfg); !ext {
+			if _, err := c.ensureRelayRunning(cfg); err != nil {
+				return OpenClaudeOutcome{}, err
+			}
 		}
 	}
 
-	port, portOpen := c.resolveActiveChannelPort(cfg)
+	port, portOpen := c.resolveActiveChannelPortWithLocal(cfg, localProxy)
 	if !portOpen {
 		core.ClearVerifiedExit()
 		core.AppendEvent("block", "阻止桌面端裸连启动", "未检测到可用代理或专属 IP 通道")
@@ -1509,6 +2649,12 @@ func (c *Controller) openClaudeDesktop(ctx context.Context, allowRestart bool, r
 		probeCtx, cancel := context.WithTimeout(ctx, fullExitProbeTimeout(port))
 		exitInfo = c.probeExit(probeCtx, port)
 		cancel()
+		if core.IsGuardRelayPort(port) {
+			exitInfo.Protocol = core.ProtoHTTP
+		}
+		if exitInfo.Reachable && !exitInfo.Restricted && cfg.ChannelMode == core.ChannelLocal {
+			_ = c.applyClaudeSplitRoutingCheck(ctx, cfg, port, &exitInfo, false)
+		}
 	}
 
 	if !exitInfo.Reachable {
@@ -1534,6 +2680,7 @@ func (c *Controller) openClaudeDesktop(ctx context.Context, allowRestart bool, r
 			c.adapter.ThawClaudeDesktop()
 			c.clearFrozen()
 		}
+		c.clearGatewaySoftBlock()
 		if err := c.adapter.LaunchClaudeDesktopSafe(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign); err != nil {
 			return OpenClaudeOutcome{}, err
 		}
@@ -1556,6 +2703,7 @@ func (c *Controller) openClaudeDesktop(ctx context.Context, allowRestart bool, r
 			c.adapter.ThawClaudeDesktop()
 			c.clearFrozen()
 		}
+		c.clearGatewaySoftBlock()
 		if err := c.adapter.LaunchClaudeDesktopSafe(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign); err != nil {
 			return OpenClaudeOutcome{}, err
 		}
@@ -1577,6 +2725,7 @@ func (c *Controller) openClaudeDesktop(ctx context.Context, allowRestart bool, r
 		c.adapter.ThawClaudeDesktop()
 		c.clearFrozen()
 	}
+	c.clearGatewaySoftBlock()
 	if err := c.adapter.RestartClaudeDesktopSafe(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign); err != nil {
 		return OpenClaudeOutcome{}, err
 	}
@@ -1610,25 +2759,54 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 	}
 
 	keepAliveRelay := false
-	port, portOpen := c.resolveActiveChannelPort(cfg)
+	var localProxy detectedLocalProxy
+	if cfg.ChannelMode == core.ChannelLocal {
+		localProxy = c.detectLocalProxy(cfg, false)
+	}
+	port, portOpen := c.resolveActiveChannelPortWithLocal(cfg, localProxy)
+
+	var inProcRelay *core.RelayServer
+	defer func() {
+		if inProcRelay != nil {
+			inProcRelay.Stop()
+			core.DefaultTrafficMeter().Flush()
+		}
+	}()
 
 	if cfg.ChannelMode == core.ChannelUpstream && !portOpen && cfg.Upstream.IsValid() {
-		inProcRelay := core.NewRelayServer(
+		r := core.NewRelayServer(
 			cfg.Upstream,
 			c.adapter.DetectSystemProxyPort,
+			core.WithBackendMode(core.BackendUpstream),
 			core.WithAllowClaudeOnly(cfg.AllowClaudeOnly),
 			core.WithBackupUpstream(cfg.BackupUpstream),
 			core.WithTrafficMeter(core.DefaultTrafficMeter()),
 			core.WithTunActiveFunc(c.isTunActive),
+			core.WithSysEndpointsFunc(c.gatewaySysEndpoints),
+			core.WithCustomPortFunc(c.localCustomPort),
 		)
-		if rPort, err := inProcRelay.Start(); err == nil {
-			defer func() {
-				inProcRelay.Stop()
-				core.DefaultTrafficMeter().Flush()
-			}()
+		if rPort, err := r.Start(); err == nil {
+			inProcRelay = r
 			port = rPort
 			portOpen = true
 			keepAliveRelay = true
+		}
+	} else if cfg.ChannelMode == core.ChannelLocal && portOpen && !core.IsGuardRelayPort(port) {
+		// Furci GUI is not running: use HTTP/Mixed loopback local proxy directly without a daemon;
+		// bridge pure SOCKS5 or non-loopback system proxies through an in-process local gateway relay.
+		if !localProxy.Proto.SupportsHTTP() || !isLoopbackProxyHost(localProxy.Host) {
+			r := core.NewLocalGatewayRelay(
+				c.gatewaySysEndpoints,
+				c.localCustomPort,
+				core.WithTrafficMeter(core.DefaultTrafficMeter()),
+				core.WithTunActiveFunc(c.isTunActive),
+			)
+			if rPort, err := r.Start(); err == nil {
+				inProcRelay = r
+				port = rPort
+				portOpen = true
+				keepAliveRelay = true
+			}
 		}
 	}
 
@@ -1654,7 +2832,7 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 
 	var exitInfo core.ExitInfo
 	usedFastCache := false
-	if cfg.FastTerminalLaunchEnabled() && !c.isFrozen() {
+	if cfg.FastTerminalLaunchEnabled() && !c.isFrozen() && !keepAliveRelay {
 		if cached, ok := core.LoadFreshVerifiedExit(cfg, port, core.DefaultVerifiedExitMaxAge); ok {
 			exitInfo = cached
 			usedFastCache = true
@@ -1680,14 +2858,29 @@ func (c *Controller) runProtectedBinary(targetBin string, args []string, printBa
 		return 78
 	}
 
-	if cfg.ChannelMode == core.ChannelLocal && !exitInfo.Protocol.SupportsHTTP() {
-		core.ClearVerifiedExit()
-		core.AppendEvent("block", "拦截纯 SOCKS5 端口 CLI 启动", fmt.Sprintf("127.0.0.1:%d 仅支持 SOCKS5", port))
-		fmt.Fprintf(os.Stderr, "\n⛔ [Furci 防直连拦截] 本地端口 127.0.0.1:%d 只支持 SOCKS5，Claude Code 需要 HTTP 代理。\n   请在代理软件中改用 mixed / HTTP 端口，或在 Furci「网络」页配置专属静态 IP。\n\n", port)
-		return 78
+	// Pure SOCKS5 local proxy (e.g. manual CustomPort=10808 when GUI is closed): transparently
+	// bridge via an in-process HTTP->SOCKS5 local gateway relay instead of rejecting CLI launch.
+	if cfg.ChannelMode == core.ChannelLocal && !exitInfo.Protocol.SupportsHTTP() && inProcRelay == nil && !core.IsGuardRelayPort(port) {
+		r := core.NewLocalGatewayRelay(
+			c.gatewaySysEndpoints,
+			c.localCustomPort,
+			core.WithTrafficMeter(core.DefaultTrafficMeter()),
+			core.WithTunActiveFunc(c.isTunActive),
+		)
+		if rPort, err := r.Start(); err == nil {
+			inProcRelay = r
+			port = rPort
+			keepAliveRelay = true
+			exitInfo.Protocol = core.ProtoHTTP
+		} else {
+			core.ClearVerifiedExit()
+			core.AppendEvent("block", "启动本地 SOCKS5 桥接网关失败", err.Error())
+			fmt.Fprintf(os.Stderr, "\n⛔ [Furci 防直连拦截] 无法启动本地 SOCKS5 桥接网关: %v\n\n", err)
+			return 78
+		}
 	}
 
-	if !usedFastCache && !exitInfo.Restricted {
+	if !usedFastCache && !keepAliveRelay && !exitInfo.Restricted {
 		_ = core.SaveVerifiedExit(cfg, port, exitInfo)
 	}
 
@@ -1755,6 +2948,9 @@ func (c *Controller) ensureWatchdogRunning() {
 	ctx, cancel := context.WithCancel(context.Background())
 	c.cancelWatch = cancel
 	c.watchdogRun = true
+	if !c.frozen && c.watchdogState == "" {
+		c.watchdogState = WatchdogHealthy
+	}
 	c.mu.Unlock()
 
 	go c.watchdogLoop(ctx)
@@ -1765,14 +2961,16 @@ func (c *Controller) stopWatchdog() {
 	cancel := c.cancelWatch
 	c.cancelWatch = nil
 	c.watchdogRun = false
+	c.watchdogRefreshCh = nil
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 }
 
-// watchdogLoop combines zero-subprocess 2s stat/sysctl checks, 400ms debounced OS network
-// notifications, bare-launch safe takeover, proxy drop freeze, and mid-session restricted-region freeze.
+// watchdogLoop combines zero-subprocess 2s checks, 1.5s debounced OS network notifications,
+// 6s settling grace windows, 4-state health transitions (healthy/settling/degraded/frozen),
+// bare-launch safe takeover, gateway Fail-Closed soft-blocking, and restricted-region hard cut.
 func watchdogCfgSignature(cfg core.Config) string {
 	return fmt.Sprint(cfg.ChannelMode, cfg.AutoPort, cfg.CustomPort, cfg.Upstream.Key(), cfg.BackupUpstream.Key(), cfg.AllowClaudeOnly)
 }
@@ -1784,14 +2982,51 @@ func syncWatchdogCfgSig(prevSig, nextSig string, consecutiveProbeFails *int) str
 	return nextSig
 }
 
+func (c *Controller) enterDegraded(ctx context.Context, reason string) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "代理通道暂不可用，网关已暂停新连接"
+	}
+	core.ClearVerifiedExit()
+	c.clearSettling()
+
+	c.mu.RLock()
+	r := c.relay
+	wasDegraded := c.watchdogState == WatchdogDegraded
+	c.mu.RUnlock()
+
+	if r != nil {
+		r.SetSoftBlocked(true, reason)
+	}
+	c.setWatchdogState(WatchdogDegraded, reason)
+	if !wasDegraded {
+		core.AppendEvent("warn", "通道异常，网关软急停", reason)
+		if c.notify != nil {
+			c.notify("代理通道暂不可用", "本地守护网关已暂停放行新连接，等待自动恢复。")
+		}
+		c.triggerWatchdogRefresh(ctx)
+	}
+}
+
 func (c *Controller) freezeOnWatchdogExit(ctx context.Context, exitInfo core.ExitInfo) {
 	core.ClearVerifiedExit()
+	c.clearSettling()
 	if exitInfo.Restricted {
 		c.mu.Lock()
 		c.lastGoodExit = core.ExitInfo{}
 		c.lastGoodExitAt = time.Time{}
 		c.lastGoodExitKey = ""
+		c.lastGoodRouteVerified = false
+		r := c.relay
 		c.mu.Unlock()
+		if r != nil {
+			reason := strings.TrimSpace(exitInfo.Message)
+			if reason == "" {
+				reason = fmt.Sprintf("出口位于受限区：%s (%s)", exitInfo.CountryName, exitInfo.CountryCode)
+			}
+			r.SetSoftBlocked(true, reason)
+			r.CloseAllTunnels()
+		}
 	}
 	if c.adapter.FreezeClaudeDesktop() {
 		c.markFrozen(exitInfo.Message)
@@ -1799,22 +3034,33 @@ func (c *Controller) freezeOnWatchdogExit(ctx context.Context, exitInfo core.Exi
 		body := "检测到代理出口不可达，已暂停 Claude 桌面端。"
 		if exitInfo.Restricted {
 			title = "误切受限地区节点急停"
-			body = fmt.Sprintf("检测到出口切换至 %s (%s)，已紧急冻结 Claude 防止账号受限，切回合规节点后自动恢复。", exitInfo.CountryName, exitInfo.DisplayIP())
+			body = fmt.Sprintf("检测到出口切换至 %s (%s)，已紧急冻结 Claude 并切断现有连接，切回合规节点后自动恢复。", exitInfo.CountryName, exitInfo.DisplayIP())
 		}
 		core.AppendEvent("block", title, body)
 		if c.notify != nil {
 			c.notify(title, body)
 		}
-		c.RefreshStatus(ctx)
+		c.triggerWatchdogRefresh(ctx)
+	} else if exitInfo.Restricted {
+		c.setWatchdogState(WatchdogFrozen, exitInfo.Message)
+		title := "误切受限地区节点已切断连接"
+		body := fmt.Sprintf("检测到出口切换至 %s (%s)，已立即切断现有隧道并暂停网关放行，切回合规节点后自动恢复。", exitInfo.CountryName, exitInfo.DisplayIP())
+		core.AppendEvent("block", title, body)
+		if c.notify != nil {
+			c.notify(title, body)
+		}
+		c.triggerWatchdogRefresh(ctx)
 	}
 }
 
-// evaluateWatchdogProbe evaluates local channel health and outbound region/reachability for the watchdog.
-// Safety invariants:
-//   - !channelHealthy: freeze immediately on the 1st check.
-//   - exitInfo.Restricted && cfg.BlockRestrictedRegions: freeze immediately on the 1st detection and reset consecutiveProbeFails.
-//   - channelHealthy && !exitInfo.Reachable && !exitInfo.Restricted: debounce transient cross-border probe timeouts;
-//     strikes 1 and 2 do not freeze; strike >= 3 performs one immediate full ProbeExitViaProxy retry before freezing.
+// evaluateWatchdogProbe drives the 4-state watchdog (healthy / settling / degraded / frozen):
+//   - Settling (6s grace after network change): no freeze strikes counted; confirmed restricted region still hard-cuts.
+//   - Confirmed exitInfo.Restricted && cfg.BlockRestrictedRegions: immediate SetSoftBlocked + CloseAllTunnels + FreezeClaudeDesktop.
+//   - Non-restricted outage when unified gateway is active: enter Degraded (SetSoftBlocked Fail-Closed without SIGSTOP UI freeze),
+//     recheck every 5s, and clear soft-block on recovery.
+//   - Non-restricted outage without gateway: freeze Claude Desktop immediately on disconnect or after 3 failed strikes + retry.
+//   - ChannelUpstream ONLY: suppress transient external probe timeout when LastUpstreamRxAt < 15s && ConsecDialFails == 0.
+//   - ChannelLocal STRICT RED LINE: never suppress periodic country checks based on active traffic.
 func (c *Controller) evaluateWatchdogProbe(
 	ctx context.Context,
 	cfg core.Config,
@@ -1823,25 +3069,42 @@ func (c *Controller) evaluateWatchdogProbe(
 	probeDue bool,
 	consecutiveProbeFails *int,
 ) {
-	// 1. Instant freeze on proxy/relay disconnect
+	now := c.now()
+	inSettling := c.isInSettling(now)
+	hasGateway := c.hasActiveGateway()
+	currentlyFrozen := c.isFrozen()
+	wdState := c.getWatchdogState()
+	currentlyDegraded := !currentlyFrozen && wdState == WatchdogDegraded
+
+	// 1. Local proxy / relay disconnect
 	if !channelHealthy {
+		if inSettling && !currentlyFrozen {
+			// Within 6s post-network-change settling window: do not count strikes or freeze.
+			return
+		}
 		*consecutiveProbeFails = 0
 		core.ClearVerifiedExit()
-		if !c.isFrozen() {
+		if hasGateway {
+			if !currentlyFrozen {
+				c.enterDegraded(ctx, "代理通道断开，本地守护网关已暂停新连接")
+			}
+			return
+		}
+		if !currentlyFrozen {
 			if c.adapter.FreezeClaudeDesktop() {
 				c.markFrozen("代理断开急停")
 				core.AppendEvent("block", "代理断开触发急停", "已暂停 Claude 桌面端发包，恢复代理后自动解冻")
 				if c.notify != nil {
 					c.notify("Claude 防直连急停已触发", "检测到代理通道断开，已暂停 Claude 桌面端发包防止真实 IP 暴露。")
 				}
-				c.RefreshStatus(ctx)
+				c.triggerWatchdogRefresh(ctx)
 			}
 		}
 		return
 	}
 
-	// 2. Automatic thaw once a compliant non-restricted exit is restored (throttled via probeDue)
-	if c.isFrozen() {
+	// 2. Automatic thaw from Frozen once a compliant non-restricted exit is restored (throttled via probeDue)
+	if currentlyFrozen || wdState == WatchdogFrozen {
 		if !probeDue {
 			return
 		}
@@ -1850,8 +3113,13 @@ func (c *Controller) evaluateWatchdogProbe(
 		cancel()
 		if exitInfo.Reachable && (!cfg.BlockRestrictedRegions || !exitInfo.Restricted) {
 			*consecutiveProbeFails = 0
-			c.adapter.ThawClaudeDesktop()
-			c.clearFrozen()
+			if currentlyFrozen {
+				c.adapter.ThawClaudeDesktop()
+				c.clearFrozen()
+			}
+			c.clearGatewaySoftBlock()
+			c.setWatchdogState(WatchdogHealthy, "")
+			c.setWatchdogSoftWarning("")
 			if !exitInfo.Restricted {
 				_ = core.SaveVerifiedExit(cfg, port, exitInfo)
 			}
@@ -1859,15 +3127,50 @@ func (c *Controller) evaluateWatchdogProbe(
 			if c.notify != nil {
 				c.notify("Claude 防直连已恢复", fmt.Sprintf("检测到安全代理出口恢复 (%s)，已自动解除 Claude 桌面端暂停。", exitInfo.CountryName))
 			}
-			c.RefreshStatus(ctx)
+			c.triggerWatchdogRefresh(ctx)
 		} else {
 			core.ClearVerifiedExit()
 		}
 		return
 	}
 
-	// 3. Mid-session region drift & consecutive-timeout debounced check
+	// 3. Recovery from Degraded (gateway Fail-Closed soft-blocked; fast recheck every 5s)
+	if currentlyDegraded {
+		if !probeDue {
+			return
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, watchdogCountryProbeTimeout(port))
+		exitInfo := c.probeCountry(probeCtx, port)
+		cancel()
+		if cfg.BlockRestrictedRegions && exitInfo.Restricted {
+			*consecutiveProbeFails = 0
+			c.freezeOnWatchdogExit(ctx, exitInfo)
+			return
+		}
+		if exitInfo.Reachable {
+			*consecutiveProbeFails = 0
+			c.clearGatewaySoftBlock()
+			c.setWatchdogState(WatchdogHealthy, "")
+			c.setWatchdogSoftWarning("")
+			if !exitInfo.Restricted {
+				_ = core.SaveVerifiedExit(cfg, port, exitInfo)
+			}
+			core.AppendEvent("info", "代理通道恢复正常", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.DisplayIP()))
+			if c.notify != nil {
+				c.notify("Claude 防直连已恢复", fmt.Sprintf("检测到安全出口恢复 (%s)，本地守护网关已恢复放行。", exitInfo.CountryName))
+			}
+			c.triggerWatchdogRefresh(ctx)
+		} else {
+			core.ClearVerifiedExit()
+		}
+		return
+	}
+
+	// 4. Mid-session region drift & consecutive-timeout debounced check
 	if !probeDue {
+		if !inSettling && wdState == WatchdogSettling {
+			c.setWatchdogState(WatchdogHealthy, "")
+		}
 		return
 	}
 
@@ -1883,9 +3186,26 @@ func (c *Controller) evaluateWatchdogProbe(
 
 	if exitInfo.Reachable {
 		*consecutiveProbeFails = 0
+		c.clearSettling()
+		c.setWatchdogSoftWarning("")
+		c.setWatchdogState(WatchdogHealthy, "")
 		if !exitInfo.Restricted {
 			_ = core.SaveVerifiedExit(cfg, port, exitInfo)
 		}
+		return
+	}
+
+	// Settling grace window: do not count freeze strikes for non-restricted probe timeouts.
+	if inSettling {
+		return
+	}
+
+	// ChannelUpstream passive anti-false-freeze: if active upstream traffic received data
+	// within 15s and zero consecutive dial errors, record soft warning and skip freeze/degrade.
+	if shouldSuppressUpstreamProbeTimeout(cfg, c.relayHealthSnapshot(), now) {
+		*consecutiveProbeFails = 0
+		c.setWatchdogSoftWarning("外部出口探测超时，但专属通道实时流量正常")
+		c.setWatchdogState(WatchdogHealthy, "")
 		return
 	}
 
@@ -1905,9 +3225,18 @@ func (c *Controller) evaluateWatchdogProbe(
 	}
 	if retryInfo.Reachable {
 		*consecutiveProbeFails = 0
+		c.setWatchdogSoftWarning("")
+		c.setWatchdogState(WatchdogHealthy, "")
 		if !retryInfo.Restricted {
 			_ = core.SaveVerifiedExit(cfg, port, retryInfo)
 		}
+		return
+	}
+
+	if shouldSuppressUpstreamProbeTimeout(cfg, c.relayHealthSnapshot(), c.now()) {
+		*consecutiveProbeFails = 0
+		c.setWatchdogSoftWarning("外部出口探测超时，但专属通道实时流量正常")
+		c.setWatchdogState(WatchdogHealthy, "")
 		return
 	}
 
@@ -1915,6 +3244,10 @@ func (c *Controller) evaluateWatchdogProbe(
 		exitInfo = retryInfo
 	}
 	*consecutiveProbeFails = 0
+	if hasGateway {
+		c.enterDegraded(ctx, exitInfo.Message)
+		return
+	}
 	c.freezeOnWatchdogExit(ctx, exitInfo)
 }
 
@@ -1922,24 +3255,51 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 	netEvents := make(chan struct{}, 1)
 	go c.adapter.WatchNetworkChanges(ctx, netEvents)
 
+	refreshCh := make(chan struct{}, 1)
+	c.mu.Lock()
+	c.watchdogRefreshCh = refreshCh
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.watchdogRefreshCh == refreshCh {
+			c.watchdogRefreshCh = nil
+		}
+		c.mu.Unlock()
+	}()
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-refreshCh:
+				if ctx.Err() != nil {
+					return
+				}
+				c.RefreshStatus(ctx)
+			}
+		}
+	}()
+
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
-	const settle = 400 * time.Millisecond
+	const settle = watchdogNetEventDebounce
 	debounce := time.NewTimer(settle)
 	debounce.Stop()
 
 	type netState struct {
-		port    int
-		open    bool
-		tun     bool
-		sysPort int
-		at      time.Time
-		cfgSig  string
+		port      int
+		open      bool
+		localHost string
+		localPort int
+		at        time.Time
+		cfgSig    string
 	}
 	var st netState
 	var lastRegionProbe time.Time
 	var consecutiveProbeFails int
+	var lastObservedRouteGen uint64
+	var hasObservedRouteGen bool
 
 	checkNow := func(full bool) {
 		cfg := c.cfg.Get()
@@ -1953,11 +3313,13 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 
 		c.mu.RLock()
 		currentlyFrozen := c.frozen
+		wdState := c.watchdogState
 		lastTO := c.lastTakeover
 		c.mu.RUnlock()
 
 		appRunning := c.adapter.IsClaudeDesktopRunning()
-		if !currentlyFrozen && !appRunning {
+		health := c.relayHealthSnapshot()
+		if !currentlyFrozen && wdState != WatchdogFrozen && wdState != WatchdogDegraded && !health.SoftBlocked && !appRunning {
 			st = netState{}
 			consecutiveProbeFails = 0
 			return
@@ -1968,9 +3330,6 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 			syncWatchdogCfgSig(st.cfgSig, cfgSig, &consecutiveProbeFails)
 		}
 		channelHealthy := st.open
-		if cfg.ChannelMode == core.ChannelLocal {
-			channelHealthy = st.open && (st.tun || st.sysPort > 0)
-		}
 		stale := 30 * time.Second
 		if !channelHealthy {
 			stale = 6 * time.Second
@@ -1981,19 +3340,40 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 				port, open := c.resolveActiveChannelPort(cfg)
 				st = netState{port: port, open: open, at: time.Now(), cfgSig: cfgSig}
 			} else {
-				sysPort := c.adapter.DetectSystemProxyPort()
-				port, open := core.DetectProxyPort(cfg, func() int { return sysPort })
-				_, tun := c.adapter.DetectTunInterface()
-				st = netState{port: port, open: open, tun: tun, sysPort: sysPort, at: time.Now(), cfgSig: cfgSig}
+				local := c.detectLocalProxy(cfg, full)
+				if local.Open {
+					_, _ = c.ensureRelayRunning(cfg)
+				}
+				port, open := c.resolveActiveChannelPortWithLocal(cfg, local)
+				st = netState{
+					port:      port,
+					open:      open,
+					localHost: local.Host,
+					localPort: local.Port,
+					at:        time.Now(),
+					cfgSig:    cfgSig,
+				}
 			}
-		} else {
+		} else if cfg.ChannelMode == core.ChannelUpstream {
 			st.open = core.IsLocalPortOpen(st.port, 300*time.Millisecond)
+		} else {
+			gwOpen := core.IsLocalPortOpen(st.port, 300*time.Millisecond)
+			localOpen := isEndpointTCPReachable(st.localHost, st.localPort, 300*time.Millisecond)
+			if !localOpen {
+				// Re-discover immediately in case the user switched local proxy apps/ports.
+				local := c.detectLocalProxy(cfg, true)
+				st.localHost, st.localPort, localOpen = local.Host, local.Port, local.Open
+				if localOpen {
+					_, _ = c.ensureRelayRunning(cfg)
+				}
+				st.port, st.open = c.resolveActiveChannelPortWithLocal(cfg, local)
+			} else {
+				st.open = gwOpen && localOpen
+			}
 		}
 
+		// Pure local proxy port mode with a healthy local proxy is healthy (no TUN or system proxy required).
 		channelHealthy = st.open
-		if cfg.ChannelMode == core.ChannelLocal {
-			channelHealthy = st.open && (st.tun || st.sysPort > 0)
-		}
 
 		// 1. Bare-launch detection & automatic safe takeover when Claude Desktop is opened directly from Dock/Desktop
 		if !currentlyFrozen && appRunning && cfg.GuardDesktopLaunch && time.Since(lastTO) > 15*time.Second {
@@ -2009,14 +3389,28 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 						if c.notify != nil {
 							c.notify("已阻止 Claude 裸奔发包", "检测到代理未就绪时直接打开了 Claude，已自动暂停进程防止真实 IP 暴露。")
 						}
-						c.RefreshStatus(ctx)
+						c.triggerWatchdogRefresh(ctx)
 					}
 					return
 				}
 
-				probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-				exitInfo := c.probeExit(probeCtx, st.port)
-				cancel()
+				var exitInfo core.ExitInfo
+				reused := false
+				if cached, ok := core.LoadFreshVerifiedExit(cfg, st.port, core.DefaultVerifiedExitMaxAge); ok {
+					exitInfo = cached
+					reused = true
+				}
+				if !reused {
+					probeCtx, cancel := context.WithTimeout(ctx, fullExitProbeTimeout(st.port))
+					exitInfo = c.probeExit(probeCtx, st.port)
+					cancel()
+					if core.IsGuardRelayPort(st.port) {
+						exitInfo.Protocol = core.ProtoHTTP
+					}
+					if exitInfo.Reachable && !exitInfo.Restricted && cfg.ChannelMode == core.ChannelLocal {
+						_ = c.applyClaudeSplitRoutingCheck(ctx, cfg, st.port, &exitInfo, false)
+					}
+				}
 				if exitInfo.Reachable && (!cfg.BlockRestrictedRegions || !exitInfo.Restricted) {
 					if !exitInfo.Restricted {
 						_ = core.SaveVerifiedExit(cfg, st.port, exitInfo)
@@ -2031,20 +3425,12 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 							if c.notify != nil {
 								c.notify("Claude 已自动切换为受保护模式", fmt.Sprintf("已自动注入防直连代理锁与虚拟时区 (%s)。", exitInfo.CountryName))
 							}
-							c.RefreshStatus(ctx)
+							c.triggerWatchdogRefresh(ctx)
 							return
 						}
 					}
 				} else if exitInfo.Restricted {
-					core.ClearVerifiedExit()
-					if c.adapter.FreezeClaudeDesktop() {
-						c.markFrozen("受限地区急停")
-						core.AppendEvent("block", "阻止受限地区裸开桌面端", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.DisplayIP()))
-						if c.notify != nil {
-							c.notify("Claude 地域红线急停", fmt.Sprintf("检测到当前节点位于 %s，已冻结桌面端防止封号。", exitInfo.CountryName))
-						}
-						c.RefreshStatus(ctx)
-					}
+					c.freezeOnWatchdogExit(ctx, exitInfo)
 					return
 				} else {
 					core.ClearVerifiedExit()
@@ -2053,7 +3439,18 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		}
 
 		now := c.now()
-		probeDue := watchdogProbeDue(currentlyFrozen, full, lastRegionProbe, now)
+		health = c.relayHealthSnapshot()
+		routeGenUnchanged := hasObservedRouteGen && health.RouteGeneration == lastObservedRouteGen
+		effectiveState := c.getWatchdogState()
+		if currentlyFrozen {
+			effectiveState = WatchdogFrozen
+		}
+		probeDue := watchdogProbeDueForState(cfg, effectiveState, full, health, routeGenUnchanged, lastRegionProbe, now)
+		if hasObservedRouteGen && health.RouteGeneration != lastObservedRouteGen && cfg.ChannelMode == core.ChannelUpstream {
+			probeDue = true
+		}
+		lastObservedRouteGen = health.RouteGeneration
+		hasObservedRouteGen = true
 		if probeDue {
 			lastRegionProbe = now
 		}
@@ -2066,12 +3463,15 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 			return
 		case <-netEvents:
 			core.ClearVerifiedExit()
+			c.enterSettling(c.now())
 			debounce.Reset(settle)
 		case <-debounce.C:
 			core.ClearVerifiedExit()
 			c.forgetLocalProxies()
+			c.enterSettling(c.now())
+			consecutiveProbeFails = 0
 			checkNow(true)
-			c.RefreshStatus(ctx)
+			c.triggerWatchdogRefresh(ctx)
 		case <-ticker.C:
 			checkNow(false)
 		}

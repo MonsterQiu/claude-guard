@@ -40,8 +40,24 @@ func (u UpstreamConfig) Key() string {
 		u.Password,
 		strings.ToLower(strings.TrimSpace(u.DialMode)),
 	)
+	sni := strings.ToLower(strings.TrimSpace(u.SNI))
+	spki := strings.TrimSpace(u.SPKIPin)
+	if sni != "" || spki != "" {
+		raw += "|" + sni + "|" + spki
+	}
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:8])
+}
+
+// IsValidProtocol reports whether proto is one of ValidProtocols.
+func IsValidProtocol(proto string) bool {
+	p := strings.ToLower(strings.TrimSpace(proto))
+	for _, v := range ValidProtocols {
+		if p == v {
+			return true
+		}
+	}
+	return false
 }
 
 // MaskedSummary formats a screenshot-safe summary of the upstream node without exposing credentials.
@@ -118,21 +134,19 @@ func ParseProxyLine(raw string) (UpstreamConfig, error) {
 			proto = UpstreamProtoHTTPS
 		case "socks5", "socks5h", "socks":
 			proto = UpstreamProtoSOCKS5
+		case "socks5s", "socks5+tls":
+			proto = UpstreamProtoSOCKS5S
 		default:
-			return UpstreamConfig{}, fmt.Errorf("暂不支持的代理协议 %q（支持 HTTP / HTTPS / SOCKS5）", scheme)
+			return UpstreamConfig{}, fmt.Errorf("暂不支持的代理协议 %q（支持 HTTP / HTTPS / SOCKS5 / SOCKS5S）", scheme)
 		}
 	}
 
-	// Strip trailing path or slash if someone pasted a URL with "/"
-	if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
-		rest = rest[:slashIdx]
-	}
-
 	// Case 1: user:pass@host:port (only if the segment after the last '@' is a valid host:port,
-	// so raw '@' characters inside host:port:user:p@ss passwords fall through cleanly to Case 3)
+	// so raw '@' characters inside host:port:user:p@ss passwords fall through cleanly to Case 3;
+	// strip trailing '/' ONLY from hostPort so passwords containing '/' are preserved intact).
 	if atIdx := strings.LastIndexByte(rest, '@'); atIdx > 0 {
 		userInfo := rest[:atIdx]
-		hostPort := rest[atIdx+1:]
+		hostPort := stripTrailingSlashPath(rest[atIdx+1:])
 		if host, port, err := splitHostPortStrict(hostPort); err == nil {
 			var user, pass string
 			if colon := strings.IndexByte(userInfo, ':'); colon >= 0 {
@@ -171,7 +185,11 @@ func ParseProxyLine(raw string) (UpstreamConfig, error) {
 		host := rest[1:endBracket]
 		after := rest[endBracket+2:]
 		parts := strings.SplitN(after, ":", 3)
-		port, err := parsePort(parts[0])
+		portStr := parts[0]
+		if len(parts) == 1 {
+			portStr = stripTrailingSlashPath(portStr)
+		}
+		port, err := parsePort(portStr)
 		if err != nil {
 			return UpstreamConfig{}, err
 		}
@@ -189,7 +207,7 @@ func ParseProxyLine(raw string) (UpstreamConfig, error) {
 	parts := strings.SplitN(rest, ":", 4)
 	switch len(parts) {
 	case 2:
-		port, err := parsePort(parts[1])
+		port, err := parsePort(stripTrailingSlashPath(parts[1]))
 		if err != nil {
 			return UpstreamConfig{}, err
 		}
@@ -207,7 +225,7 @@ func ParseProxyLine(raw string) (UpstreamConfig, error) {
 		port, err := parsePort(parts[1])
 		if err != nil {
 			// Also handle user:pass:host:port if someone reversed the order
-			if pAlt, errAlt := parsePort(parts[3]); errAlt == nil && strings.TrimSpace(parts[2]) != "" {
+			if pAlt, errAlt := parsePort(stripTrailingSlashPath(parts[3])); errAlt == nil && strings.TrimSpace(parts[2]) != "" {
 				return UpstreamConfig{
 					Protocol: proto,
 					Host:     strings.TrimSpace(parts[2]),
@@ -234,6 +252,13 @@ func ParseProxyLine(raw string) (UpstreamConfig, error) {
 	default:
 		return UpstreamConfig{}, fmt.Errorf("无法识别格式，支持 host:port:账号:密码 或 socks5://账号:密码@host:port")
 	}
+}
+
+func stripTrailingSlashPath(s string) string {
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		return s[:idx]
+	}
+	return s
 }
 
 func splitHostPortStrict(hp string) (string, int, error) {

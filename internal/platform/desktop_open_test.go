@@ -20,7 +20,12 @@ type interactiveOpenAdapter struct {
 	lastLocale   bool
 }
 
-func (a *interactiveOpenAdapter) FindClaudeDesktopApp() string { return "/Applications/Claude.app" }
+func (a *interactiveOpenAdapter) DetectSystemProxyPort() int              { return 0 }
+func (a *interactiveOpenAdapter) DetectSystemProxies() []OSProxyCandidate { return nil }
+func (a *interactiveOpenAdapter) DetectLocalProxyAppName(int) string      { return "" }
+func (a *interactiveOpenAdapter) IsKernelWFPActive() bool                 { return false }
+func (a *interactiveOpenAdapter) DisableKernelFirewall()                  {}
+func (a *interactiveOpenAdapter) FindClaudeDesktopApp() string            { return "/Applications/Claude.app" }
 func (a *interactiveOpenAdapter) InspectClaudeDesktop(string, int, string) ClaudeDesktopRunState {
 	return a.state
 }
@@ -90,7 +95,11 @@ func TestOpenClaudeDesktopInteractivePromptsAndFocus(t *testing.T) {
 			probeHits.Add(1)
 			return usExit
 		},
+		domainTraceFn: func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
+			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "198.51.100.42"}
+		},
 	}
+	defer ctrl.Shutdown()
 
 	// 1. Not running -> launches fresh without prompting.
 	out, err := ctrl.OpenClaudeDesktopInteractive(context.Background(), false)

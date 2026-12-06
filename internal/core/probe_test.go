@@ -191,12 +191,15 @@ func newHTTPForwardProxy(t *testing.T) int {
 	return proxySrv.Listener.Addr().(*net.TCPAddr).Port
 }
 
-func TestProbeTraceURLOrderPrefersDNSFree1111(t *testing.T) {
+func TestProbeTraceURLOrderPrefersDomainBeforeRawIP(t *testing.T) {
 	if len(probeTraceURLs) < 2 {
 		t.Fatalf("expected at least 2 trace URLs, got %v", probeTraceURLs)
 	}
-	if probeTraceURLs[0] != "https://1.1.1.1/cdn-cgi/trace" {
-		t.Fatalf("probeTraceURLs[0] = %q, want https://1.1.1.1/cdn-cgi/trace", probeTraceURLs[0])
+	if probeTraceURLs[0] != "https://www.cloudflare.com/cdn-cgi/trace" {
+		t.Fatalf("probeTraceURLs[0] = %q, want https://www.cloudflare.com/cdn-cgi/trace", probeTraceURLs[0])
+	}
+	if probeTraceURLs[1] != "https://1.1.1.1/cdn-cgi/trace" {
+		t.Fatalf("probeTraceURLs[1] = %q, want https://1.1.1.1/cdn-cgi/trace", probeTraceURLs[1])
 	}
 }
 

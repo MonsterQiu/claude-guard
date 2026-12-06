@@ -27,18 +27,22 @@ type mockWatchdogAdapter struct {
 	thaws   int
 }
 
-func (m *mockWatchdogAdapter) DetectSystemProxyPort() int         { return 0 }
-func (m *mockWatchdogAdapter) DetectTunInterface() (string, bool) { return "", false }
-func (m *mockWatchdogAdapter) KernelLockMode() string             { return "test-lock" }
-func (m *mockWatchdogAdapter) FindRealClaudeCLI(string) string    { return "/usr/local/bin/claude" }
-func (m *mockWatchdogAdapter) FindClaudeDesktopApp() string       { return "/Applications/Claude.app" }
-func (m *mockWatchdogAdapter) IsClaudeDesktopRunning() bool       { return true }
-func (m *mockWatchdogAdapter) IDEWrapperPath() string             { return "" }
-func (m *mockWatchdogAdapter) IsAutoStartEnabled() bool           { return false }
-func (m *mockWatchdogAdapter) IsKernelAutoTaskInstalled() bool    { return false }
-func (m *mockWatchdogAdapter) ElevationAvailable() bool           { return false }
-func (m *mockWatchdogAdapter) FreezeClaudeDesktop() bool          { m.freezes++; return true }
-func (m *mockWatchdogAdapter) ThawClaudeDesktop() bool            { m.thaws++; return true }
+func (m *mockWatchdogAdapter) DetectSystemProxyPort() int              { return 0 }
+func (m *mockWatchdogAdapter) DetectSystemProxies() []OSProxyCandidate { return nil }
+func (m *mockWatchdogAdapter) DetectLocalProxyAppName(int) string      { return "" }
+func (m *mockWatchdogAdapter) IsKernelWFPActive() bool                 { return false }
+func (m *mockWatchdogAdapter) DetectTunInterface() (string, bool)      { return "", false }
+func (m *mockWatchdogAdapter) KernelLockMode() string                  { return "test-lock" }
+func (m *mockWatchdogAdapter) FindRealClaudeCLI(string) string         { return "/usr/local/bin/claude" }
+func (m *mockWatchdogAdapter) FindClaudeDesktopApp() string            { return "/Applications/Claude.app" }
+func (m *mockWatchdogAdapter) IsClaudeDesktopRunning() bool            { return true }
+func (m *mockWatchdogAdapter) IDEWrapperPath() string                  { return "" }
+func (m *mockWatchdogAdapter) IsAutoStartEnabled() bool                { return false }
+func (m *mockWatchdogAdapter) IsKernelAutoTaskInstalled() bool         { return false }
+func (m *mockWatchdogAdapter) ElevationAvailable() bool                { return false }
+func (m *mockWatchdogAdapter) DisableKernelFirewall()                  {}
+func (m *mockWatchdogAdapter) FreezeClaudeDesktop() bool               { m.freezes++; return true }
+func (m *mockWatchdogAdapter) ThawClaudeDesktop() bool                 { m.thaws++; return true }
 
 // TestRecoverFreezeLeftByACrash checks what a guard starting after a crash
 // does with Claude Desktop frozen by its predecessor: thaw it when protection
@@ -144,7 +148,11 @@ func TestWatchdogExitDebounceAndRestrictedImmediateFreeze(t *testing.T) {
 			fullRetryCalls++
 			return fullProbeResult
 		},
+		domainTraceFn: func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
+			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "198.51.100.42"}
+		},
 	}
+	defer ctrl.Shutdown()
 
 	ctx := context.Background()
 	strikes := 2
@@ -157,21 +165,21 @@ func TestWatchdogExitDebounceAndRestrictedImmediateFreeze(t *testing.T) {
 		t.Fatalf("HK restricted exit must freeze on strike 1 and reset counter: frozen=%v freezes=%d strikes=%d", ctrl.isFrozen(), adapter.freezes, strikes)
 	}
 
-	// Compliant US exit thaws Claude cleanly.
+	// Compliant US exit thaws Claude cleanly and clears soft-block.
 	countryProbeResult = usExit
 	fullProbeResult = usExit
 	ctrl.evaluateWatchdogProbe(ctx, cfg, port, true, true, &strikes)
-	if ctrl.isFrozen() || adapter.thaws != 1 {
-		t.Fatalf("expected compliant exit to thaw Claude: frozen=%v thaws=%d", ctrl.isFrozen(), adapter.thaws)
+	if ctrl.isFrozen() || adapter.thaws != 1 || ctrl.getWatchdogState() != WatchdogHealthy {
+		t.Fatalf("expected compliant exit to thaw Claude: frozen=%v thaws=%d state=%q", ctrl.isFrozen(), adapter.thaws, ctrl.getWatchdogState())
 	}
 
-	// (b) 1 or 2 transient !Reachable probes while channelHealthy do NOT freeze; recovery resets counter.
+	// (b) 1 or 2 transient !Reachable probes while channelHealthy do NOT freeze or degrade; recovery resets counter.
 	fullRetryCalls = 0
 	countryProbeResult = timeoutExit
 	ctrl.evaluateWatchdogProbe(ctx, cfg, port, true, true, &strikes)
 	ctrl.evaluateWatchdogProbe(ctx, cfg, port, true, true, &strikes)
-	if ctrl.isFrozen() || adapter.freezes != 1 || strikes != 2 || fullRetryCalls != 0 {
-		t.Fatalf("strikes 1-2 must not freeze or retry: frozen=%v freezes=%d strikes=%d retries=%d", ctrl.isFrozen(), adapter.freezes, strikes, fullRetryCalls)
+	if ctrl.isFrozen() || ctrl.isWatchdogDegraded() || adapter.freezes != 1 || strikes != 2 || fullRetryCalls != 0 {
+		t.Fatalf("strikes 1-2 must not freeze/degrade or retry: frozen=%v degraded=%v freezes=%d strikes=%d retries=%d", ctrl.isFrozen(), ctrl.isWatchdogDegraded(), adapter.freezes, strikes, fullRetryCalls)
 	}
 
 	// Recovery on next probe resets strikes to 0.
@@ -191,43 +199,57 @@ func TestWatchdogExitDebounceAndRestrictedImmediateFreeze(t *testing.T) {
 		t.Fatalf("config signature change must reset strikes to 0, got %d", strikes)
 	}
 
-	// (d) 3rd strike retry succeeding avoids freezing and resets strikes to 0.
+	// (d) 3rd strike retry succeeding avoids freezing/degrading and resets strikes to 0.
 	countryProbeResult = timeoutExit
 	fullProbeResult = usExit
 	fullRetryCalls = 0
 	ctrl.evaluateWatchdogProbe(ctx, cfg, port, true, true, &strikes) // strike 1
 	ctrl.evaluateWatchdogProbe(ctx, cfg, port, true, true, &strikes) // strike 2
 	ctrl.evaluateWatchdogProbe(ctx, cfg, port, true, true, &strikes) // strike 3 -> immediate retry succeeds
-	if ctrl.isFrozen() || adapter.freezes != 1 || strikes != 0 || fullRetryCalls != 1 {
-		t.Fatalf("3rd strike retry recovery failed: frozen=%v freezes=%d strikes=%d retries=%d", ctrl.isFrozen(), adapter.freezes, strikes, fullRetryCalls)
+	if ctrl.isFrozen() || ctrl.isWatchdogDegraded() || adapter.freezes != 1 || strikes != 0 || fullRetryCalls != 1 {
+		t.Fatalf("3rd strike retry recovery failed: frozen=%v degraded=%v freezes=%d strikes=%d retries=%d", ctrl.isFrozen(), ctrl.isWatchdogDegraded(), adapter.freezes, strikes, fullRetryCalls)
 	}
 
-	// (c) 3 consecutive !Reachable probes (+ failed retry) DO freeze Claude.
+	// (c) With unified gateway active, 3 consecutive !Reachable probes + failed retry enter Degraded (Fail-Closed soft-block without SIGSTOP).
 	countryProbeResult = timeoutExit
 	fullProbeResult = timeoutExit
 	fullRetryCalls = 0
 	ctrl.evaluateWatchdogProbe(ctx, cfg, port, true, true, &strikes) // strike 1
 	ctrl.evaluateWatchdogProbe(ctx, cfg, port, true, true, &strikes) // strike 2
-	if ctrl.isFrozen() {
-		t.Fatal("must not freeze before strike 3")
+	if ctrl.isFrozen() || ctrl.isWatchdogDegraded() {
+		t.Fatal("must not freeze or degrade before strike 3")
 	}
-	ctrl.evaluateWatchdogProbe(ctx, cfg, port, true, true, &strikes) // strike 3 + failed retry -> freeze
-	// Note: freezeOnWatchdogExit calls RefreshStatus, so fullRetryCalls == 2 (1 retry + 1 RefreshStatus).
-	if !ctrl.isFrozen() || adapter.freezes != 2 || fullRetryCalls < 1 {
-		t.Fatalf("3 consecutive failed probes + failed retry must freeze: frozen=%v freezes=%d retries=%d", ctrl.isFrozen(), adapter.freezes, fullRetryCalls)
+	ctrl.evaluateWatchdogProbe(ctx, cfg, port, true, true, &strikes) // strike 3 + failed retry -> Degraded
+	if ctrl.isFrozen() || !ctrl.isWatchdogDegraded() || adapter.freezes != 1 || fullRetryCalls < 1 {
+		t.Fatalf("with gateway, 3 failed probes must enter Degraded without SIGSTOP: frozen=%v degraded=%v freezes=%d retries=%d", ctrl.isFrozen(), ctrl.isWatchdogDegraded(), adapter.freezes, fullRetryCalls)
+	}
+	if blocked, _ := ctrl.relay.IsSoftBlocked(); !blocked {
+		t.Fatal("Degraded state must set gateway soft-block Fail-Closed")
 	}
 
-	// Thaw again, then verify !channelHealthy still freezes immediately on strike 1.
+	// Compliant probe recovers Degraded -> Healthy and clears gateway soft-block.
 	countryProbeResult = usExit
 	fullProbeResult = usExit
 	ctrl.evaluateWatchdogProbe(ctx, cfg, port, true, true, &strikes)
-	if ctrl.isFrozen() {
-		t.Fatal("expected thaw before disconnect check")
+	if ctrl.isWatchdogDegraded() || ctrl.getWatchdogState() != WatchdogHealthy {
+		t.Fatalf("expected recovery from Degraded -> Healthy, got state=%q", ctrl.getWatchdogState())
 	}
+	if blocked, _ := ctrl.relay.IsSoftBlocked(); blocked {
+		t.Fatal("recovery from Degraded must clear gateway soft-block")
+	}
+
+	// !channelHealthy with gateway enters Degraded immediately without SIGSTOP; without gateway falls back to Freeze.
 	strikes = 1
 	ctrl.evaluateWatchdogProbe(ctx, cfg, port, false, false, &strikes)
-	if !ctrl.isFrozen() || adapter.freezes != 3 || strikes != 0 {
-		t.Fatalf("!channelHealthy must freeze immediately on 1st check: frozen=%v freezes=%d strikes=%d", ctrl.isFrozen(), adapter.freezes, strikes)
+	if ctrl.isFrozen() || !ctrl.isWatchdogDegraded() || adapter.freezes != 1 || strikes != 0 {
+		t.Fatalf("!channelHealthy with gateway must enter Degraded without SIGSTOP: frozen=%v degraded=%v freezes=%d strikes=%d", ctrl.isFrozen(), ctrl.isWatchdogDegraded(), adapter.freezes, strikes)
+	}
+	ctrl.stopRelay()
+	ctrl.setWatchdogState(WatchdogHealthy, "")
+	strikes = 1
+	ctrl.evaluateWatchdogProbe(ctx, cfg, port, false, false, &strikes)
+	if !ctrl.isFrozen() || adapter.freezes != 2 || strikes != 0 {
+		t.Fatalf("!channelHealthy without gateway must freeze immediately on 1st check: frozen=%v freezes=%d strikes=%d", ctrl.isFrozen(), adapter.freezes, strikes)
 	}
 }
 
@@ -262,7 +284,11 @@ func TestRefreshStatusTransientSpikeSmoothing(t *testing.T) {
 		profileRelays: map[string]*core.RelayServer{},
 		nowFn:         func() time.Time { return now },
 		probeExitFn:   func(context.Context, int) core.ExitInfo { return currentExit },
+		domainTraceFn: func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
+			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "198.51.100.42"}
+		},
 	}
+	defer ctrl.Shutdown()
 
 	goodExit := core.ExitInfo{
 		Reachable:   true,
@@ -379,7 +405,11 @@ func TestWatchdogThawProbeThrottlingAndRelayBudgets(t *testing.T) {
 		probeExitFn: func(context.Context, int) core.ExitInfo {
 			return core.ExitInfo{Reachable: true, CountryCode: "US", CountryName: "美国", RawIP: "9.249.125.89"}
 		},
+		domainTraceFn: func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
+			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "9.249.125.89"}
+		},
 	}
+	defer ctrl.Shutdown()
 	ctrl.markFrozen("测试冻结")
 
 	strikes := 0

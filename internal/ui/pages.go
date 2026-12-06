@@ -22,6 +22,7 @@ func (d *DesktopUI) overviewPage(c *ui.Context, p palette) {
 		return
 	}
 	d.heroCard(c, p)
+	d.diagNoticeBar(c, p)
 
 	ui.Row(c).Gap(12).Children(func() {
 		v, cap, tn := d.channelTile()
@@ -40,6 +41,216 @@ func (d *DesktopUI) overviewPage(c *ui.Context, p palette) {
 		d.usageStrip(c, p)
 	}
 	d.recentActivity(c, p)
+}
+
+func (d *DesktopUI) localProxyDisplayName() string {
+	if app := strings.TrimSpace(d.snap.ProxyAppName); app != "" {
+		return app
+	}
+	return "本地代理"
+}
+
+// routeDiagBannerState derives a concise 1-line diagnostic notice and recovery action
+// from StatusSnapshot. Returns ok=false when there is nothing actionable to report.
+func (d *DesktopUI) routeDiagBannerState() (ok bool, tn tone, reason, tooltip, actionLabel, actionKind string) {
+	s := d.snap
+	ws := strings.ToLower(strings.TrimSpace(s.WatchdogState))
+	freezeReason := strings.TrimSpace(s.FreezeReason)
+	diagReason := strings.TrimSpace(s.RouteDiagReason)
+	dialErr := strings.TrimSpace(s.LastDialError)
+	probeWarn := strings.TrimSpace(s.ExitProbeWarning)
+	rawAction := strings.TrimSpace(s.RouteDiagAction)
+	lowerAction := strings.ToLower(rawAction)
+
+	if lowerAction == "none" || rawAction == "无需操作" {
+		diagReason = ""
+	}
+
+	switch {
+	case freezeReason != "":
+		reason = freezeReason
+		tn = toneBad
+	case diagReason != "":
+		reason = diagReason
+		if s.ClaudeAppFrozen || ws == "frozen" || s.ExitRestricted {
+			tn = toneBad
+		} else {
+			tn = toneWarn
+		}
+	case !s.ExitReachable && dialErr != "":
+		reason = dialErr
+		tn = toneWarn
+	case probeWarn != "":
+		reason = probeWarn
+		tn = toneWarn
+	default:
+		return false, toneNeutral, "", "", "", ""
+	}
+
+	tooltip = reason
+	if dialErr != "" && dialErr != reason {
+		tooltip = reason + "\n" + dialErr
+	}
+
+	switch {
+	case lowerAction == "config" || lowerAction == "configure" || lowerAction == "upstream" ||
+		lowerAction == "configure_upstream" || lowerAction == "edit_upstream" ||
+		lowerAction == "open_upstream" || lowerAction == "switch_upstream" ||
+		strings.Contains(rawAction, "配置") || strings.Contains(rawAction, "专属") || strings.Contains(rawAction, "核对"):
+		actionKind = "config"
+		actionLabel = "配置节点"
+		if strings.Contains(rawAction, "改用专属") {
+			actionLabel = "改用专属 IP"
+		}
+	case lowerAction == "selftest" || lowerAction == "self_test" || lowerAction == "diagnose" ||
+		lowerAction == "diag" || lowerAction == "test" ||
+		strings.Contains(rawAction, "自检") || strings.Contains(rawAction, "验证"):
+		actionKind = "selftest"
+		actionLabel = "运行自检"
+	case lowerAction == "subscription" || lowerAction == "refresh_subscription" ||
+		lowerAction == "update_subscription" || strings.Contains(rawAction, "订阅"):
+		if s.SubscriptionURL != "" {
+			actionKind = "subscription"
+			actionLabel = "更新订阅"
+		} else {
+			actionKind = "config"
+			actionLabel = "配置节点"
+		}
+	case lowerAction == "elevate" || lowerAction == "enable_wfp" || strings.Contains(rawAction, "管理员"):
+		actionKind = "elevate"
+		actionLabel = "以管理员启用"
+	case lowerAction == "network" || lowerAction == "open_network" || strings.Contains(rawAction, "网络"):
+		if d.page == pageNetwork {
+			actionKind = "refresh"
+			actionLabel = "刷新重测"
+		} else {
+			actionKind = "network"
+			actionLabel = "查看网络"
+		}
+	case lowerAction == "refresh" || lowerAction == "retry" || lowerAction == "probe" ||
+		lowerAction == "reprobe" || lowerAction == "unfreeze" ||
+		strings.Contains(rawAction, "刷新") || strings.Contains(rawAction, "重试") ||
+		strings.Contains(rawAction, "重测") || strings.Contains(rawAction, "探测"):
+		actionKind = "refresh"
+		actionLabel = "刷新重测"
+	case s.ChannelMode == core.ChannelUpstream && !s.UpstreamConfigured:
+		actionKind = "config"
+		actionLabel = "配置节点"
+	case probeWarn != "" && s.ExitReachable && freezeReason == "" && diagReason == "":
+		actionKind = "selftest"
+		actionLabel = "运行自检"
+	default:
+		actionKind = "refresh"
+		actionLabel = "刷新重测"
+	}
+	return true, tn, reason, tooltip, actionLabel, actionKind
+}
+
+func (d *DesktopUI) runDiagAction(kind string) {
+	switch kind {
+	case "config":
+		d.openUpstreamEditor()
+	case "selftest":
+		d.page = pageDiag
+		d.triggerSelfTest()
+	case "subscription":
+		d.triggerRefreshSubscription()
+	case "elevate":
+		d.triggerElevate()
+	case "network":
+		d.page = pageNetwork
+	default:
+		d.triggerRefresh()
+	}
+}
+
+func (d *DesktopUI) diagNoticeBar(c *ui.Context, p palette) {
+	ok, tn, reason, tooltip, actionLabel, actionKind := d.routeDiagBannerState()
+	if !ok {
+		return
+	}
+	base, fg := p.tint(tn)
+	icon := WarnSVG
+	if tn == toneBad {
+		icon = FailSVG
+	}
+	ui.Row(c).Key("diag-notice").Padding(10, 14).Gap(10).Radius(10).AlignItems(ui.Center).
+		Background(p.card.MixOklab(base, 0.07)).Border(1, base.Alpha(0.28)).Children(func() {
+		ui.Icon(c, icon).FontSize(16).TextColor(fg).Shrink(0)
+		ui.Text(c, reason).FontSize(13).TextColor(p.label).SingleLine().Grow(1).Shrink(1).Tooltip(tooltip)
+		if actionLabel != "" {
+			if button(c, p, buttonPlain, nil, actionLabel, d.busy).Clicked() {
+				d.runDiagAction(actionKind)
+			}
+		}
+	})
+}
+
+func (d *DesktopUI) watchdogBadge() (tone, string) {
+	switch strings.ToLower(strings.TrimSpace(d.snap.WatchdogState)) {
+	case "frozen":
+		return toneBad, "已急停暂停 Claude"
+	case "degraded":
+		return toneWarn, "通道暂不可用 · 网关已暂停新连"
+	case "settling":
+		return toneWarn, "网络切换过渡中"
+	case "healthy":
+		if d.snap.WatchdogActive {
+			return toneGood, "运行中"
+		}
+	}
+	if d.snap.ClaudeAppFrozen {
+		return toneBad, "已急停暂停 Claude"
+	}
+	if d.snap.WatchdogActive {
+		return toneGood, "运行中"
+	}
+	return toneNeutral, "未运行"
+}
+
+func isWindowsNpmClaudeCLI(s core.StatusSnapshot) bool {
+	if s.Platform != "windows" && runtime.GOOS != "windows" {
+		return false
+	}
+	p := strings.ToLower(strings.TrimSpace(s.ClaudeCLIPath))
+	return strings.HasSuffix(p, ".cmd") || strings.HasSuffix(p, ".bat")
+}
+
+func (d *DesktopUI) routeCheckUnverified(res *core.SelfTestResult) bool {
+	if res == nil {
+		return false
+	}
+	if strings.Contains(res.RouteDetail, "未能核验") || strings.Contains(res.RouteDetail, "无法核验") || strings.Contains(res.RouteDetail, "未能完成分流核验") {
+		return true
+	}
+	if res.ExitRestricted {
+		return false
+	}
+	if !d.snap.RouteConsistentVerified && strings.TrimSpace(d.snap.ExitProbeWarning) != "" {
+		return true
+	}
+	return false
+}
+
+// routeCheckVerdict resolves the honest 3-state verdict for split-routing:
+// unverified probes and proxy-off/unreachable states warn ("未能核验" / "待确认")
+// instead of falsely alerting red ("不一致") when RouteConsistent is false.
+func (d *DesktopUI) routeCheckVerdict(res *core.SelfTestResult) (string, tone) {
+	if res == nil {
+		return "", toneNeutral
+	}
+	switch {
+	case d.routeCheckUnverified(res):
+		return "未能核验", toneWarn
+	case !res.ProxyPassOK && !res.ExitRestricted:
+		return "待确认", toneWarn
+	case !res.RouteConsistent:
+		return "不一致", toneBad
+	case !res.ProxyPassOK:
+		return "待确认", toneWarn
+	default:
+		return "通过", toneGood
+	}
 }
 
 func (d *DesktopUI) recentActivity(c *ui.Context, p palette) {
@@ -66,6 +277,9 @@ func (d *DesktopUI) recentActivity(c *ui.Context, p palette) {
 
 func (d *DesktopUI) channelTile() (value, caption string, tn tone) {
 	s := d.snap
+	pathSummary := strings.TrimSpace(s.RoutePathSummary)
+	appName := strings.TrimSpace(s.ProxyAppName)
+	ws := strings.ToLower(strings.TrimSpace(s.WatchdogState))
 	if s.ChannelMode == core.ChannelUpstream {
 		value = "专属 IP"
 		switch {
@@ -76,8 +290,18 @@ func (d *DesktopUI) channelTile() (value, caption string, tn tone) {
 			}
 		case s.UsingBackupIP:
 			caption, tn = "已切换到备用节点", toneWarn
+			if pathSummary != "" {
+				caption = "备用节点 · " + pathSummary
+			}
+		case s.RelayActive && pathSummary != "":
+			caption, tn = pathSummary, toneGood
 		case s.RelayActive && s.LocalChainPort > 0:
-			caption, tn = fmt.Sprintf("借道本地 :%d", s.LocalChainPort), toneGood
+			if appName != "" {
+				caption = fmt.Sprintf("借道 %s (:%d)", appName, s.LocalChainPort)
+			} else {
+				caption = fmt.Sprintf("借道本地 :%d", s.LocalChainPort)
+			}
+			tn = toneGood
 		case s.RelayActive:
 			caption, tn = "独立直连", toneGood
 		default:
@@ -86,21 +310,31 @@ func (d *DesktopUI) channelTile() (value, caption string, tn tone) {
 				tn = toneWarn
 			}
 		}
+		if s.Enabled && (ws == "degraded" || ws == "settling") && tn == toneGood {
+			tn = toneWarn
+		}
 		return value, caption, tn
 	}
-	value = "本地代理"
+	value = d.localProxyDisplayName()
 	switch {
 	case s.ProxyPortOpen && s.ProxyPort > 0:
-		mode := "自动识别"
-		if !s.AutoPort {
-			mode = "手动指定"
+		if pathSummary != "" {
+			caption, tn = pathSummary, toneGood
+		} else {
+			mode := "自动识别"
+			if !s.AutoPort {
+				mode = "手动指定"
+			}
+			caption, tn = fmt.Sprintf("端口 %d · %s", s.ProxyPort, mode), toneGood
 		}
-		caption, tn = fmt.Sprintf("端口 %d · %s", s.ProxyPort, mode), toneGood
 	default:
 		caption = "未检测到代理"
 		if s.Enabled {
 			tn = toneWarn
 		}
+	}
+	if s.Enabled && (ws == "degraded" || ws == "settling") && tn == toneGood {
+		tn = toneWarn
 	}
 	return value, caption, tn
 }
@@ -265,6 +499,8 @@ func (d *DesktopUI) expiryBadge(c *ui.Context, p palette) {
 // ── 网络 Network ─────────────────────────────────────────────────────────────
 
 func (d *DesktopUI) networkPage(c *ui.Context, p palette) {
+	d.diagNoticeBar(c, p)
+
 	section(c, p, "连接通道", nil, func() {
 		row(c, p, "通道", func() {
 			if segmented(c, p, &d.channelSeg, "连接通道来源", "本地代理", "专属 IP") {
@@ -348,26 +584,39 @@ func (d *DesktopUI) upstreamRows(c *ui.Context, p palette) {
 	rowSeparator(c, p)
 	row(c, p, "状态", func() {
 		tn, text := toneNeutral, "未启动"
+		ws := strings.ToLower(strings.TrimSpace(d.snap.WatchdogState))
 		switch {
 		case !d.snap.UpstreamConfigured:
 			tn, text = toneWarn, "待配置"
+		case ws == "settling":
+			tn, text = toneWarn, "网络切换过渡中"
+		case ws == "degraded":
+			tn, text = toneWarn, "通道暂不可用 · 网关已暂停新连"
 		case d.snap.UsingBackupIP:
 			tn, text = toneWarn, "已切换备用节点"
 		case d.snap.RelayActive && d.snap.LocalChainPort > 0:
-			tn, text = toneGood, fmt.Sprintf("运行中 · 借道 :%d", d.snap.LocalChainPort)
+			if app := strings.TrimSpace(d.snap.ProxyAppName); app != "" {
+				tn, text = toneGood, fmt.Sprintf("运行中 · 借道 %s", app)
+			} else {
+				tn, text = toneGood, fmt.Sprintf("运行中 · 借道 :%d", d.snap.LocalChainPort)
+			}
 		case d.snap.RelayActive && d.snap.UpstreamDialMode == core.DialDirect:
 			tn, text = toneGood, "运行中 · 直连"
 		case d.snap.RelayActive:
 			tn, text = toneGood, "运行中"
 		}
-		if d.snap.BackupConfigured && !d.snap.UsingBackupIP {
+		if d.snap.BackupConfigured && !d.snap.UsingBackupIP && tn == toneGood {
 			text += " · 有备用"
 		}
 		b := badge(c, p, tn, text)
 		if d.snap.RelayActive && d.snap.RelayPort > 0 {
-			b.Tooltip(fmt.Sprintf("本地中转 127.0.0.1:%d", d.snap.RelayPort))
+			b.Tooltip(fmt.Sprintf("本地网关 127.0.0.1:%d", d.snap.RelayPort))
 		}
 	})
+	if path := strings.TrimSpace(d.snap.RoutePathSummary); path != "" {
+		rowSeparator(c, p)
+		kvRow(c, p, "当前路径", path, false)
+	}
 	if d.snap.PoolCount > 0 {
 		rowSeparator(c, p)
 		row(c, p, "候选节点池", func() {
@@ -397,6 +646,10 @@ func (d *DesktopUI) upstreamRows(c *ui.Context, p palette) {
 }
 
 func (d *DesktopUI) localProxyRows(c *ui.Context, p palette) {
+	if app := strings.TrimSpace(d.snap.ProxyAppName); app != "" {
+		kvRow(c, p, "代理软件", app, false)
+		rowSeparator(c, p)
+	}
 	row(c, p, "端口识别", func() {
 		if segmented(c, p, &d.portMode, "端口识别方式", "自动", "手动") && d.portMode == 0 {
 			d.triggerPortSave(0, true)
@@ -422,6 +675,10 @@ func (d *DesktopUI) localProxyRows(c *ui.Context, p palette) {
 		}
 		kvRow(c, p, "端口", value, true)
 	}
+	if path := strings.TrimSpace(d.snap.RoutePathSummary); path != "" {
+		rowSeparator(c, p)
+		kvRow(c, p, "当前路径", path, false)
+	}
 	rowSeparator(c, p)
 	row(c, p, "状态", func() {
 		proto := ""
@@ -431,7 +688,14 @@ func (d *DesktopUI) localProxyRows(c *ui.Context, p palette) {
 		case core.ProtoHTTP:
 			proto = " · HTTP"
 		}
+		ws := strings.ToLower(strings.TrimSpace(d.snap.WatchdogState))
 		switch {
+		case d.snap.Enabled && ws == "settling":
+			badge(c, p, toneWarn, "网络切换过渡中")
+		case d.snap.Enabled && ws == "degraded":
+			badge(c, p, toneWarn, "通道暂不可用 · 网关已暂停新连")
+		case d.snap.ProxyPortOpen && core.ProxyProtocol(d.snap.ProxyProtocol) == core.ProtoSOCKS5 && d.snap.RelayActive:
+			badge(c, p, toneGood, "监听中 · SOCKS5 网关桥接").Tooltip("已由 Furci 本地网关自动转换，终端与桌面端均可使用")
 		case d.snap.ProxyPortOpen && core.ProxyProtocol(d.snap.ProxyProtocol) == core.ProtoSOCKS5:
 			badge(c, p, toneWarn, "仅 SOCKS5").Tooltip("终端 claude 需要 HTTP 或混合端口")
 		case d.snap.ProxyPortOpen:
@@ -519,13 +783,18 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 		})
 		rowSeparator(c, p)
 		row(c, p, "急停守护", func() {
-			tn, text := toneNeutral, "未运行"
-			if d.snap.WatchdogActive {
-				tn, text = toneGood, "运行中"
-			}
+			tn, text := d.watchdogBadge()
 			b := badge(c, p, tn, text)
-			if d.snap.KernelLockMode != "" {
-				b.Tooltip(d.snap.KernelLockMode)
+			tip := d.snap.KernelLockMode
+			if fr := strings.TrimSpace(d.snap.FreezeReason); fr != "" {
+				if tip != "" {
+					tip += " · " + fr
+				} else {
+					tip = fr
+				}
+			}
+			if tip != "" {
+				b.Tooltip(tip)
 			}
 		})
 		if d.snap.ElevationAvailable {
@@ -536,10 +805,14 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 					d.triggerElevate()
 				}
 			})
-		} else if d.snap.Platform == "windows" && d.snap.Enabled {
+		} else if d.snap.LeakEnforcedByKernel || (d.snap.Platform == "windows" && d.snap.Enabled) {
 			rowSeparator(c, p)
 			row(c, p, "内核级拦截", func() {
-				badge(c, p, toneGood, "已启用")
+				if d.snap.LeakEnforcedByKernel {
+					badge(c, p, toneGood, "内核规则已生效 (WFP)")
+				} else {
+					badge(c, p, toneGood, "已启用")
+				}
 			})
 		}
 		if d.snap.Platform == "windows" || runtime.GOOS == "windows" || d.snap.ElevationAvailable || d.snap.KernelAutoTask {
@@ -560,7 +833,7 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 	})
 
 	section(c, p, "终端与编辑器", nil, func() {
-		row(c, p, "终端 claude", func() {
+		cliTrailing := func() {
 			if d.snap.ClaudeCLIPath != "" {
 				valueText(c, p, d.snap.ClaudeCLIPath, true, p.tertiary).Tooltip(d.snap.ClaudeCLIPath)
 			}
@@ -572,7 +845,12 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 			default:
 				badge(c, p, toneNeutral, "直连")
 			}
-		})
+		}
+		if isWindowsNpmClaudeCLI(d.snap) {
+			descRow(c, p, "终端 claude", "npm 脚本版（代理锁 + 启动预检；建议安装原生 claude.exe 以启用 WFP 内核锁）", cliTrailing)
+		} else {
+			row(c, p, "终端 claude", cliTrailing)
+		}
 		rowSeparator(c, p)
 		descRow(c, p, "终端快速启动", "复用 60 秒内合规出口缓存，网络变化自动重检", func() {
 			if toggleSwitch(c, p, &d.fastLaunchOn, "终端快速启动", d.busy).Changed() {
@@ -639,7 +917,12 @@ func (d *DesktopUI) checkItems() []checkItem {
 	case !res.DirectVerified:
 		v4.result, v4.tone = "未验证", toneWarn
 	case res.DirectLeakBlocked:
-		v4.result, v4.tone = "通过", toneGood
+		v4.tone = toneGood
+		if d.snap.LeakEnforcedByKernel {
+			v4.result = "内核规则已生效 (WFP)"
+		} else {
+			v4.result = "通过"
+		}
 	default:
 		v4.result, v4.tone = "失败", toneBad
 	}
@@ -651,7 +934,12 @@ func (d *DesktopUI) checkItems() []checkItem {
 		case !res.IPv6Verified:
 			v6.result, v6.tone = "未验证", toneWarn
 		case res.IPv6LeakBlocked:
-			v6.result, v6.tone = "通过", toneGood
+			v6.tone = toneGood
+			if d.snap.LeakEnforcedByKernel {
+				v6.result = "内核规则已生效 (WFP)"
+			} else {
+				v6.result = "通过"
+			}
 		default:
 			v6.result, v6.tone = "失败", toneBad
 		}
@@ -667,15 +955,13 @@ func (d *DesktopUI) checkItems() []checkItem {
 	}
 	items = append(items, exit)
 
-	if res.RouteDetail != "" {
-		route := checkItem{name: "分流一致性", detail: res.RouteDetail, result: "通过", tone: toneGood}
-		switch {
-		case !res.RouteConsistent:
-			route.result, route.tone = "不一致", toneBad
-		case !res.ProxyPassOK:
-			route.result, route.tone = "待确认", toneWarn
+	if res.RouteDetail != "" || (!d.snap.RouteConsistentVerified && strings.TrimSpace(d.snap.ExitProbeWarning) != "") {
+		detail := res.RouteDetail
+		if detail == "" {
+			detail = strings.TrimSpace(d.snap.ExitProbeWarning)
 		}
-		items = append(items, route)
+		result, tn := d.routeCheckVerdict(res)
+		items = append(items, checkItem{name: "分流一致性", detail: detail, result: result, tone: tn})
 	}
 
 	switch {
@@ -939,8 +1225,7 @@ func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 		rowSeparator(c, p)
 		row(c, p, "退出 Furci", func() {
 			if button(c, p, buttonPlain, nil, "退出", false).Clicked() {
-				d.quitting = true
-				mygo.App.Quit()
+				d.requestQuit()
 			}
 		})
 	})
@@ -967,6 +1252,9 @@ func (d *DesktopUI) handleQuickPasteInput() {
 		} else if payload.Upstream.Label != "" {
 			d.upLabel = payload.Upstream.Label
 		}
+		d.upProtoSeg = protoToSeg(payload.Upstream.Protocol)
+		d.upDialSeg = dialToSeg(payload.Upstream.DialMode)
+		d.upDialDirty = false
 		d.upAllowClaudeOnly = payload.AllowClaudeOnly
 		d.upBackupConfigured = payload.BackupUpstream != nil && payload.BackupUpstream.IsValid()
 		d.upClearBackup = false
@@ -1075,7 +1363,7 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 			adv := ui.CollapsibleBase(c, &d.upAdvanced)
 			adv.Trigger.Gap(6).Padding(2, 0).AlignItems(ui.Center).Cursor(ui.CursorPointer).Children(func() {
 				ui.Icon(c, ChevronSVG).FontSize(13).TextColor(p.secondary).Rotate(90 * adv.Progress())
-				ui.Text(c, "高级设置").FontSize(13).TextColor(p.secondary).SingleLine()
+				ui.Text(c, "高级选项").FontSize(13).TextColor(p.secondary).SingleLine()
 			})
 			adv.Panel(func() {
 				ui.Column(c).Gap(10).Padding(4, 0, 2, 0).Children(func() {
@@ -1118,10 +1406,15 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 					})
 
 					fieldRow(c, p, "协议", func() {
-						segmented(c, p, &d.upProtoSeg, "代理协议", "自动", "HTTP", "SOCKS5", "HTTPS")
+						segmentedCompact(c, p, &d.upProtoSeg, "代理协议", "自动", "HTTP", "SOCKS5", "HTTPS", "SOCKS5 TLS")
 					})
 					fieldRow(c, p, "拨号方式", func() {
-						segmented(c, p, &d.upDialSeg, "本地梯子兼容方式", "智能", "借道梯子", "直连")
+						if segmented(c, p, &d.upDialSeg, "本地梯子兼容方式", "智能兼容", "借道梯子", "强制直连") {
+							d.upDialDirty = true
+						}
+					})
+					fieldNote(c, p, func() {
+						ui.Text(c, "默认自动识别协议与最优链路，仅排障时调整").FontSize(textSmall).TextColor(p.tertiary).SingleLine().Shrink(1)
 					})
 				})
 			})
@@ -1133,7 +1426,7 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 		})
 
 		if d.upTest != nil {
-			testResultCard(c, p, *d.upTest)
+			testResultCard(c, p, *d.upTest, d.snap.ProxyAppName)
 		}
 		dialogFeedback(c, p, d.modalFeedback, d.modalLevel)
 
@@ -1227,8 +1520,18 @@ func (d *DesktopUI) primarySubtitle() string {
 	if !d.snap.Enabled {
 		return "开启后，Claude 只能通过安全通道联网"
 	}
-	if d.snap.ClaudeAppFrozen {
+	ws := strings.ToLower(strings.TrimSpace(d.snap.WatchdogState))
+	if d.snap.ClaudeAppFrozen || ws == "frozen" {
+		if r := strings.TrimSpace(d.snap.FreezeReason); r != "" {
+			return r
+		}
 		return "节点断开或进入受限地区，已暂停 Claude 桌面端"
+	}
+	if ws == "settling" {
+		return "检测到网络或代理切换，正在等待路由稳定"
+	}
+	if ws == "degraded" {
+		return "本地网关已暂停新连接，防止 Claude 暴露直连；恢复后自动续连"
 	}
 	if !d.snap.ProxyPortOpen {
 		if d.snap.ChannelMode == core.ChannelUpstream && !d.snap.UpstreamConfigured {
@@ -1243,16 +1546,23 @@ func (d *DesktopUI) primarySubtitle() string {
 		return "主节点异常，已自动切换到备用节点"
 	}
 	if d.snap.ExitReachable {
+		if path := strings.TrimSpace(d.snap.RoutePathSummary); path != "" {
+			return "当前路径：" + path
+		}
 		if d.snap.ChannelMode == core.ChannelUpstream {
 			return "Claude 经专属 IP 联网，不影响其他软件"
 		}
 		return "代理断开或切到受限节点时会自动阻断"
 	}
+	if r := strings.TrimSpace(d.snap.RouteDiagReason); r != "" {
+		return r
+	}
 	return d.snap.StatusNote
 }
 
 func (d *DesktopUI) subtitleColor(p palette) ui.Color {
-	if d.snap.Enabled && (!d.snap.ProxyPortOpen || d.snap.ExitRestricted || d.snap.ClaudeAppFrozen) {
+	ws := strings.ToLower(strings.TrimSpace(d.snap.WatchdogState))
+	if d.snap.Enabled && (!d.snap.ProxyPortOpen || d.snap.ExitRestricted || d.snap.ClaudeAppFrozen || ws == "frozen" || ws == "degraded" || ws == "settling") {
 		return p.orangeText
 	}
 	return p.secondary

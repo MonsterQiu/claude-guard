@@ -84,47 +84,48 @@ type DesktopUI struct {
 	startShown bool
 
 	// UI-thread state
-	page                 string
-	snap                 core.StatusSnapshot
-	hasSnap              bool
-	snapAt               time.Time
-	cfg                  core.Config
-	switchOn             bool
-	channelSeg           int // 0 = 本地代理, 1 = 专属 IP
-	portMode             int // 0 = 自动识别, 1 = 手动指定
-	portInput            string
-	tzMode               string
-	localeOn             bool
-	autoStartOn          bool
-	guardDeskOn          bool
-	ideProtectOn         bool
-	fastLaunchOn         bool
-	autoUpdateOn         bool
-	kernelAutoTaskOn     bool
-	allowClaudeOnlyOn    bool
-	updateURLInput       string
-	savedUpdateURL       string
-	savedUpdatePubKey    string
-	profiles             []core.AccountProfile
-	busy                 bool
-	testing              bool
-	feedback             string
-	feedbackTone         tone
-	noticeSeq            int  // bumped by every progress or report
-	noticeShown          int  // the noticeSeq last shown as a toast
-	noticeBusy           bool // the toast showing is a progress one
-	events               []logEvent
-	lastTest             *core.SelfTestResult
-	lastTestAt           string
-	lastTestDuration     time.Duration
-	history              []core.SelfTestRecord // self-test results, newest first
-	confirmUninstall     bool
-	confirmDelete        bool
-	deleteTarget         core.AccountProfile
-	confirmRestartClaude bool
-	restartPromptTitle   string
-	restartPromptBody    string
-	restartPromptConfirm string
+	page                  string
+	snap                  core.StatusSnapshot
+	hasSnap               bool
+	snapAt                time.Time
+	cfg                   core.Config
+	switchOn              bool
+	channelSeg            int // 0 = 本地代理, 1 = 专属 IP
+	portMode              int // 0 = 自动识别, 1 = 手动指定
+	portInput             string
+	tzMode                string
+	localeOn              bool
+	autoStartOn           bool
+	guardDeskOn           bool
+	ideProtectOn          bool
+	fastLaunchOn          bool
+	autoUpdateOn          bool
+	kernelAutoTaskOn      bool
+	allowClaudeOnlyOn     bool
+	updateURLInput        string
+	savedUpdateURL        string
+	savedUpdatePubKey     string
+	profiles              []core.AccountProfile
+	busy                  bool
+	testing               bool
+	feedback              string
+	feedbackTone          tone
+	noticeSeq             int  // bumped by every progress or report
+	noticeShown           int  // the noticeSeq last shown as a toast
+	noticeBusy            bool // the toast showing is a progress one
+	events                []logEvent
+	lastTest              *core.SelfTestResult
+	lastTestAt            string
+	lastTestDuration      time.Duration
+	history               []core.SelfTestRecord // self-test results, newest first
+	confirmUninstall      bool
+	confirmDelete         bool
+	deleteTarget          core.AccountProfile
+	confirmRestartClaude  bool
+	confirmQuitWithClaude bool
+	restartPromptTitle    string
+	restartPromptBody     string
+	restartPromptConfirm  string
 
 	// Dedicated IP modal state
 	showUpstreamModal  bool
@@ -143,8 +144,9 @@ type DesktopUI struct {
 	upPoolCount        int
 	upClearPool        bool
 	upAllowClaudeOnly  bool
-	upProtoSeg         int // 0=自动, 1=HTTP, 2=SOCKS5, 3=HTTPS
+	upProtoSeg         int // 0=自动, 1=HTTP, 2=SOCKS5, 3=HTTPS, 4=SOCKS5 TLS
 	upDialSeg          int // 0=智能兼容, 1=借道梯子, 2=强制直连
+	upDialDirty        bool
 	upAdvanced         bool
 	modalBusy          bool
 	modalFeedback      string
@@ -219,26 +221,27 @@ func NewDesktopUI(ctrl *platform.Controller, showOnLaunch bool) *DesktopUI {
 
 // Preview describes one offscreen rendering of the control window.
 type Preview struct {
-	Snap                 core.StatusSnapshot
-	Page                 string
-	PortMode             int
-	Feedback             string
-	Tone                 int // 0 = neutral, 1 = success, 2 = warning, 3 = danger
-	Dark                 bool
-	OpenUpstreamModal    bool
-	BundledUpstream      bool
-	AdvancedOpen         bool
-	PoolDraftLines       string
-	OpenProfileModal     bool
-	ConfirmRestartClaude bool
-	Profiles             []core.AccountProfile
-	Test                 *core.SelfTestResult
-	UpstreamTest         *core.UpstreamTestResult // shown in the node editor, or in the first-use guide
-	OnboardingLine       string                   // a code pasted into the first-use guide
-	Events               [][3]string              // time, tone ("ok"/"warn"/"err"/""), text
-	History              []core.SelfTestRecord
-	Width                int
-	Height               int
+	Snap                  core.StatusSnapshot
+	Page                  string
+	PortMode              int
+	Feedback              string
+	Tone                  int // 0 = neutral, 1 = success, 2 = warning, 3 = danger
+	Dark                  bool
+	OpenUpstreamModal     bool
+	BundledUpstream       bool
+	AdvancedOpen          bool
+	PoolDraftLines        string
+	OpenProfileModal      bool
+	ConfirmRestartClaude  bool
+	ConfirmQuitWithClaude bool
+	Profiles              []core.AccountProfile
+	Test                  *core.SelfTestResult
+	UpstreamTest          *core.UpstreamTestResult // shown in the node editor, or in the first-use guide
+	OnboardingLine        string                   // a code pasted into the first-use guide
+	Events                [][3]string              // time, tone ("ok"/"warn"/"err"/""), text
+	History               []core.SelfTestRecord
+	Width                 int
+	Height                int
 }
 
 // RenderPreview generates an offscreen @2x Retina image of the control window for visual verification.
@@ -256,51 +259,52 @@ func RenderPreview(pv Preview) *image.RGBA {
 		pport = 7890
 	}
 	d := &DesktopUI{
-		page:                 pv.Page,
-		snap:                 pv.Snap,
-		hasSnap:              true,
-		cfg:                  core.DefaultConfig(),
-		switchOn:             pv.Snap.Enabled,
-		channelSeg:           cseg,
-		portMode:             pv.PortMode,
-		portInput:            strconv.Itoa(pport),
-		tzMode:               tzm,
-		localeOn:             pv.Snap.LocaleAlign,
-		autoStartOn:          pv.Snap.AutoStart,
-		guardDeskOn:          pv.Snap.GuardDesktopLaunch,
-		ideProtectOn:         pv.Snap.ProtectIDEExtensions,
-		fastLaunchOn:         pv.Snap.FastTerminalLaunch,
-		autoUpdateOn:         pv.Snap.AutoUpdate,
-		kernelAutoTaskOn:     pv.Snap.KernelAutoTask,
-		allowClaudeOnlyOn:    pv.Snap.AllowClaudeOnly,
-		updateURLInput:       pv.Snap.UpdateURL,
-		savedUpdateURL:       pv.Snap.UpdateURL,
-		profiles:             pv.Profiles,
-		feedback:             pv.Feedback,
-		feedbackTone:         tone(pv.Tone),
-		lastTest:             pv.Test,
-		history:              pv.History,
-		confirmRestartClaude: pv.ConfirmRestartClaude,
-		restartPromptTitle:   "重启 Claude 以切换代理？",
-		restartPromptBody:    "当前打开的 Claude 仍在使用 http://127.0.0.1:7890，需要重启才能切换到 http://127.0.0.1:17890（独立账号分身不受影响）。",
-		restartPromptConfirm: "重启并切换",
-		showUpstreamModal:    pv.OpenUpstreamModal,
-		upBundled:            pv.BundledUpstream,
-		upAdvanced:           pv.AdvancedOpen,
-		upBackupConfigured:   pv.Snap.BackupConfigured,
-		upPoolLines:          pv.PoolDraftLines,
-		upPoolConfigured:     pv.Snap.PoolCount > 0,
-		upPoolCount:          pv.Snap.PoolCount,
-		upAllowClaudeOnly:    pv.Snap.AllowClaudeOnly,
-		upLabel:              "美西原生独享",
-		upHost:               "us-west.isp.example",
-		upPort:               "10002",
-		upUser:               "example",
-		showProfileModal:     pv.OpenProfileModal,
-		profName:             "工作账号",
-		profChanSeg:          1,
-		profTZMode:           core.TimezoneAuto,
-		profUpstreamLabel:    "美东原生独享",
+		page:                  pv.Page,
+		snap:                  pv.Snap,
+		hasSnap:               true,
+		cfg:                   core.DefaultConfig(),
+		switchOn:              pv.Snap.Enabled,
+		channelSeg:            cseg,
+		portMode:              pv.PortMode,
+		portInput:             strconv.Itoa(pport),
+		tzMode:                tzm,
+		localeOn:              pv.Snap.LocaleAlign,
+		autoStartOn:           pv.Snap.AutoStart,
+		guardDeskOn:           pv.Snap.GuardDesktopLaunch,
+		ideProtectOn:          pv.Snap.ProtectIDEExtensions,
+		fastLaunchOn:          pv.Snap.FastTerminalLaunch,
+		autoUpdateOn:          pv.Snap.AutoUpdate,
+		kernelAutoTaskOn:      pv.Snap.KernelAutoTask,
+		allowClaudeOnlyOn:     pv.Snap.AllowClaudeOnly,
+		updateURLInput:        pv.Snap.UpdateURL,
+		savedUpdateURL:        pv.Snap.UpdateURL,
+		profiles:              pv.Profiles,
+		feedback:              pv.Feedback,
+		feedbackTone:          tone(pv.Tone),
+		lastTest:              pv.Test,
+		history:               pv.History,
+		confirmRestartClaude:  pv.ConfirmRestartClaude,
+		confirmQuitWithClaude: pv.ConfirmQuitWithClaude,
+		restartPromptTitle:    "重启 Claude 以切换代理？",
+		restartPromptBody:     "当前打开的 Claude 仍在使用 http://127.0.0.1:7890，需要重启才能切换到 http://127.0.0.1:17890（独立账号分身不受影响）。",
+		restartPromptConfirm:  "重启并切换",
+		showUpstreamModal:     pv.OpenUpstreamModal,
+		upBundled:             pv.BundledUpstream,
+		upAdvanced:            pv.AdvancedOpen,
+		upBackupConfigured:    pv.Snap.BackupConfigured,
+		upPoolLines:           pv.PoolDraftLines,
+		upPoolConfigured:      pv.Snap.PoolCount > 0,
+		upPoolCount:           pv.Snap.PoolCount,
+		upAllowClaudeOnly:     pv.Snap.AllowClaudeOnly,
+		upLabel:               "美西原生独享",
+		upHost:                "us-west.isp.example",
+		upPort:                "10002",
+		upUser:                "example",
+		showProfileModal:      pv.OpenProfileModal,
+		profName:              "工作账号",
+		profChanSeg:           1,
+		profTZMode:            core.TimezoneAuto,
+		profUpstreamLabel:     "美东原生独享",
 	}
 	if pv.BundledUpstream {
 		d.upHost = ""
@@ -346,6 +350,32 @@ func RenderPreview(pv Preview) *image.RGBA {
 	return ui.Render(view, w, h, 2.0)
 }
 
+func protoToSeg(proto string) int {
+	switch strings.ToLower(strings.TrimSpace(proto)) {
+	case core.UpstreamProtoHTTP:
+		return 1
+	case core.UpstreamProtoSOCKS5:
+		return 2
+	case core.UpstreamProtoHTTPS:
+		return 3
+	case core.UpstreamProtoSOCKS5S:
+		return 4
+	default:
+		return 0
+	}
+}
+
+func dialToSeg(mode string) int {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case core.DialChain:
+		return 1
+	case core.DialDirect:
+		return 2
+	default:
+		return 0
+	}
+}
+
 func (d *DesktopUI) loadUpstreamDraft(cfg core.Config) {
 	u := cfg.Upstream
 	d.upAllowClaudeOnly = cfg.AllowClaudeOnly
@@ -374,24 +404,9 @@ func (d *DesktopUI) loadUpstreamDraft(cfg core.Config) {
 		d.upUser = u.Username
 		d.upPass = u.Password
 	}
-	switch strings.ToLower(u.Protocol) {
-	case core.UpstreamProtoHTTP:
-		d.upProtoSeg = 1
-	case core.UpstreamProtoSOCKS5:
-		d.upProtoSeg = 2
-	case core.UpstreamProtoHTTPS:
-		d.upProtoSeg = 3
-	default:
-		d.upProtoSeg = 0
-	}
-	switch strings.ToLower(u.DialMode) {
-	case core.DialChain:
-		d.upDialSeg = 1
-	case core.DialDirect:
-		d.upDialSeg = 2
-	default:
-		d.upDialSeg = 0
-	}
+	d.upProtoSeg = protoToSeg(u.Protocol)
+	d.upDialSeg = dialToSeg(u.DialMode)
+	d.upDialDirty = false
 }
 
 func (d *DesktopUI) applyParsedUpstream(u core.UpstreamConfig) {
@@ -404,6 +419,9 @@ func (d *DesktopUI) applyParsedUpstream(u core.UpstreamConfig) {
 		if u.Label != "" {
 			d.upLabel = u.Label
 		}
+		d.upProtoSeg = protoToSeg(u.Protocol)
+		d.upDialSeg = dialToSeg(u.DialMode)
+		d.upDialDirty = false
 		return
 	}
 	d.upBundled = false
@@ -411,16 +429,7 @@ func (d *DesktopUI) applyParsedUpstream(u core.UpstreamConfig) {
 	d.upPort = strconv.Itoa(u.Port)
 	d.upUser = u.Username
 	d.upPass = u.Password
-	switch u.Protocol {
-	case core.UpstreamProtoHTTP:
-		d.upProtoSeg = 1
-	case core.UpstreamProtoSOCKS5:
-		d.upProtoSeg = 2
-	case core.UpstreamProtoHTTPS:
-		d.upProtoSeg = 3
-	default:
-		d.upProtoSeg = 0
-	}
+	d.upProtoSeg = protoToSeg(u.Protocol)
 }
 
 func (d *DesktopUI) selectedProtoMode() string {
@@ -431,6 +440,8 @@ func (d *DesktopUI) selectedProtoMode() string {
 		return core.UpstreamProtoSOCKS5
 	case 3:
 		return core.UpstreamProtoHTTPS
+	case 4:
+		return core.UpstreamProtoSOCKS5S
 	default:
 		return core.UpstreamProtoAuto
 	}
@@ -460,7 +471,11 @@ func (d *DesktopUI) buildUpstreamFromDraft() (core.UpstreamConfig, error) {
 			if lbl := strings.TrimSpace(d.upLabel); lbl != "" {
 				u.Label = lbl
 			}
-			u.DialMode = d.selectedDialMode()
+			if d.upDialDirty {
+				u.DialMode = d.selectedDialMode()
+			} else if strings.TrimSpace(u.DialMode) == "" {
+				u.DialMode = core.DialAuto
+			}
 			return u, nil
 		}
 		parsed, err := core.ParseProxyLine(qline)
@@ -477,7 +492,9 @@ func (d *DesktopUI) buildUpstreamFromDraft() (core.UpstreamConfig, error) {
 			if lbl := strings.TrimSpace(d.upLabel); lbl != "" {
 				u.Label = lbl
 			}
-			u.DialMode = d.selectedDialMode()
+			if d.upDialDirty {
+				u.DialMode = d.selectedDialMode()
+			}
 			return u, nil
 		}
 	}
@@ -502,6 +519,7 @@ func (d *DesktopUI) openUpstreamEditor() {
 	cfg := core.LoadConfig()
 	d.loadUpstreamDraft(cfg)
 	d.upQuickLine = ""
+	d.upDialDirty = false
 	d.modalFeedback = ""
 	d.modalLevel = 0
 	d.upTest = nil
@@ -768,16 +786,33 @@ func (d *DesktopUI) applySnapshot(snap core.StatusSnapshot) {
 	if had {
 		switch {
 		case !prev.ClaudeAppFrozen && snap.ClaudeAppFrozen:
-			d.logEvent(toneBad, "检测到节点异常或断开，已急停冻结 Claude 桌面端")
+			if r := strings.TrimSpace(snap.FreezeReason); r != "" {
+				d.logEvent(toneBad, "已急停暂停 Claude："+r)
+			} else {
+				d.logEvent(toneBad, "检测到节点异常或断开，已急停冻结 Claude 桌面端")
+			}
 		case prev.ClaudeAppFrozen && !snap.ClaudeAppFrozen:
 			d.logEvent(toneGood, "安全代理出口已恢复，Claude 桌面端已自动唤醒")
+		}
+		prevWS := strings.ToLower(strings.TrimSpace(prev.WatchdogState))
+		currWS := strings.ToLower(strings.TrimSpace(snap.WatchdogState))
+		if snap.Enabled && prev.Enabled && prevWS != "degraded" && currWS == "degraded" {
+			if r := strings.TrimSpace(snap.RouteDiagReason); r != "" {
+				d.logEvent(toneWarn, "通道暂不可用，网关已暂停新连："+r)
+			} else {
+				d.logEvent(toneWarn, "通道暂不可用，网关已暂停新连")
+			}
 		}
 		if snap.Enabled && prev.Enabled {
 			switch {
 			case prev.ProxyPortOpen && !snap.ProxyPortOpen:
 				d.logEvent(toneWarn, "代理通道已断开，已阻断 Claude 联网")
 			case !prev.ProxyPortOpen && snap.ProxyPortOpen:
-				d.logEvent(toneGood, fmt.Sprintf("代理通道已恢复监听 (127.0.0.1:%d)", snap.ProxyPort))
+				if path := strings.TrimSpace(snap.RoutePathSummary); path != "" {
+					d.logEvent(toneGood, "代理通道已恢复："+path)
+				} else {
+					d.logEvent(toneGood, fmt.Sprintf("代理通道已恢复监听 (127.0.0.1:%d)", snap.ProxyPort))
+				}
 			}
 		}
 	}
@@ -821,8 +856,21 @@ func (d *DesktopUI) trayStatusLine() string {
 	if !d.snap.Enabled {
 		return "Furci：未启用保护"
 	}
-	if d.snap.ClaudeAppFrozen {
+	ws := strings.ToLower(strings.TrimSpace(d.snap.WatchdogState))
+	if d.snap.ClaudeAppFrozen || ws == "frozen" {
+		if r := strings.TrimSpace(d.snap.FreezeReason); r != "" {
+			return "Furci：已急停暂停 Claude · " + r
+		}
+		if ws == "frozen" {
+			return "Furci：已急停暂停 Claude"
+		}
 		return "Furci：急停保护中（已暂停发包）"
+	}
+	if ws == "settling" {
+		return "Furci：网络切换过渡中"
+	}
+	if ws == "degraded" {
+		return "Furci：通道暂不可用 · 网关已暂停新连"
 	}
 	if !d.snap.ProxyPortOpen {
 		return "Furci：已开启（通道未就绪，已阻断联网）"
@@ -831,10 +879,33 @@ func (d *DesktopUI) trayStatusLine() string {
 		tag := "保护中"
 		if d.snap.ChannelMode == core.ChannelUpstream {
 			tag = "专属IP"
+		} else if app := strings.TrimSpace(d.snap.ProxyAppName); app != "" {
+			tag = app
 		}
 		return fmt.Sprintf("Furci：%s · %s (%s)", tag, d.snap.ExitCountryName, d.snap.DisplayExitIP())
 	}
+	if r := strings.TrimSpace(d.snap.RouteDiagReason); r != "" {
+		return "Furci：已开启 · " + r
+	}
 	return "Furci：已开启 · " + d.snap.StatusNote
+}
+
+func (d *DesktopUI) shouldConfirmQuit() bool {
+	return d.snap.Enabled && d.snap.ClaudeAppRunning
+}
+
+func (d *DesktopUI) requestQuit() {
+	if d.shouldConfirmQuit() {
+		d.confirmQuitWithClaude = true
+		if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
+			d.ShowWindow()
+		} else {
+			mygo.App.Focus()
+		}
+		return
+	}
+	d.quitting = true
+	mygo.App.Quit()
 }
 
 func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
@@ -855,9 +926,14 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 		})
 	}
 
+	localLabel := "复用本地代理软件"
+	if app := strings.TrimSpace(d.snap.ProxyAppName); app != "" {
+		localLabel = "复用 " + app
+	}
+
 	chanItems := []*mygo.MenuItem{
 		{
-			Label:   "复用本地代理软件",
+			Label:   localLabel,
 			Type:    mygo.MenuItemRadio,
 			Checked: d.snap.ChannelMode != core.ChannelUpstream,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
@@ -920,8 +996,7 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 		mygo.Separator(),
 		d.trayUpdateItem(),
 		{Label: "退出 Furci", Click: func(*mygo.MenuItem, *mygo.Window) {
-			d.quitting = true
-			mygo.App.Quit()
+			d.requestQuit()
 		}},
 	})
 }
@@ -970,14 +1045,13 @@ func (d *DesktopUI) View(c *ui.Context) {
 	c.SetTheme(&t)
 	c.Root().Background(p.window)
 
-	if !d.showUpstreamModal && !d.showProfileModal && !d.confirmUninstall && !d.confirmDelete && !d.confirmRestartClaude {
+	if !d.showUpstreamModal && !d.showProfileModal && !d.confirmUninstall && !d.confirmDelete && !d.confirmRestartClaude && !d.confirmQuitWithClaude {
 		if c.Shortcut(ui.Cmd, ui.KeyW) || c.Shortcut(0, ui.KeyEscape) {
 			d.closeWindowToTray()
 		}
 	}
 	c.OnShortcut(ui.Cmd, ui.KeyQ, func() {
-		d.quitting = true
-		mygo.App.Quit()
+		d.requestQuit()
 	})
 	for i, e := range navOrder {
 		if c.Shortcut(ui.Cmd, ui.Key1+ui.Key(i)) {
@@ -1012,6 +1086,14 @@ func (d *DesktopUI) View(c *ui.Context) {
 		"取消", restartConfirmLabel,
 	); choice == 1 {
 		d.triggerRestartClaudeConfirmed()
+	}
+	if choice := ui.AlertDialog(c, &d.confirmQuitWithClaude,
+		"确定退出 Furci？",
+		"Claude 正在通过 Furci 本地守护网关联网，退出后 Claude 将立即断网。",
+		"取消", "仍然退出",
+	); choice == 1 {
+		d.quitting = true
+		mygo.App.Quit()
 	}
 
 	d.upstreamModal(c, p)
@@ -1207,13 +1289,16 @@ func (d *DesktopUI) navAlert(id string) tone {
 			return toneBad
 		}
 	case pageDiag:
+		if d.lastTest == nil {
+			return toneNeutral
+		}
+		_, routeTone := d.routeCheckVerdict(d.lastTest)
 		switch {
-		case d.lastTest == nil:
-		case (d.lastTest.DirectVerified && !d.lastTest.DirectLeakBlocked) || !d.lastTest.RouteConsistent:
+		case (d.lastTest.DirectVerified && !d.lastTest.DirectLeakBlocked) || routeTone == toneBad || d.lastTest.ExitRestricted:
 			return toneBad
 		case d.lastTest.Purity != nil && d.lastTest.Purity.Checked && d.lastTest.Purity.Score == 0:
 			return toneBad
-		case !d.lastTest.DirectVerified:
+		case !d.lastTest.DirectVerified || routeTone == toneWarn || !d.lastTest.ProxyPassOK:
 			return toneWarn
 		}
 	}
@@ -1339,8 +1424,15 @@ func (d *DesktopUI) statusTone() (tone, string, string) {
 	if !d.snap.Enabled {
 		return toneNeutral, "未开启保护", "防直连保护未开启"
 	}
-	if d.snap.ClaudeAppFrozen {
-		return toneBad, "已急停", "已急停保护"
+	ws := strings.ToLower(strings.TrimSpace(d.snap.WatchdogState))
+	if d.snap.ClaudeAppFrozen || ws == "frozen" {
+		return toneBad, "已急停", "已急停暂停 Claude"
+	}
+	if ws == "settling" {
+		return toneWarn, "网络过渡中", "网络切换过渡中"
+	}
+	if ws == "degraded" {
+		return toneWarn, "通道暂不可用", "通道暂不可用 · 网关已暂停新连"
 	}
 	if !d.snap.ProxyPortOpen || !d.snap.ExitReachable || d.snap.ExitRestricted {
 		return toneWarn, "已阻断联网", "已阻断风险连接"
@@ -1349,6 +1441,51 @@ func (d *DesktopUI) statusTone() (tone, string, string) {
 }
 
 // Async UI triggers
+
+func (d *DesktopUI) triggerOnboardingLocalEnable() {
+	if d.busy {
+		return
+	}
+	d.finishOnboarding()
+	if d.ctrl == nil {
+		d.switchOn = true
+		d.channelSeg = 0
+		return
+	}
+	d.busy = true
+	d.switchOn = true
+	d.channelSeg = 0
+	d.progress("正在开启防直连保护…")
+	customPort, _ := strconv.Atoi(strings.TrimSpace(d.portInput))
+	auto := d.portMode == 0
+	needSwitchChannel := d.snap.ChannelMode != core.ChannelLocal
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		var snap core.StatusSnapshot
+		var err error
+		if needSwitchChannel {
+			snap, err = d.ctrl.SetChannelMode(ctx, core.ChannelLocal)
+		}
+		if err == nil {
+			snap, err = d.ctrl.Enable(ctx, customPort, auto)
+		}
+		d.dispatchUI(func() {
+			d.busy = false
+			d.applySnapshot(snap)
+			if err != nil {
+				d.report(toneBad, "操作失败："+err.Error())
+				return
+			}
+			if app := strings.TrimSpace(snap.ProxyAppName); app != "" {
+				d.report(toneGood, "已用 "+app+" 开启防直连保护")
+			} else {
+				d.report(toneGood, "已用本地代理开启防直连保护")
+			}
+		})
+	}()
+}
 
 func (d *DesktopUI) triggerToggle(enable bool) {
 	if d.busy {
@@ -1401,6 +1538,8 @@ func (d *DesktopUI) triggerChannelChange(mode string) {
 				d.report(toneBad, "通道切换失败："+err.Error())
 			} else if mode == core.ChannelUpstream {
 				d.report(toneGood, "已切换到专属 IP")
+			} else if app := strings.TrimSpace(snap.ProxyAppName); app != "" {
+				d.report(toneGood, "已切换到 "+app)
 			} else {
 				d.report(toneGood, fmt.Sprintf("已切换到本地代理 :%d", snap.ProxyPort))
 			}
@@ -1454,7 +1593,11 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 			d.modalLevel = 2
 			return
 		}
-		parsedB.DialMode = d.selectedDialMode()
+		if d.upDialDirty {
+			parsedB.DialMode = d.selectedDialMode()
+		} else if strings.TrimSpace(parsedB.DialMode) == "" {
+			parsedB.DialMode = core.DialAuto
+		}
 		customBackup = parsedB
 		hasCustomBackup = true
 	}
@@ -1462,16 +1605,11 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 	var parsedPool []core.UpstreamConfig
 	hasCustomPool := false
 	if pRaw := strings.TrimSpace(d.upPoolLines); pRaw != "" {
-		poolList, pErr := core.ParsePoolLines(pRaw)
+		poolList, pErr := d.parsePoolDraft(pRaw)
 		if pErr != nil {
 			d.modalFeedback = "候选节点池格式错误：" + pErr.Error()
 			d.modalLevel = 2
 			return
-		}
-		for i := range poolList {
-			if !poolList[i].Bundled {
-				poolList[i].DialMode = d.selectedDialMode()
-			}
 		}
 		parsedPool = poolList
 		hasCustomPool = true
@@ -1504,6 +1642,7 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 	clearPool := d.upClearPool
 	customLabel := strings.TrimSpace(d.upLabel)
 	selectedDial := d.selectedDialMode()
+	dialDirty := d.upDialDirty
 
 	d.modalBusy = true
 	d.modalFeedback = "正在保存并启动中转…"
@@ -1523,7 +1662,7 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 					cfg.Upstream.Label = customLabel
 					needPatch = true
 				}
-				if selectedDial != "" && selectedDial != cfg.Upstream.DialMode {
+				if dialDirty && selectedDial != "" && selectedDial != cfg.Upstream.DialMode {
 					cfg.Upstream.DialMode = selectedDial
 					needPatch = true
 				}
@@ -1890,6 +2029,29 @@ func (d *DesktopUI) triggerRefresh() {
 	}()
 }
 
+func (d *DesktopUI) selfTestReport(res core.SelfTestResult) (tone, string) {
+	_, routeTone := d.routeCheckVerdict(&res)
+	switch {
+	case res.DirectVerified && !res.DirectLeakBlocked:
+		return toneBad, "自检未通过：" + res.DirectDetail
+	case routeTone == toneBad:
+		return toneBad, res.RouteDetail
+	case res.ExitRestricted:
+		return toneBad, "裸连已阻断 · " + res.ProxyDetail
+	case !res.DirectVerified:
+		return toneWarn, "裸连阻断未验证 · " + res.DirectDetail
+	case routeTone == toneWarn:
+		if d.routeCheckUnverified(&res) {
+			return toneWarn, "分流一致性未能核验 · " + res.RouteDetail
+		}
+		return toneWarn, "裸连已阻断 · " + res.ProxyDetail
+	case res.ProxyPassOK:
+		return toneGood, "自检通过，直连已阻断"
+	default:
+		return toneWarn, "裸连已阻断 · " + res.ProxyDetail
+	}
+}
+
 func (d *DesktopUI) triggerSelfTest() {
 	if d.busy {
 		return
@@ -1901,26 +2063,31 @@ func (d *DesktopUI) triggerSelfTest() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		res := d.ctrl.RunSelfTest(ctx)
+		var latestSnap core.StatusSnapshot
+		hasLatestSnap := false
+		if d.ctrl != nil {
+			latestSnap = d.ctrl.LastSnapshot()
+			hasLatestSnap = latestSnap.Version != "" || latestSnap.UpdatedAt != "" ||
+				latestSnap.LeakEnforcedByKernel || latestSnap.RouteConsistentVerified ||
+				latestSnap.ExitProbeWarning != ""
+		}
 		d.dispatchUI(func() {
 			d.busy, d.testing = false, false
+			if hasLatestSnap {
+				if latestSnap.Version != "" || latestSnap.UpdatedAt != "" {
+					d.applySnapshot(latestSnap)
+				} else {
+					d.snap.LeakEnforcedByKernel = latestSnap.LeakEnforcedByKernel
+					d.snap.RouteConsistentVerified = latestSnap.RouteConsistentVerified
+					d.snap.ExitProbeWarning = latestSnap.ExitProbeWarning
+				}
+			}
 			d.lastTest = &res
 			d.lastTestAt = time.Now().Format("15:04:05")
 			d.lastTestDuration = time.Since(start)
 			d.recordSelfTest(res)
-			switch {
-			case res.DirectVerified && !res.DirectLeakBlocked:
-				d.report(toneBad, "自检未通过："+res.DirectDetail)
-			case !res.RouteConsistent:
-				d.report(toneBad, res.RouteDetail)
-			case !res.DirectVerified:
-				d.report(toneWarn, "裸连阻断未验证 · "+res.DirectDetail)
-			case res.ProxyPassOK:
-				d.report(toneGood, "自检通过，直连已阻断")
-			case res.ExitRestricted:
-				d.report(toneBad, "裸连已阻断 · "+res.ProxyDetail)
-			default:
-				d.report(toneWarn, "裸连已阻断 · "+res.ProxyDetail)
-			}
+			tn, msg := d.selfTestReport(res)
+			d.report(tn, msg)
 		})
 	}()
 }
@@ -2032,22 +2199,34 @@ func formatPoolSelectionToast(sel core.PoolSelection) string {
 	return msg
 }
 
+func (d *DesktopUI) parsePoolDraft(raw string) ([]core.UpstreamConfig, error) {
+	list, err := core.ParsePoolLines(raw)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if d.upDialDirty {
+			if !list[i].Bundled {
+				list[i].DialMode = d.selectedDialMode()
+			}
+		} else if strings.TrimSpace(list[i].DialMode) == "" {
+			list[i].DialMode = core.DialAuto
+		}
+	}
+	return list, nil
+}
+
 func (d *DesktopUI) triggerSelectBestPool(fromModal bool) {
 	if d.busy || d.modalBusy || d.ctrl == nil {
 		return
 	}
 	var parsedPool []core.UpstreamConfig
 	if fromModal && strings.TrimSpace(d.upPoolLines) != "" {
-		list, err := core.ParsePoolLines(d.upPoolLines)
+		list, err := d.parsePoolDraft(d.upPoolLines)
 		if err != nil {
 			d.modalFeedback = "节点池格式错误：" + err.Error()
 			d.modalLevel = 2
 			return
-		}
-		for i := range list {
-			if !list[i].Bundled {
-				list[i].DialMode = d.selectedDialMode()
-			}
 		}
 		parsedPool = list
 	} else if fromModal && (!d.upPoolConfigured || d.upClearPool) {

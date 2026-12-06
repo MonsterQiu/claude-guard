@@ -11,12 +11,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // CommonProxyPorts lists popular local HTTP/Mixed/SOCKS5 proxy ports across macOS & Windows clients
-// (Shadowrocket, Clash Verge Rev, Mihomo Party, Surge, Stash, v2rayN, v2rayA, Sing-box, NekoRay).
-var CommonProxyPorts = []int{7890, 7897, 7892, 7891, 10809, 10808, 6152, 2080, 20171, 20172, 10800, 1087, 1080}
+// (Shadowrocket, Clash Verge Rev, Mihomo Party, Hiddify, Surge, Stash, v2rayN, v2rayA, Sing-box, NekoRay).
+var CommonProxyPorts = []int{7890, 7897, 7892, 7891, 12334, 10809, 10808, 6152, 6153, 2081, 2080, 20171, 20172, 10800, 1087, 1080}
 
 const (
 	ipinfoRateLimitCooldown = 30 * time.Minute
@@ -37,9 +38,10 @@ var (
 	probeIPInfoURL = "https://ipinfo.io/json"
 	probeIPWhoURL  = "https://ipwho.is/"
 	probeTraceURLs = []string{
-		"https://1.1.1.1/cdn-cgi/trace",
 		"https://www.cloudflare.com/cdn-cgi/trace",
+		"https://1.1.1.1/cdn-cgi/trace",
 	}
+	probeStaggerDelay = 1200 * time.Millisecond
 
 	probeStateMu        sync.RWMutex
 	ipinfoCooldownUntil time.Time
@@ -414,132 +416,293 @@ func probeTimeouts(port int) probeBudget {
 	}
 }
 
+type probeStep struct {
+	kind string // "ipinfo" | "ipwho" | "trace"
+	url  string
+}
+
+type probeStepResult struct {
+	info    ExitInfo
+	ok      bool
+	authErr bool
+}
+
 func probeExit(ctx context.Context, port int, proto ProxyProtocol, details bool) ExitInfo {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	proxyURL, err := url.Parse(ProxyURL(port, proto))
 	if err != nil {
 		return ExitInfo{Reachable: false, Message: "代理端口格式无效"}
 	}
 
+	var proxyAuthErr atomic.Bool
 	budget := probeTimeouts(port)
 	transport := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DisableKeepAlives:     true,
 		TLSHandshakeTimeout:   budget.tlsHandshake,
 		ResponseHeaderTimeout: budget.responseHeader,
+		OnProxyConnectResponse: func(_ context.Context, _ *url.URL, _ *http.Request, resp *http.Response) error {
+			if resp != nil && (resp.StatusCode == http.StatusProxyAuthRequired || resp.Header.Get("X-Furci-Auth-Error") != "") {
+				proxyAuthErr.Store(true)
+			}
+			return nil
+		},
 	}
 	client := &http.Client{
 		Transport: transport,
 	}
 	defer transport.CloseIdleConnections()
 
+	steps := buildProbeSteps(details)
+	if len(steps) == 0 {
+		return ExitInfo{Reachable: false, Message: "代理通道不可用或无法连通海外网络"}
+	}
+
 	start := time.Now()
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	defer raceCancel()
 
-	// 1. Try ipinfo.io/json first to capture exact city-level IANA timezone and ASN org,
-	// unless ipinfo.io returned HTTP 429 within the last 30 minutes.
-	if details {
-		if !isIPInfoCoolingDown(currentProbeTime()) {
-			ipinfoCtx, cancelIpinfo := context.WithTimeout(ctx, budget.ipinfo)
-			req, err := http.NewRequestWithContext(ipinfoCtx, http.MethodGet, probeIPInfoURL, nil)
-			if err == nil {
-				req.Header.Set("User-Agent", "curl/8.7.1")
-				if resp, err := client.Do(req); err == nil {
-					body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-					_ = resp.Body.Close()
-					switch resp.StatusCode {
-					case http.StatusTooManyRequests:
-						markIPInfoRateLimited(currentProbeTime())
-					case http.StatusOK:
-						var parsed struct {
-							IP       string `json:"ip"`
-							Country  string `json:"country"`
-							Timezone string `json:"timezone"`
-							Org      string `json:"org"`
-						}
-						if json.Unmarshal(body, &parsed) == nil && strings.TrimSpace(parsed.IP) != "" {
-							info := buildExitInfo(parsed.IP, parsed.Country, parsed.Timezone, parsed.Org, time.Since(start))
-							storeCachedIPMeta(info, currentProbeTime())
-							cancelIpinfo()
-							return info
-						}
-					}
+	resCh := make(chan probeStepResult, len(steps))
+	launch := func(step probeStep) {
+		go func(st probeStep) {
+			resCh <- executeProbeStep(raceCtx, client, &proxyAuthErr, port, st, budget, start)
+		}(step)
+	}
+
+	stagger := probeStaggerDelay
+	if stagger <= 0 {
+		stagger = 1200 * time.Millisecond
+	}
+
+	nextIdx := 0
+	inFlight := 0
+	launch(steps[nextIdx])
+	nextIdx++
+	inFlight++
+
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	armTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
 				}
 			}
-			cancelIpinfo()
+		}
+		if nextIdx < len(steps) {
+			if timer == nil {
+				timer = time.NewTimer(stagger)
+			} else {
+				timer.Reset(stagger)
+			}
+			timerC = timer.C
+		} else {
+			timerC = nil
+		}
+	}
+	armTimer()
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	for inFlight > 0 || nextIdx < len(steps) {
+		if inFlight == 0 && nextIdx < len(steps) {
+			launch(steps[nextIdx])
+			nextIdx++
+			inFlight++
+			armTimer()
+			continue
 		}
 
-		// 1b. Secondary city-level fallback via ipwho.is when ipinfo.io is cooling down (HTTP 429) or fails.
-		ipwhoTimeout := budget.ipwho
-		if !IsGuardRelayPort(port) && time.Since(start) >= 2500*time.Millisecond {
-			ipwhoTimeout = 2500 * time.Millisecond
-		}
-		if dl, ok := ctx.Deadline(); ok {
-			if rem := time.Until(dl) - budget.ipwhoReserve; rem < ipwhoTimeout {
-				ipwhoTimeout = rem
-			}
-		}
-		if ipwhoTimeout >= 400*time.Millisecond {
-			ipwhoCtx, cancelIpwho := context.WithTimeout(ctx, ipwhoTimeout)
-			wReq, wErr := http.NewRequestWithContext(ipwhoCtx, http.MethodGet, probeIPWhoURL, nil)
-			if wErr == nil {
-				wReq.Header.Set("User-Agent", "curl/8.7.1")
-				wReq.Header.Set("Accept", "application/json")
-				if resp, err := client.Do(wReq); err == nil {
-					body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-					_ = resp.Body.Close()
-					if resp.StatusCode == http.StatusOK {
-						var parsed struct {
-							Success     *bool  `json:"success"`
-							IP          string `json:"ip"`
-							CountryCode string `json:"country_code"`
-							Connection  struct {
-								ASN int    `json:"asn"`
-								Org string `json:"org"`
-								ISP string `json:"isp"`
-							} `json:"connection"`
-							Timezone struct {
-								ID string `json:"id"`
-							} `json:"timezone"`
-						}
-						if json.Unmarshal(body, &parsed) == nil &&
-							(parsed.Success == nil || *parsed.Success) &&
-							strings.TrimSpace(parsed.IP) != "" &&
-							strings.TrimSpace(parsed.CountryCode) != "" {
-							org := strings.TrimSpace(parsed.Connection.Org)
-							if org == "" {
-								org = strings.TrimSpace(parsed.Connection.ISP)
-							}
-							if parsed.Connection.ASN > 0 && org != "" && !strings.HasPrefix(strings.ToUpper(org), "AS") {
-								org = fmt.Sprintf("AS%d %s", parsed.Connection.ASN, org)
-							}
-							info := buildExitInfo(parsed.IP, parsed.CountryCode, parsed.Timezone.ID, org, time.Since(start))
-							storeCachedIPMeta(info, currentProbeTime())
-							cancelIpwho()
-							return info
-						}
-					}
+		select {
+		case res := <-resCh:
+			inFlight--
+			if res.authErr {
+				raceCancel()
+				return ExitInfo{
+					Reachable: false,
+					Message:   "专属 IP 账号或密码认证失败 (407)",
 				}
 			}
-			cancelIpwho()
+			if res.ok {
+				raceCancel()
+				return res.info
+			}
+		case <-timerC:
+			if nextIdx < len(steps) {
+				launch(steps[nextIdx])
+				nextIdx++
+				inFlight++
+				armTimer()
+			} else {
+				timerC = nil
+			}
+		case <-ctx.Done():
+			raceCancel()
+			if proxyAuthErr.Load() {
+				return ExitInfo{
+					Reachable: false,
+					Message:   "专属 IP 账号或密码认证失败 (407)",
+				}
+			}
+			return ExitInfo{
+				Reachable: false,
+				Message:   "代理通道不可用或无法连通海外网络",
+			}
 		}
 	}
 
-	// 2. Fallback to Cloudflare cdn-cgi/trace (1.1.1.1 DNS-free first) + per-IP metadata cache enrichment
-	for _, ep := range probeTraceURLs {
-		traceCtx, cancelTrace := context.WithTimeout(ctx, budget.trace)
-		tReq, err := http.NewRequestWithContext(traceCtx, http.MethodGet, ep, nil)
-		if err != nil {
-			cancelTrace()
-			continue
+	if proxyAuthErr.Load() {
+		return ExitInfo{
+			Reachable: false,
+			Message:   "专属 IP 账号或密码认证失败 (407)",
 		}
-		tReq.Header.Set("User-Agent", "curl/8.7.1")
-		resp, err := client.Do(tReq)
-		if err != nil {
-			cancelTrace()
-			continue
+	}
+	return ExitInfo{
+		Reachable: false,
+		Message:   "代理通道不可用或无法连通海外网络",
+	}
+}
+
+func buildProbeSteps(details bool) []probeStep {
+	probeStateMu.RLock()
+	infoURL := probeIPInfoURL
+	whoURL := probeIPWhoURL
+	traces := append([]string(nil), probeTraceURLs...)
+	probeStateMu.RUnlock()
+
+	steps := make([]probeStep, 0, 2+len(traces))
+	if details {
+		if !isIPInfoCoolingDown(currentProbeTime()) && strings.TrimSpace(infoURL) != "" {
+			steps = append(steps, probeStep{kind: "ipinfo", url: infoURL})
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		cancelTrace()
+		if strings.TrimSpace(whoURL) != "" {
+			steps = append(steps, probeStep{kind: "ipwho", url: whoURL})
+		}
+	}
+	for _, ep := range traces {
+		if strings.TrimSpace(ep) != "" {
+			steps = append(steps, probeStep{kind: "trace", url: ep})
+		}
+	}
+	return steps
+}
+
+func executeProbeStep(
+	ctx context.Context,
+	client *http.Client,
+	proxyAuthErr *atomic.Bool,
+	port int,
+	step probeStep,
+	budget probeBudget,
+	start time.Time,
+) probeStepResult {
+	if proxyAuthErr.Load() {
+		return probeStepResult{authErr: true}
+	}
+
+	var stepTimeout time.Duration
+	switch step.kind {
+	case "ipinfo":
+		stepTimeout = budget.ipinfo
+	case "ipwho":
+		stepTimeout = budget.ipwho
+	default:
+		stepTimeout = budget.trace
+	}
+	if stepTimeout <= 0 {
+		stepTimeout = 3500 * time.Millisecond
+	}
+
+	stepCtx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(stepCtx, http.MethodGet, step.url, nil)
+	if err != nil {
+		return probeStepResult{}
+	}
+	req.Header.Set("User-Agent", "curl/8.7.1")
+	if step.kind == "ipwho" {
+		req.Header.Set("Accept", "application/json")
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		if proxyAuthErr.Load() || strings.Contains(err.Error(), "Proxy Authentication Required") {
+			proxyAuthErr.Store(true)
+			return probeStepResult{authErr: true}
+		}
+		return probeStepResult{}
+	}
+
+	limit := int64(4096)
+	if step.kind == "ipwho" {
+		limit = 8192
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
+	_ = resp.Body.Close()
+
+	if resp.StatusCode == http.StatusProxyAuthRequired || resp.Header.Get("X-Furci-Auth-Error") != "" {
+		proxyAuthErr.Store(true)
+		return probeStepResult{authErr: true}
+	}
+
+	switch step.kind {
+	case "ipinfo":
+		switch resp.StatusCode {
+		case http.StatusTooManyRequests:
+			markIPInfoRateLimited(currentProbeTime())
+		case http.StatusOK:
+			var parsed struct {
+				IP       string `json:"ip"`
+				Country  string `json:"country"`
+				Timezone string `json:"timezone"`
+				Org      string `json:"org"`
+			}
+			if json.Unmarshal(body, &parsed) == nil && strings.TrimSpace(parsed.IP) != "" {
+				info := buildExitInfo(parsed.IP, parsed.Country, parsed.Timezone, parsed.Org, time.Since(start))
+				storeCachedIPMeta(info, currentProbeTime())
+				return probeStepResult{info: info, ok: true}
+			}
+		}
+	case "ipwho":
+		if resp.StatusCode == http.StatusOK {
+			var parsed struct {
+				Success     *bool  `json:"success"`
+				IP          string `json:"ip"`
+				CountryCode string `json:"country_code"`
+				Connection  struct {
+					ASN int    `json:"asn"`
+					Org string `json:"org"`
+					ISP string `json:"isp"`
+				} `json:"connection"`
+				Timezone struct {
+					ID string `json:"id"`
+				} `json:"timezone"`
+			}
+			if json.Unmarshal(body, &parsed) == nil &&
+				(parsed.Success == nil || *parsed.Success) &&
+				strings.TrimSpace(parsed.IP) != "" &&
+				strings.TrimSpace(parsed.CountryCode) != "" {
+				org := strings.TrimSpace(parsed.Connection.Org)
+				if org == "" {
+					org = strings.TrimSpace(parsed.Connection.ISP)
+				}
+				if parsed.Connection.ASN > 0 && org != "" && !strings.HasPrefix(strings.ToUpper(org), "AS") {
+					org = fmt.Sprintf("AS%d %s", parsed.Connection.ASN, org)
+				}
+				info := buildExitInfo(parsed.IP, parsed.CountryCode, parsed.Timezone.ID, org, time.Since(start))
+				storeCachedIPMeta(info, currentProbeTime())
+				return probeStepResult{info: info, ok: true}
+			}
+		}
+	default: // "trace"
 		if resp.StatusCode == http.StatusOK {
 			ip, cc := parseCdnCgiTrace(string(body))
 			if ip != "" {
@@ -565,23 +728,32 @@ func probeExit(ctx context.Context, port int, proto ProxyProtocol, details bool)
 					info.NodeType = cachedNodeType
 					info.NodeLabel = cachedNodeLabel
 				}
-				return info
+				return probeStepResult{info: info, ok: true}
 			}
 		}
 	}
-
-	return ExitInfo{
-		Reachable: false,
-		Message:   "代理通道不可用或无法连通海外网络",
-	}
+	return probeStepResult{}
 }
 
-// ProbeDomainExitTrace checks the actual exit IP & country used when routing to a target domain's
-// Cloudflare edge (/cdn-cgi/trace) via 127.0.0.1:port, detecting proxy split-routing mismatches.
-func ProbeDomainExitTrace(ctx context.Context, port int, proto ProxyProtocol, traceURL string) (rawIP, country string, ok bool) {
+// DomainTraceResult captures the detailed outcome of probing a target domain's
+// Cloudflare /cdn-cgi/trace endpoint through a local proxy or Furci relay.
+type DomainTraceResult struct {
+	RawIP         string `json:"rawIp,omitempty"`
+	Country       string `json:"country,omitempty"`
+	Reachable     bool   `json:"reachable"`
+	StatusCode    int    `json:"statusCode,omitempty"`
+	BlockedByEdge bool   `json:"blockedByEdge,omitempty"`
+}
+
+// ProbeDomainExitTraceDetailed queries traceURL via 127.0.0.1:port and distinguishes
+// reachable traces, Cloudflare edge challenge/403 blocks, and network failures.
+func ProbeDomainExitTraceDetailed(ctx context.Context, port int, proto ProxyProtocol, traceURL string) DomainTraceResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	proxyURL, err := url.Parse(ProxyURL(port, proto))
 	if err != nil {
-		return "", "", false
+		return DomainTraceResult{}
 	}
 	tlsTimeout := 4500 * time.Millisecond
 	hdrTimeout := 5000 * time.Millisecond
@@ -603,23 +775,42 @@ func ProbeDomainExitTrace(ctx context.Context, port int, proto ProxyProtocol, tr
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
 	if err != nil {
-		return "", "", false
+		return DomainTraceResult{}
 	}
 	req.Header.Set("User-Agent", "curl/8.7.1")
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", "", false
+		return DomainTraceResult{}
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
+
+	res := DomainTraceResult{StatusCode: resp.StatusCode}
+	if resp.StatusCode == http.StatusForbidden ||
+		resp.StatusCode == http.StatusServiceUnavailable ||
+		resp.StatusCode == http.StatusTooManyRequests ||
+		resp.Header.Get("Cf-Mitigated") != "" {
+		res.BlockedByEdge = true
+		return res
+	}
 	if resp.StatusCode != http.StatusOK {
-		return "", "", false
+		return res
 	}
 	ip, loc := parseCdnCgiTrace(string(body))
 	if ip == "" || loc == "" {
-		return "", "", false
+		return res
 	}
-	return ip, loc, true
+	res.RawIP = ip
+	res.Country = loc
+	res.Reachable = true
+	return res
+}
+
+// ProbeDomainExitTrace checks the actual exit IP & country used when routing to a target domain's
+// Cloudflare edge (/cdn-cgi/trace) via 127.0.0.1:port, detecting proxy split-routing mismatches.
+func ProbeDomainExitTrace(ctx context.Context, port int, proto ProxyProtocol, traceURL string) (rawIP, country string, ok bool) {
+	res := ProbeDomainExitTraceDetailed(ctx, port, proto, traceURL)
+	return res.RawIP, res.Country, res.Reachable
 }
 
 func buildExitInfo(ip, cc, tz, org string, elapsed time.Duration) ExitInfo {

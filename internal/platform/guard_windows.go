@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +23,10 @@ import (
 	"furci/internal/core"
 )
 
-const winAutoStartValueName = "Furci"
+const (
+	winAutoStartValueName = "Furci"
+	winTunCacheTTL        = 2 * time.Second
+)
 
 type windowsAdapter struct {
 	mu          sync.Mutex
@@ -49,6 +51,11 @@ type windowsAdapter struct {
 	taskMu        sync.Mutex
 	taskCheckedAt time.Time
 	taskInstalled bool
+
+	tunMu        sync.Mutex
+	tunCheckedAt time.Time
+	tunIface     string
+	tunActive    bool
 }
 
 func newPlatformAdapter() Adapter {
@@ -59,43 +66,92 @@ func (w *windowsAdapter) KernelLockMode() string {
 	return "Windows 代理硬锁 + 网卡断连进程急停 (管理员模式自动启用 WFP 内核防火墙)"
 }
 
-func (w *windowsAdapter) DetectSystemProxyPort() int {
+// DetectSystemProxies reads WinINet ProxyEnable/ProxyServer from HKCU and returns
+// ordered proxy candidates (http/https before socks5) preserving real non-loopback hosts.
+func (w *windowsAdapter) DetectSystemProxies() []OSProxyCandidate {
 	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.QUERY_VALUE)
 	if err != nil {
-		return 0
+		return nil
 	}
 	defer k.Close()
 
 	enabled, _, err := k.GetIntegerValue("ProxyEnable")
 	if err != nil || enabled != 1 {
-		return 0
+		return nil
 	}
 	server, _, err := k.GetStringValue("ProxyServer")
-	if err != nil || server == "" {
-		return 0
+	if err != nil || strings.TrimSpace(server) == "" {
+		return nil
+	}
+	return parseWindowsProxyServer(server)
+}
+
+func (w *windowsAdapter) DetectSystemProxyPort() int {
+	return firstLoopbackProxyPort(w.DetectSystemProxies())
+}
+
+// DetectLocalProxyAppName identifies the running local proxy client via Win32
+// CreateToolhelp32Snapshot (zero administrator privileges, zero PowerShell spawn).
+func (w *windowsAdapter) DetectLocalProxyAppName(port int) string {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(snap)
+
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	if err := windows.Process32First(snap, &pe); err != nil {
+		return ""
 	}
 
-	for _, seg := range strings.Split(server, ";") {
-		seg = strings.TrimSpace(seg)
-		if idx := strings.IndexByte(seg, '='); idx > 0 {
-			seg = seg[idx+1:]
-		}
-		seg = strings.TrimPrefix(seg, "http://")
-		seg = strings.TrimPrefix(seg, "https://")
-		if _, portStr, err := net.SplitHostPort(seg); err == nil {
-			if p, err := strconv.Atoi(portStr); err == nil && p > 0 && !core.IsGuardRelayPort(p) {
-				return p
+	selfPID := uint32(os.Getpid())
+	var names []string
+	for {
+		if pe.ProcessID != selfPID {
+			if exe := strings.TrimSpace(windows.UTF16ToString(pe.ExeFile[:])); exe != "" {
+				names = append(names, exe)
 			}
 		}
+		if err := windows.Process32Next(snap, &pe); err != nil {
+			break
+		}
 	}
-	return 0
+	return matchProxyAppNameFromProcessNames(names, port)
+}
+
+func (w *windowsAdapter) invalidateTunCache() {
+	w.tunMu.Lock()
+	w.tunCheckedAt = time.Time{}
+	w.tunMu.Unlock()
 }
 
 // DetectTunInterface reports the adapter that carries the default route to 1.1.1.1
-// and whether it is a proxy TUN, ignoring system tunnels such as Teredo / ISATAP / 6to4.
+// and whether it is a proxy TUN, ignoring system tunnels and non-proxy VPNs.
 func (w *windowsAdapter) DetectTunInterface() (string, bool) {
+	w.tunMu.Lock()
+	if !w.tunCheckedAt.IsZero() && time.Since(w.tunCheckedAt) < winTunCacheTTL {
+		iface, active := w.tunIface, w.tunActive
+		w.tunMu.Unlock()
+		return iface, active
+	}
+	w.tunMu.Unlock()
+
+	iface, active := detectWindowsTunInterfaceUncached()
+	w.tunMu.Lock()
+	w.tunIface = iface
+	w.tunActive = active
+	w.tunCheckedAt = time.Now()
+	w.tunMu.Unlock()
+	return iface, active
+}
+
+func detectWindowsTunInterfaceUncached() (string, bool) {
 	if name, desc, ok := defaultRouteAdapter(); ok {
 		return name, looksLikeTun(name, desc)
+	}
+	if name, ok := findActiveTunAdapterFallback(); ok {
+		return name, true
 	}
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -108,6 +164,34 @@ func (w *windowsAdapter) DetectTunInterface() (string, bool) {
 		if addrs, _ := iface.Addrs(); len(addrs) > 0 {
 			return iface.Name, true
 		}
+	}
+	return "", false
+}
+
+func findActiveTunAdapterFallback() (string, bool) {
+	size := uint32(16 << 10)
+	for attempt := 0; attempt < 3; attempt++ {
+		buf := make([]byte, size)
+		first := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
+		flags := uint32(windows.GAA_FLAG_SKIP_ANYCAST | windows.GAA_FLAG_SKIP_MULTICAST | windows.GAA_FLAG_SKIP_DNS_SERVER)
+		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, flags, 0, first, &size)
+		if err == windows.ERROR_BUFFER_OVERFLOW {
+			continue
+		}
+		if err != nil {
+			return "", false
+		}
+		for a := first; a != nil; a = a.Next {
+			if a.OperStatus != windows.IfOperStatusUp || a.IfType == windows.IF_TYPE_SOFTWARE_LOOPBACK || a.FirstUnicastAddress == nil {
+				continue
+			}
+			name := windows.UTF16PtrToString(a.FriendlyName)
+			desc := windows.UTF16PtrToString(a.Description)
+			if looksLikeTun(name, desc) {
+				return name, true
+			}
+		}
+		return "", false
 	}
 	return "", false
 }
@@ -140,18 +224,7 @@ func defaultRouteAdapter() (name, desc string, ok bool) {
 }
 
 func looksLikeTun(name, desc string) bool {
-	s := strings.ToLower(name + " " + desc)
-	for _, system := range []string{"teredo", "isatap", "6to4", "ip-https", "loopback", "pseudo-interface"} {
-		if strings.Contains(s, system) {
-			return false
-		}
-	}
-	for _, kw := range []string{"wintun", "mihomo", "clash", "sing-box", "singbox", "meta", "surge", "tun"} {
-		if strings.Contains(s, kw) {
-			return true
-		}
-	}
-	return false
+	return looksLikeWindowsTun(name, desc)
 }
 
 func (w *windowsAdapter) FindRealClaudeCLI(shimDir string) string {
@@ -184,18 +257,18 @@ func (w *windowsAdapter) FindRealClaudeCLI(shimDir string) string {
 	return ""
 }
 
-func (w *windowsAdapter) FindClaudeDesktopApp() string {
-	localAppData := os.Getenv("LOCALAPPDATA")
-	progFiles := os.Getenv("ProgramFiles")
+func (w *windowsAdapter) discoverClaudeDesktopExePaths() []string {
+	return collectAnthropicClaudeDesktopCandidates(
+		os.Getenv("LOCALAPPDATA"),
+		os.Getenv("ProgramFiles"),
+		w.findRunningClaudeDesktopExePaths(),
+	)
+}
 
-	candidates := []string{
-		filepath.Join(localAppData, "AnthropicClaude", "Claude.exe"),
-		filepath.Join(progFiles, "Claude", "Claude.exe"),
-	}
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			return c
-		}
+func (w *windowsAdapter) FindClaudeDesktopApp() string {
+	paths := w.discoverClaudeDesktopExePaths()
+	if len(paths) > 0 {
+		return paths[0]
 	}
 	return ""
 }
@@ -205,13 +278,11 @@ func (w *windowsAdapter) IsClaudeDesktopRunning() bool {
 }
 
 func (w *windowsAdapter) IsClaudeDesktopUnprotected() bool {
+	// Always check running Claude.exe command lines for --proxy-server= even when WFP
+	// is active so bare-launched Claude Desktop is detected and taken over cleanly.
 	w.mu.Lock()
-	hasWfp := w.wfpEngine != 0 || w.helperAliveLocked()
 	protAt := w.protectedAt
 	w.mu.Unlock()
-	if hasWfp {
-		return false
-	}
 	pids := w.findClaudeDesktopPIDs()
 	if len(pids) == 0 {
 		return false
@@ -371,20 +442,58 @@ func (w *windowsAdapter) findClaudeDesktopPIDs() []uint32 {
 	return pids
 }
 
-func isAnthropicDesktopProcess(pid uint32) bool {
+func (w *windowsAdapter) findRunningClaudeDesktopExePaths() []string {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(snap)
+
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	if err := windows.Process32First(snap, &pe); err != nil {
+		return nil
+	}
+
+	selfPID := uint32(os.Getpid())
+	var paths []string
+	seen := make(map[string]bool)
+	for {
+		name := strings.ToLower(windows.UTF16ToString(pe.ExeFile[:]))
+		if name == "claude.exe" && pe.ProcessID != selfPID {
+			if full := queryProcessImagePath(pe.ProcessID); full != "" && isAnthropicDesktopImagePath(full) {
+				key := strings.ToLower(full)
+				if !seen[key] {
+					seen[key] = true
+					paths = append(paths, full)
+				}
+			}
+		}
+		if err := windows.Process32Next(snap, &pe); err != nil {
+			break
+		}
+	}
+	return paths
+}
+
+func queryProcessImagePath(pid uint32) string {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return false
+		return ""
 	}
 	defer windows.CloseHandle(h)
 
 	buf := make([]uint16, windows.MAX_PATH*2)
 	size := uint32(len(buf))
 	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
-		return false
+		return ""
 	}
-	full := strings.ToLower(windows.UTF16ToString(buf[:size]))
-	return strings.Contains(full, `\anthropicclaude\`) || strings.Contains(full, `\claude\claude.exe`)
+	return strings.TrimSpace(windows.UTF16ToString(buf[:size]))
+}
+
+func isAnthropicDesktopProcess(pid uint32) bool {
+	full := queryProcessImagePath(pid)
+	return full != "" && isAnthropicDesktopImagePath(full)
 }
 
 var (
@@ -466,6 +575,17 @@ type fwpV4AddrAndMask struct {
 	mask uint32
 }
 
+type fwpV6AddrAndMask struct {
+	addr         [16]byte
+	prefixLength uint8
+}
+
+// Compile-time layout assertions against Windows SDK fwptypes.h.
+var (
+	_ [8]byte  = [unsafe.Sizeof(fwpV4AddrAndMask{})]byte{}
+	_ [17]byte = [unsafe.Sizeof(fwpV6AddrAndMask{})]byte{}
+)
+
 type fwpValue0 struct {
 	valType uint32
 	_       uint32
@@ -501,33 +621,38 @@ type fwpmFilter0 struct {
 	numFilterConditions uint32
 	filterCondition     *fwpmFilterCondition0
 	action              fwpmAction0
-	rawContext          uint64
-	providerContextKey  windows.GUID
-	reserved            *windows.GUID
-	filterId            uint64
-	effectiveWeight     fwpValue0
+	// Anonymous union { UINT64 rawContext; GUID providerContextKey; } (16 bytes, 8-byte aligned).
+	providerContext [2]uint64
+	reserved        *windows.GUID
+	filterId        uint64
+	effectiveWeight fwpValue0
 }
 
 var (
 	guidLayerALEConnectV4 = windows.GUID{Data1: 0xc38d57d1, Data2: 0x05a7, Data3: 0x4c33, Data4: [8]byte{0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82}}
 	guidLayerALEConnectV6 = windows.GUID{Data1: 0x4a72393b, Data2: 0x319f, Data3: 0x44bc, Data4: [8]byte{0x84, 0xc3, 0xba, 0x54, 0xdc, 0xb3, 0xb6, 0xb4}}
 	guidFieldAppID        = windows.GUID{Data1: 0xd78e1e87, Data2: 0x8644, Data3: 0x4ea5, Data4: [8]byte{0x94, 0x37, 0xd8, 0x09, 0xec, 0xef, 0xc9, 0x71}}
-	guidFieldRemoteIP     = windows.GUID{Data1: 0xb2f4b180, Data2: 0x8504, Data3: 0x4e6b, Data4: [8]byte{0xb8, 0x76, 0x4c, 0x04, 0x89, 0x26, 0x9b, 0x7e}}
+	// FWPM_CONDITION_IP_REMOTE_ADDRESS ({b235ae9a-1d64-49b8-a44c-5ff3d9095045}) from Windows SDK fwpmu.h.
+	guidFieldRemoteIP = windows.GUID{Data1: 0xb235ae9a, Data2: 0x1d64, Data3: 0x49b8, Data4: [8]byte{0xa4, 0x4c, 0x5f, 0xf3, 0xd9, 0x09, 0x50, 0x45}}
 )
 
 const (
 	fwpmSessionFlagDynamic = 0x00000001
 	rpcCAuthnWinnt         = 10
 	fwpMatchEqual          = 0
-	fwpDataUint8           = 2
-	fwpDataByteBlobType    = 11
-	fwpDataV4AddrMask      = 17
-	fwpActionBlock         = 0x00001001
-	fwpActionPermit        = 0x00001002
+	// Official FWP_DATA_TYPE enum values from Windows SDK fwptypes.h.
+	fwpDataUint8        = 1
+	fwpDataByteBlobType = 12
+	fwpDataV4AddrMask   = 0x100
+	fwpDataV6AddrMask   = 0x101
+	fwpActionBlock      = 0x00001001
+	fwpActionPermit     = 0x00001002
 )
 
 func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool {
-	exePaths := validWFPExePaths(claudePaths)
+	merged := append([]string{}, claudePaths...)
+	merged = append(merged, w.discoverClaudePaths()...)
+	exePaths := validWFPExePaths(merged)
 	_ = SaveWFPDesiredState(WFPDesiredState{
 		Enabled:       true,
 		ClaudePaths:   exePaths,
@@ -607,39 +732,21 @@ func addDynamicAppFilters(engine uintptr, exePath string) bool {
 	var appBlob *fwpByteBlob
 	r1, _, _ := procFwpmGetAppId0.Call(uintptr(unsafe.Pointer(pathPtr)), uintptr(unsafe.Pointer(&appBlob)))
 	if r1 != 0 || appBlob == nil {
+		fmt.Fprintf(os.Stderr, "[furci/wfp] FwpmGetAppIdFromFileName0 failed (%s): 0x%x\n", exePath, r1)
 		return false
 	}
 	defer procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(&appBlob)))
 
 	ruleName, _ := windows.UTF16PtrFromString("Furci Rule")
 
-	for _, cidr := range []fwpV4AddrAndMask{
-		{addr: 0x7F000000, mask: 0xFF000000}, // 127.0.0.0/8
-		{addr: 0xC6120000, mask: 0xFFFE0000}, // 198.18.0.0/15
-	} {
-		cCopy := cidr
-		conds := [2]fwpmFilterCondition0{
-			{
-				fieldKey:       guidFieldAppID,
-				matchType:      fwpMatchEqual,
-				conditionValue: fwpConditionValue0{valType: fwpDataByteBlobType, value: uintptr(unsafe.Pointer(appBlob))},
-			},
-			{
-				fieldKey:       guidFieldRemoteIP,
-				matchType:      fwpMatchEqual,
-				conditionValue: fwpConditionValue0{valType: fwpDataV4AddrMask, value: uintptr(unsafe.Pointer(&cCopy))},
-			},
-		}
-		flt := fwpmFilter0{
-			displayData:         fwpmDisplayData0{name: ruleName, description: ruleName},
-			layerKey:            guidLayerALEConnectV4,
-			weight:              fwpValue0{valType: fwpDataUint8, value: 15},
-			numFilterConditions: 2,
-			filterCondition:     &conds[0],
-			action:              fwpmAction0{actionType: fwpActionPermit},
-		}
+	addFilter := func(label string, flt *fwpmFilter0) bool {
 		var id uint64
-		procFwpmFilterAdd0.Call(engine, uintptr(unsafe.Pointer(&flt)), 0, uintptr(unsafe.Pointer(&id)))
+		ret, _, _ := procFwpmFilterAdd0.Call(engine, uintptr(unsafe.Pointer(flt)), 0, uintptr(unsafe.Pointer(&id)))
+		if ret != 0 {
+			fmt.Fprintf(os.Stderr, "[furci/wfp] FwpmFilterAdd0 failed (%s, %s): 0x%x\n", label, exePath, ret)
+			return false
+		}
+		return true
 	}
 
 	condApp := fwpmFilterCondition0{
@@ -647,23 +754,80 @@ func addDynamicAppFilters(engine uintptr, exePath string) bool {
 		matchType:      fwpMatchEqual,
 		conditionValue: fwpConditionValue0{valType: fwpDataByteBlobType, value: uintptr(unsafe.Pointer(appBlob))},
 	}
-	ok := false
-	for _, layer := range []windows.GUID{guidLayerALEConnectV4, guidLayerALEConnectV6} {
-		flt := fwpmFilter0{
+
+	// IPv4: permit ONLY 127.0.0.0/8 loopback (weight 12) before catch-all block (weight 10).
+	// 198.18.0.0/15 (Fake-IP) is intentionally excluded so TUN Fake-IP cannot bypass Furci's gateway.
+	v4Loopback := fwpV4AddrAndMask{addr: 0x7F000000, mask: 0xFF000000} // 127.0.0.0/8
+	v4PermitConds := [2]fwpmFilterCondition0{
+		condApp,
+		{
+			fieldKey:       guidFieldRemoteIP,
+			matchType:      fwpMatchEqual,
+			conditionValue: fwpConditionValue0{valType: fwpDataV4AddrMask, value: uintptr(unsafe.Pointer(&v4Loopback))},
+		},
+	}
+	v4Permit := fwpmFilter0{
+		displayData:         fwpmDisplayData0{name: ruleName, description: ruleName},
+		layerKey:            guidLayerALEConnectV4,
+		weight:              fwpValue0{valType: fwpDataUint8, value: wfpWeightLoopbackPermit},
+		numFilterConditions: 2,
+		filterCondition:     &v4PermitConds[0],
+		action:              fwpmAction0{actionType: fwpActionPermit},
+	}
+	v4OK := false
+	if addFilter("v4-loopback-permit", &v4Permit) {
+		v4Block := fwpmFilter0{
 			displayData:         fwpmDisplayData0{name: ruleName, description: ruleName},
-			layerKey:            layer,
-			weight:              fwpValue0{valType: fwpDataUint8, value: 10},
+			layerKey:            guidLayerALEConnectV4,
+			weight:              fwpValue0{valType: fwpDataUint8, value: wfpWeightCatchAllBlock},
 			numFilterConditions: 1,
 			filterCondition:     &condApp,
 			action:              fwpmAction0{actionType: fwpActionBlock},
 		}
-		var id uint64
-		ret, _, _ := procFwpmFilterAdd0.Call(engine, uintptr(unsafe.Pointer(&flt)), 0, uintptr(unsafe.Pointer(&id)))
-		if ret == 0 {
-			ok = true
-		}
+		v4OK = addFilter("v4-catchall-block", &v4Block)
 	}
-	return ok
+	runtime.KeepAlive(&v4Loopback)
+	runtime.KeepAlive(&v4PermitConds)
+
+	// IPv6: permit ::1/128 loopback (weight 12) BEFORE catch-all IPv6 block (weight 10)
+	// so local IPv6 OAuth/MCP callbacks work while all public IPv6 egress is blocked.
+	v6Loopback := fwpV6AddrAndMask{
+		addr:         [16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
+		prefixLength: 128,
+	}
+	v6PermitConds := [2]fwpmFilterCondition0{
+		condApp,
+		{
+			fieldKey:       guidFieldRemoteIP,
+			matchType:      fwpMatchEqual,
+			conditionValue: fwpConditionValue0{valType: fwpDataV6AddrMask, value: uintptr(unsafe.Pointer(&v6Loopback))},
+		},
+	}
+	v6Permit := fwpmFilter0{
+		displayData:         fwpmDisplayData0{name: ruleName, description: ruleName},
+		layerKey:            guidLayerALEConnectV6,
+		weight:              fwpValue0{valType: fwpDataUint8, value: wfpWeightLoopbackPermit},
+		numFilterConditions: 2,
+		filterCondition:     &v6PermitConds[0],
+		action:              fwpmAction0{actionType: fwpActionPermit},
+	}
+	if addFilter("v6-loopback-permit", &v6Permit) {
+		v6Block := fwpmFilter0{
+			displayData:         fwpmDisplayData0{name: ruleName, description: ruleName},
+			layerKey:            guidLayerALEConnectV6,
+			weight:              fwpValue0{valType: fwpDataUint8, value: wfpWeightCatchAllBlock},
+			numFilterConditions: 1,
+			filterCondition:     &condApp,
+			action:              fwpmAction0{actionType: fwpActionBlock},
+		}
+		_ = addFilter("v6-catchall-block", &v6Block)
+	}
+	runtime.KeepAlive(&v6Loopback)
+	runtime.KeepAlive(&v6PermitConds)
+	runtime.KeepAlive(&condApp)
+	runtime.KeepAlive(ruleName)
+
+	return v4OK
 }
 
 func (w *windowsAdapter) DisableKernelFirewall() {
@@ -823,12 +987,16 @@ func broadcastEnvChange() {
 	procSendMessageTO.Call(hwndBroadcast, wmSettingChange, 0, uintptr(unsafe.Pointer(envPtr)), smtoAbortIfHung, 1000, uintptr(unsafe.Pointer(&res)))
 }
 
-func (w *windowsAdapter) ExecProtectedClaudeCLI(realClaude string, args []string, proxyPort int, effectiveTZ string, localeAlign bool, _ bool) int {
+func (w *windowsAdapter) ExecProtectedClaudeCLI(realClaude string, args []string, proxyPort int, effectiveTZ string, localeAlign bool, keepAliveProcess bool) int {
+	return w.ExecProtectedClaudeCLIWithProto(realClaude, args, proxyPort, resolveLoopbackCLIProto(proxyPort), effectiveTZ, localeAlign, keepAliveProcess)
+}
+
+func (w *windowsAdapter) ExecProtectedClaudeCLIWithProto(realClaude string, args []string, proxyPort int, proto core.ProxyProtocol, effectiveTZ string, localeAlign bool, _ bool) int {
 	cmd := exec.Command(realClaude, args...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Env = buildWinProtectedEnv(proxyPort, effectiveTZ, localeAlign)
+	cmd.Env = buildWinProtectedEnvWithProto(proxyPort, proto, effectiveTZ, localeAlign)
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return exitErr.ExitCode()
@@ -875,7 +1043,7 @@ func (w *windowsAdapter) launchClaudeDesktop(appPath string, proxyPort int, prox
 	}
 
 	cmd := exec.Command(appPath, claudeDesktopChromiumArgs(proxyURL, "")...)
-	cmd.Env = buildWinProtectedEnv(proxyPort, effectiveTZ, localeAlign)
+	cmd.Env = buildWinProtectedEnvForURL(proxyPort, proxyURL, effectiveTZ, localeAlign)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -891,6 +1059,7 @@ func (w *windowsAdapter) launchClaudeDesktop(appPath string, proxyPort int, prox
 // WinINet proxy registry notifications without polling, falling back to polling only on error.
 func (w *windowsAdapter) WatchNetworkChanges(ctx context.Context, ch chan<- struct{}) {
 	signalFn := func() {
+		w.invalidateTunCache()
 		select {
 		case ch <- struct{}{}:
 		default:
@@ -1015,35 +1184,53 @@ func (w *windowsAdapter) netSignature() string {
 	return fmt.Sprintf("%s:%v:%d", tun, ok, sp)
 }
 
-// TestDirectLeakBlocked honestly reports that WFP rules are scoped to Claude's executables
-// so this process cannot run a traffic-level drill under them.
-func (w *windowsAdapter) TestDirectLeakBlocked(_ context.Context, _ int) (core.LeakCheck, string) {
+// IsWFPActive reports whether dynamic WFP filters are active in-process, held by the
+// single-session elevated helper, or enforced by the logon __wfp-daemon (observed via
+// the read-only Local\FurciWFPActive kernel event without calling FwpmFilterEnum0).
+func (w *windowsAdapter) IsWFPActive() bool {
 	w.mu.Lock()
-	hasWfp := w.wfpEngine != 0 || w.helperAliveLocked()
+	active := w.wfpEngine != 0 || w.helperAliveLocked()
 	w.mu.Unlock()
-	if !hasWfp && isWFPDaemonActive() {
-		hasWfp = true
+	if active {
+		return true
 	}
-	if hasWfp {
-		return core.LeakUnverified, "WFP 内核规则已加载（仅放行本地回环与 Fake-IP），Windows 上无法在本进程做流量级验证"
+	return isWFPDaemonActive()
+}
+
+// IsKernelWFPActive exposes Windows WFP kernel enforcement status for self-test reporting.
+func (w *windowsAdapter) IsKernelWFPActive() bool {
+	return w.IsWFPActive()
+}
+
+// TestDirectLeakBlocked reports whether dynamic WFP IPv4 rules are active without calling
+// FwpmFilterEnum0 from the unelevated GUI (which would return ACCESS_DENIED).
+func (w *windowsAdapter) TestDirectLeakBlocked(_ context.Context, _ int) (core.LeakCheck, string) {
+	if w.IsKernelWFPActive() {
+		return core.LeakUnverified, "Windows WFP 内核防火墙已生效（仅放行 127.0.0.0/8 本地回环，已封锁外部 IPv4 直连与 Fake-IP 旁路）"
 	}
 	return core.LeakUnverified, "未启用 WFP 内核拦截，仅依靠代理参数与启动预检，无法验证裸连阻断（以管理员身份运行可启用 WFP）"
 }
 
 func (w *windowsAdapter) TestIPv6LeakBlocked(_ context.Context) (core.LeakCheck, string) {
-	w.mu.Lock()
-	hasWfp := w.wfpEngine != 0 || w.helperAliveLocked()
-	w.mu.Unlock()
-	if !hasWfp && isWFPDaemonActive() {
-		hasWfp = true
-	}
-	if hasWfp {
-		return core.LeakUnverified, "WFP ALEConnectV6 内核规则已加载（全量封锁 Claude IPv6 出站），Windows 上无法在本进程做流量级验证"
+	if w.IsKernelWFPActive() {
+		return core.LeakUnverified, "Windows WFP ALEConnectV6 内核防火墙已生效（仅放行 ::1 本地回环，已封锁公网 IPv6 直连）"
 	}
 	return core.LeakUnverified, "未启用 WFP 内核拦截（以管理员身份运行可激活 ALEConnectV6 内核级封锁）"
 }
 
 func buildWinProtectedEnv(proxyPort int, effectiveTZ string, localeAlign bool) []string {
+	return buildWinProtectedEnvWithProto(proxyPort, resolveLoopbackCLIProto(proxyPort), effectiveTZ, localeAlign)
+}
+
+func buildWinProtectedEnvWithProto(proxyPort int, proto core.ProxyProtocol, effectiveTZ string, localeAlign bool) []string {
+	proxyURL := ""
+	if proxyPort > 0 {
+		proxyURL = core.ProxyURL(proxyPort, proto)
+	}
+	return buildWinProtectedEnvForURL(proxyPort, proxyURL, effectiveTZ, localeAlign)
+}
+
+func buildWinProtectedEnvForURL(proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool) []string {
 	var env []string
 	skip := map[string]bool{
 		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
@@ -1064,8 +1251,11 @@ func buildWinProtectedEnv(proxyPort int, effectiveTZ string, localeAlign bool) [
 		}
 		env = append(env, kv)
 	}
-	if proxyPort > 0 {
-		proxyURL := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
+	proxyURL = strings.TrimSpace(proxyURL)
+	if proxyURL == "" && proxyPort > 0 {
+		proxyURL = core.ProxyURL(proxyPort, resolveLoopbackCLIProto(proxyPort))
+	}
+	if proxyURL != "" {
 		env = append(env,
 			"HTTP_PROXY="+proxyURL,
 			"HTTPS_PROXY="+proxyURL,

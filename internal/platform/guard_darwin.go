@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -37,6 +38,7 @@ const darwinSeatbeltProfile = `(version 1)
 const (
 	darwinLaunchAgentLabel = "com.furci.desktop"
 	systemProxyPrefs       = "/Library/Preferences/SystemConfiguration/preferences.plist"
+	darwinTunCacheTTL      = 2 * time.Second
 )
 
 type darwinAdapter struct {
@@ -49,6 +51,11 @@ type darwinAdapter struct {
 	// pidPattern overrides `/Claude\.app/Contents/` in tests so real SIGSTOP /
 	// SIGCONT crash-recovery drills never touch a user's running Claude.app.
 	pidPattern string
+
+	tunMu        sync.Mutex
+	tunCheckedAt time.Time
+	tunIface     string
+	tunActive    bool
 
 	// Optional test seams (nil/zero in production).
 	psOutputFn       func() (string, error)
@@ -66,41 +73,67 @@ func (d *darwinAdapter) KernelLockMode() string {
 	return "macOS Seatbelt 内核级防直连 + 路由断连急停"
 }
 
-func (d *darwinAdapter) DetectSystemProxyPort() int {
+// DetectSystemProxies parses all enabled HTTP, HTTPS, and SOCKS system proxy entries
+// from `scutil --proxy`, preserving non-loopback corporate/LAN hosts and ordering
+// HTTP/HTTPS before SOCKS5.
+func (d *darwinAdapter) DetectSystemProxies() []OSProxyCandidate {
 	out, err := exec.Command("/usr/sbin/scutil", "--proxy").Output()
 	if err != nil {
-		return 0
+		return nil
 	}
-	var httpEn, httpsEn bool
-	var httpPort, httpsPort int
-	for _, line := range strings.Split(string(out), "\n") {
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
+	return parseDarwinScutilProxies(string(out))
+}
+
+func (d *darwinAdapter) DetectSystemProxyPort() int {
+	return firstLoopbackProxyPort(d.DetectSystemProxies())
+}
+
+// DetectLocalProxyAppName identifies the running local proxy client via root-safe
+// kern.proc.all sysctl (avoiding lsof, which cannot inspect root-owned helper daemons).
+func (d *darwinAdapter) DetectLocalProxyAppName(port int) string {
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return ""
+	}
+	self := os.Getpid()
+	names := make([]string, 0, len(procs))
+	for i := range procs {
+		p := &procs[i].Proc
+		if int(p.P_pid) == self {
 			continue
 		}
-		k := strings.TrimSpace(parts[0])
-		v := strings.TrimSpace(parts[1])
-		switch k {
-		case "HTTPEnable":
-			httpEn = v == "1"
-		case "HTTPSEnable":
-			httpsEn = v == "1"
-		case "HTTPPort":
-			httpPort, _ = strconv.Atoi(v)
-		case "HTTPSPort":
-			httpsPort, _ = strconv.Atoi(v)
+		if comm := unix.ByteSliceToString(p.P_comm[:]); comm != "" {
+			names = append(names, comm)
 		}
 	}
-	if httpsEn && httpsPort > 0 && !core.IsGuardRelayPort(httpsPort) {
-		return httpsPort
-	}
-	if httpEn && httpPort > 0 && !core.IsGuardRelayPort(httpPort) {
-		return httpPort
-	}
-	return 0
+	return matchProxyAppNameFromProcessNames(names, port)
+}
+
+func (d *darwinAdapter) invalidateTunCache() {
+	d.tunMu.Lock()
+	d.tunCheckedAt = time.Time{}
+	d.tunMu.Unlock()
 }
 
 func (d *darwinAdapter) DetectTunInterface() (string, bool) {
+	d.tunMu.Lock()
+	if !d.tunCheckedAt.IsZero() && time.Since(d.tunCheckedAt) < darwinTunCacheTTL {
+		iface, active := d.tunIface, d.tunActive
+		d.tunMu.Unlock()
+		return iface, active
+	}
+	d.tunMu.Unlock()
+
+	iface, active := detectDarwinTunInterfaceUncached()
+	d.tunMu.Lock()
+	d.tunIface = iface
+	d.tunActive = active
+	d.tunCheckedAt = time.Now()
+	d.tunMu.Unlock()
+	return iface, active
+}
+
+func detectDarwinTunInterfaceUncached() (string, bool) {
 	out, err := exec.Command("/sbin/route", "-n", "get", "1.1.1.1").Output()
 	if err != nil {
 		return "", false
@@ -109,10 +142,41 @@ func (d *darwinAdapter) DetectTunInterface() (string, bool) {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "interface:") {
 			iface := strings.TrimSpace(strings.TrimPrefix(line, "interface:"))
-			return iface, strings.HasPrefix(iface, "utun")
+			if !strings.HasPrefix(iface, "utun") {
+				return iface, false
+			}
+			if isDarwinNonProxyVPNIface(iface, interfaceIPs(iface)) {
+				return iface, false
+			}
+			return iface, true
 		}
 	}
 	return "", false
+}
+
+func interfaceIPs(ifaceName string) []net.IP {
+	ifi, err := net.InterfaceByName(ifaceName)
+	if err != nil {
+		return nil
+	}
+	addrs, err := ifi.Addrs()
+	if err != nil {
+		return nil
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		switch v := a.(type) {
+		case *net.IPNet:
+			if v.IP != nil {
+				ips = append(ips, v.IP)
+			}
+		case *net.IPAddr:
+			if v.IP != nil {
+				ips = append(ips, v.IP)
+			}
+		}
+	}
+	return ips
 }
 
 func (d *darwinAdapter) FindRealClaudeCLI(shimDir string) string {
@@ -355,6 +419,9 @@ func (d *darwinAdapter) IsKernelAutoTaskInstalled() bool { return false }
 
 func (d *darwinAdapter) SetKernelAutoTask(bool) error { return nil }
 
+// IsKernelWFPActive reports false on macOS (macOS uses Seatbelt sandbox enforcement).
+func (d *darwinAdapter) IsKernelWFPActive() bool { return false }
+
 // RunWFPHolder is Windows' elevated filter helper; macOS has none.
 func RunWFPHolder([]string) int { return 1 }
 
@@ -529,7 +596,11 @@ func (d *darwinAdapter) IsAutoStartEnabled() bool {
 }
 
 func (d *darwinAdapter) ExecProtectedClaudeCLI(realClaude string, args []string, proxyPort int, effectiveTZ string, localeAlign bool, keepAliveProcess bool) int {
-	env := buildProtectedEnv(proxyPort, effectiveTZ, localeAlign)
+	return d.ExecProtectedClaudeCLIWithProto(realClaude, args, proxyPort, resolveLoopbackCLIProto(proxyPort), effectiveTZ, localeAlign, keepAliveProcess)
+}
+
+func (d *darwinAdapter) ExecProtectedClaudeCLIWithProto(realClaude string, args []string, proxyPort int, proto core.ProxyProtocol, effectiveTZ string, localeAlign bool, keepAliveProcess bool) int {
+	env := buildProtectedEnvWithProto(proxyPort, proto, effectiveTZ, localeAlign)
 	if !keepAliveProcess {
 		sbArgs := append([]string{"sandbox-exec", "-p", darwinSeatbeltProfile, realClaude}, args...)
 		if err := syscall.Exec("/usr/bin/sandbox-exec", sbArgs, env); err != nil {
@@ -796,9 +867,31 @@ func (d *darwinAdapter) watchRoutes(ctx context.Context, signalFn func()) {
 			return
 		}
 		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			signalFn()
+		var block []string
+		flush := func() {
+			if len(block) == 0 {
+				return
+			}
+			event := strings.Join(block, "\n")
+			block = block[:0]
+			if isRelevantDarwinRouteEvent(event) {
+				d.invalidateTunCache()
+				signalFn()
+			}
 		}
+		for scanner.Scan() {
+			line := scanner.Text()
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				flush()
+				continue
+			}
+			if strings.HasPrefix(trimmed, "got message of size ") && len(block) > 0 {
+				flush()
+			}
+			block = append(block, line)
+		}
+		flush()
 		_ = cmd.Wait()
 		select {
 		case <-ctx.Done():
@@ -867,6 +960,10 @@ func lastLine(s string) string {
 }
 
 func buildProtectedEnv(proxyPort int, effectiveTZ string, localeAlign bool) []string {
+	return buildProtectedEnvWithProto(proxyPort, resolveLoopbackCLIProto(proxyPort), effectiveTZ, localeAlign)
+}
+
+func buildProtectedEnvWithProto(proxyPort int, proto core.ProxyProtocol, effectiveTZ string, localeAlign bool) []string {
 	var env []string
 	skipKeys := map[string]bool{
 		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
@@ -891,7 +988,7 @@ func buildProtectedEnv(proxyPort int, effectiveTZ string, localeAlign bool) []st
 	}
 
 	if proxyPort > 0 {
-		proxyURL := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
+		proxyURL := core.ProxyURL(proxyPort, proto)
 		env = append(env,
 			"HTTP_PROXY="+proxyURL,
 			"HTTPS_PROXY="+proxyURL,

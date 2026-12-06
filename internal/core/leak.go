@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// LeakCheck is the three-state outcome of a direct-connection drill.
+// LeakCheck is the multi-state outcome of a direct-connection drill or kernel filter check.
 type LeakCheck int
 
 const (
@@ -21,6 +21,10 @@ const (
 	LeakBlocked
 	// LeakOpen means a direct connection got through: a real leak.
 	LeakOpen
+	// LeakEnforcedByKernel means OS kernel-level isolation (e.g. Windows WFP daemon)
+	// is confirmed active via kernel handle/event even when in-process traffic
+	// drilling cannot directly hit per-executable filters.
+	LeakEnforcedByKernel
 )
 
 // Exit codes of the in-sandbox probe (`furci __leakprobe [-6]`).

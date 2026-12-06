@@ -1,11 +1,14 @@
 package core
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
 // Version is the dev-build fallback; release builds inject the version via
 // -ldflags "-X furci/internal/core.Version=…" (scripts/package.sh),
 // taken from the git tag or mygo.json.
-var Version = "1.4.9"
+var Version = "1.5.0"
 
 const (
 	TimezoneAuto   = "auto"
@@ -18,11 +21,21 @@ const (
 )
 
 const (
-	UpstreamProtoAuto   = "auto"
-	UpstreamProtoHTTP   = "http"
-	UpstreamProtoHTTPS  = "https"
-	UpstreamProtoSOCKS5 = "socks5"
+	UpstreamProtoAuto    = "auto"
+	UpstreamProtoHTTP    = "http"
+	UpstreamProtoHTTPS   = "https"
+	UpstreamProtoSOCKS5  = "socks5"
+	UpstreamProtoSOCKS5S = "socks5s"
 )
+
+// ValidProtocols enumerates all supported UpstreamConfig.Protocol values.
+var ValidProtocols = []string{
+	UpstreamProtoAuto,
+	UpstreamProtoHTTP,
+	UpstreamProtoHTTPS,
+	UpstreamProtoSOCKS5,
+	UpstreamProtoSOCKS5S,
+}
 
 const (
 	DialAuto   = "auto"   // 智能兼容：检测到本地代理则借道前置中转，无本地代理或失败则直连
@@ -114,15 +127,39 @@ var RegionNames = map[string]string{
 
 // UpstreamConfig stores dedicated static IP / proxy credentials (never exposed in plain text on the main panel).
 type UpstreamConfig struct {
-	Protocol     string `json:"protocol"` // "auto" | "http" | "https" | "socks5"
+	Protocol     string `json:"protocol"` // "auto" | "http" | "https" | "socks5" | "socks5s"
 	Host         string `json:"host,omitempty"`
 	Port         int    `json:"port,omitempty"`
 	Username     string `json:"username,omitempty"`
 	Password     string `json:"password,omitempty"`
+	SNI          string `json:"sni,omitempty"`
+	SPKIPin      string `json:"spkiPin,omitempty"`
 	Label        string `json:"label,omitempty"`
 	DialMode     string `json:"dialMode"` // "auto" | "chain" | "direct"
 	Bundled      bool   `json:"bundled,omitempty"`
 	SealedSecret string `json:"sealedSecret,omitempty"`
+}
+
+// LocalProxyEndpoint describes a candidate local or system-configured proxy endpoint.
+type LocalProxyEndpoint struct {
+	Host   string        `json:"host"`
+	Port   int           `json:"port"`
+	Proto  ProxyProtocol `json:"proto,omitempty"`
+	Source string        `json:"source,omitempty"` // "system" | "custom" | "scan"
+}
+
+// RelayHealthSnapshot captures zero-overhead passive telemetry observed by RelayServer.
+type RelayHealthSnapshot struct {
+	LastDialOKAt       time.Time `json:"lastDialOkAt,omitempty"`
+	LastUpstreamRxAt   time.Time `json:"lastUpstreamRxAt,omitempty"`
+	ConsecDialFails    int       `json:"consecDialFails"`
+	ZeroByteTunnels    int       `json:"zeroByteTunnels"`
+	RouteGeneration    uint64    `json:"routeGeneration"`
+	ActiveRouteSummary string    `json:"activeRouteSummary,omitempty"`
+	LastDialErr        string    `json:"lastDialErr,omitempty"`
+	ActiveLocalPort    int       `json:"activeLocalPort,omitempty"`
+	ActiveLocalHost    string    `json:"activeLocalHost,omitempty"`
+	SoftBlocked        bool      `json:"softBlocked"`
 }
 
 // PresetBundle represents an out-of-the-box IP bundle packaged by a distributor into preset.json or binary trailer.
@@ -255,74 +292,84 @@ func (e ExitInfo) DisplayIP() string {
 
 // StatusSnapshot represents the full runtime state exposed to Tray, UI, and --json CLI.
 type StatusSnapshot struct {
-	Version                string   `json:"version"`
-	Platform               string   `json:"platform"`
-	Enabled                bool     `json:"enabled"`
-	ChannelMode            string   `json:"channelMode"`
-	UpstreamConfigured     bool     `json:"upstreamConfigured"`
-	UpstreamSummary        string   `json:"upstreamSummary"`
-	UpstreamDialMode       string   `json:"upstreamDialMode"`
-	UsingBackupIP          bool     `json:"usingBackupIp"`
-	BackupConfigured       bool     `json:"backupConfigured"`
-	AllowClaudeOnly        bool     `json:"allowClaudeOnly"`
-	ExpiresAt              string   `json:"expiresAt,omitempty"`
-	DaysRemaining          int      `json:"daysRemaining,omitempty"`
-	ExpiryStatus           string   `json:"expiryStatus,omitempty"`
-	SubscriptionURL        string   `json:"subscriptionUrl,omitempty"`
-	TodayTrafficBytes      int64    `json:"todayTrafficBytes"`
-	TotalTrafficBytes      int64    `json:"totalTrafficBytes"`
-	BlockedDomainCount     int64    `json:"blockedDomainCount"`
-	RelayPort              int      `json:"relayPort"`
-	RelayActive            bool     `json:"relayActive"`
-	LocalChainPort         int      `json:"localChainPort"`
-	WatchdogActive         bool     `json:"watchdogActive"`
-	KernelLockMode         string   `json:"kernelLockMode"`
-	ProxyPort              int      `json:"proxyPort"`
-	ProxyPortOpen          bool     `json:"proxyPortOpen"`
-	ProxyProtocol          string   `json:"proxyProtocol"`
-	AutoPort               bool     `json:"autoPort"`
-	TunInterface           string   `json:"tunInterface"`
-	TunActive              bool     `json:"tunActive"`
-	ExitReachable          bool     `json:"exitReachable"`
-	ExitIP                 string   `json:"exitIp,omitempty"`
-	ExitIPMasked           string   `json:"exitIpMasked"`
-	ExitCountry            string   `json:"exitCountry"`
-	ExitCountryName        string   `json:"exitCountryName"`
-	ExitTimezone           string   `json:"exitTimezone"`
-	ExitOrg                string   `json:"exitOrg,omitempty"`
-	ExitNodeType           string   `json:"exitNodeType,omitempty"`
-	ExitNodeLabel          string   `json:"exitNodeLabel,omitempty"`
-	ExitLatencyMs          int64    `json:"exitLatencyMs"`
-	TimezoneMode           string   `json:"timezoneMode"`
-	EffectiveTimezone      string   `json:"effectiveTimezone"`
-	LocaleAlign            bool     `json:"localeAlign"`
-	AutoStart              bool     `json:"autoStart"`
-	GuardDesktopLaunch     bool     `json:"guardDesktopLaunch"`
-	ProtectIDEExtensions   bool     `json:"protectIdeExtensions"`
-	FastTerminalLaunch     bool     `json:"fastTerminalLaunch"`
-	KernelAutoTask         bool     `json:"kernelAutoTask,omitempty"`
-	OnboardingDone         bool     `json:"onboardingDone,omitempty"`
-	PoolCount              int      `json:"poolCount"`
-	UpdateAvailableVersion string   `json:"updateAvailableVersion,omitempty"`
-	UpdateReadyVersion     string   `json:"updateReadyVersion,omitempty"` // installed, takes effect after a restart
-	UpdateNotes            string   `json:"updateNotes,omitempty"`
-	UpdateStatus           string   `json:"updateStatus,omitempty"` // the last check or download, for the System page
-	UpdateBusy             bool     `json:"updateBusy,omitempty"`   // a check or download is running
-	UpdateConfigured       bool     `json:"updateConfigured"`       // an update URL and signing key are set
-	AutoUpdate             bool     `json:"autoUpdate"`
-	UpdateURL              string   `json:"updateUrl,omitempty"`
-	ProtectedIDEs          []string `json:"protectedIdes,omitempty"`
-	ExitRestricted         bool     `json:"exitRestricted"`
-	StatusNote             string   `json:"statusNote"`
-	ClaudeCLIPath          string   `json:"claudeCliPath"`
-	ClaudeAppPath          string   `json:"claudeAppPath"`
-	ClaudeAppInstalled     bool     `json:"claudeAppInstalled"`
-	ClaudeAppRunning       bool     `json:"claudeAppRunning"`
-	ClaudeAppFrozen        bool     `json:"claudeAppFrozen"`
-	ElevationAvailable     bool     `json:"elevationAvailable,omitempty"` // kernel filters need administrator rights (Windows)
-	LastEventSummary       string   `json:"lastEventSummary,omitempty"`
-	EventCount             int      `json:"eventCount"`
-	UpdatedAt              string   `json:"updatedAt"`
+	Version                 string   `json:"version"`
+	Platform                string   `json:"platform"`
+	Enabled                 bool     `json:"enabled"`
+	ChannelMode             string   `json:"channelMode"`
+	UpstreamConfigured      bool     `json:"upstreamConfigured"`
+	UpstreamSummary         string   `json:"upstreamSummary"`
+	UpstreamDialMode        string   `json:"upstreamDialMode"`
+	UsingBackupIP           bool     `json:"usingBackupIp"`
+	BackupConfigured        bool     `json:"backupConfigured"`
+	AllowClaudeOnly         bool     `json:"allowClaudeOnly"`
+	ExpiresAt               string   `json:"expiresAt,omitempty"`
+	DaysRemaining           int      `json:"daysRemaining,omitempty"`
+	ExpiryStatus            string   `json:"expiryStatus,omitempty"`
+	SubscriptionURL         string   `json:"subscriptionUrl,omitempty"`
+	TodayTrafficBytes       int64    `json:"todayTrafficBytes"`
+	TotalTrafficBytes       int64    `json:"totalTrafficBytes"`
+	BlockedDomainCount      int64    `json:"blockedDomainCount"`
+	RelayPort               int      `json:"relayPort"`
+	RelayActive             bool     `json:"relayActive"`
+	LocalChainPort          int      `json:"localChainPort"`
+	WatchdogActive          bool     `json:"watchdogActive"`
+	KernelLockMode          string   `json:"kernelLockMode"`
+	ProxyPort               int      `json:"proxyPort"`
+	ProxyPortOpen           bool     `json:"proxyPortOpen"`
+	ProxyProtocol           string   `json:"proxyProtocol"`
+	AutoPort                bool     `json:"autoPort"`
+	TunInterface            string   `json:"tunInterface"`
+	TunActive               bool     `json:"tunActive"`
+	ExitReachable           bool     `json:"exitReachable"`
+	ExitIP                  string   `json:"exitIp,omitempty"`
+	ExitIPMasked            string   `json:"exitIpMasked"`
+	ExitCountry             string   `json:"exitCountry"`
+	ExitCountryName         string   `json:"exitCountryName"`
+	ExitTimezone            string   `json:"exitTimezone"`
+	ExitOrg                 string   `json:"exitOrg,omitempty"`
+	ExitNodeType            string   `json:"exitNodeType,omitempty"`
+	ExitNodeLabel           string   `json:"exitNodeLabel,omitempty"`
+	ExitLatencyMs           int64    `json:"exitLatencyMs"`
+	TimezoneMode            string   `json:"timezoneMode"`
+	EffectiveTimezone       string   `json:"effectiveTimezone"`
+	LocaleAlign             bool     `json:"localeAlign"`
+	AutoStart               bool     `json:"autoStart"`
+	GuardDesktopLaunch      bool     `json:"guardDesktopLaunch"`
+	ProtectIDEExtensions    bool     `json:"protectIdeExtensions"`
+	FastTerminalLaunch      bool     `json:"fastTerminalLaunch"`
+	KernelAutoTask          bool     `json:"kernelAutoTask,omitempty"`
+	OnboardingDone          bool     `json:"onboardingDone,omitempty"`
+	PoolCount               int      `json:"poolCount"`
+	UpdateAvailableVersion  string   `json:"updateAvailableVersion,omitempty"`
+	UpdateReadyVersion      string   `json:"updateReadyVersion,omitempty"` // installed, takes effect after a restart
+	UpdateNotes             string   `json:"updateNotes,omitempty"`
+	UpdateStatus            string   `json:"updateStatus,omitempty"` // the last check or download, for the System page
+	UpdateBusy              bool     `json:"updateBusy,omitempty"`   // a check or download is running
+	UpdateConfigured        bool     `json:"updateConfigured"`       // an update URL and signing key are set
+	AutoUpdate              bool     `json:"autoUpdate"`
+	UpdateURL               string   `json:"updateUrl,omitempty"`
+	ProtectedIDEs           []string `json:"protectedIdes,omitempty"`
+	ExitRestricted          bool     `json:"exitRestricted"`
+	StatusNote              string   `json:"statusNote"`
+	ClaudeCLIPath           string   `json:"claudeCliPath"`
+	ClaudeAppPath           string   `json:"claudeAppPath"`
+	ClaudeAppInstalled      bool     `json:"claudeAppInstalled"`
+	ClaudeAppRunning        bool     `json:"claudeAppRunning"`
+	ClaudeAppFrozen         bool     `json:"claudeAppFrozen"`
+	ElevationAvailable      bool     `json:"elevationAvailable,omitempty"` // kernel filters need administrator rights (Windows)
+	LastEventSummary        string   `json:"lastEventSummary,omitempty"`
+	EventCount              int      `json:"eventCount"`
+	UpdatedAt               string   `json:"updatedAt"`
+	ProxyAppName            string   `json:"proxyAppName,omitempty"`
+	RoutePathSummary        string   `json:"routePathSummary,omitempty"`
+	RouteDiagReason         string   `json:"routeDiagReason,omitempty"`
+	RouteDiagAction         string   `json:"routeDiagAction,omitempty"`
+	LastDialError           string   `json:"lastDialError,omitempty"`
+	FreezeReason            string   `json:"freezeReason,omitempty"`
+	WatchdogState           string   `json:"watchdogState,omitempty"`
+	LeakEnforcedByKernel    bool     `json:"leakEnforcedByKernel,omitempty"`
+	RouteConsistentVerified bool     `json:"routeConsistentVerified,omitempty"`
+	ExitProbeWarning        string   `json:"exitProbeWarning,omitempty"`
 }
 
 // DisplayExitIP returns the full unmasked exit IP when available, falling back to ExitIPMasked.

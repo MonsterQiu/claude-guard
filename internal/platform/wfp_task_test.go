@@ -269,6 +269,12 @@ type fastCLITestAdapter struct {
 }
 
 func (a *fastCLITestAdapter) DetectSystemProxyPort() int { return a.sysPort }
+func (a *fastCLITestAdapter) DetectSystemProxies() []OSProxyCandidate {
+	if a.sysPort <= 0 {
+		return nil
+	}
+	return []OSProxyCandidate{{Host: "127.0.0.1", Port: a.sysPort, Scheme: "http"}}
+}
 func (a *fastCLITestAdapter) ExecProtectedClaudeCLI(_ string, _ []string, proxyPort int, effectiveTZ string, _ bool, _ bool) int {
 	a.lastPort = proxyPort
 	a.lastTZ = effectiveTZ

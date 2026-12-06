@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +25,13 @@ const (
 
 	// TaskName aliases WFPTaskName for callers referencing TaskName directly.
 	TaskName = WFPTaskName
+
+	// WFP FWP_UINT8 filter weights MUST stay strictly within 0..15; any weight >=16
+	// causes FwpmFilterAdd0 to fail with FWP_E_INVALID_WEIGHT.
+	wfpWeightMaxValid       = 15
+	wfpWeightSpecificRule   = 15
+	wfpWeightLoopbackPermit = 12
+	wfpWeightCatchAllBlock  = 10
 )
 
 // ValidateWindowsTaskExePath validates and normalizes a Windows local-drive .exe path
@@ -98,6 +107,106 @@ func ValidateWindowsClaudeExePaths(paths []string) []string {
 			seen[key] = true
 			out = append(out, clean)
 		}
+	}
+	return out
+}
+
+// isAnthropicDesktopImagePath reports whether a Windows full executable path belongs
+// to an Anthropic Claude Desktop installation (stub, Squirrel app-*, Velopack current,
+// Program Files, or WindowsApps MSIX package).
+func isAnthropicDesktopImagePath(fullPath string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(fullPath), "/", `\`))
+	if !strings.HasSuffix(norm, `\claude.exe`) {
+		return false
+	}
+	return strings.Contains(norm, `\anthropicclaude\`) ||
+		strings.Contains(norm, `\claude\claude.exe`) ||
+		(strings.Contains(norm, `\windowsapps\`) && strings.Contains(norm, `claude`))
+}
+
+func parseVersionParts(dirName string) []int {
+	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(dirName)), "app-")
+	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
+		s = s[:idx]
+	}
+	segs := strings.Split(s, ".")
+	out := make([]int, 0, len(segs))
+	for _, seg := range segs {
+		n, err := strconv.Atoi(seg)
+		if err != nil {
+			return nil
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func compareAppExeDesc(a, b string) bool {
+	pa := parseVersionParts(filepath.Base(filepath.Dir(a)))
+	pb := parseVersionParts(filepath.Base(filepath.Dir(b)))
+	if len(pa) > 0 && len(pb) > 0 {
+		maxLen := len(pa)
+		if len(pb) > maxLen {
+			maxLen = len(pb)
+		}
+		for i := 0; i < maxLen; i++ {
+			va, vb := 0, 0
+			if i < len(pa) {
+				va = pa[i]
+			}
+			if i < len(pb) {
+				vb = pb[i]
+			}
+			if va != vb {
+				return va > vb
+			}
+		}
+	}
+	return strings.ToLower(a) > strings.ToLower(b)
+}
+
+// collectAnthropicClaudeDesktopCandidates discovers installed and running Anthropic
+// Claude Desktop executables across the Squirrel stub, Velopack current/, Squirrel
+// app-*/ versioned directories, Program Files, and running process image paths.
+// Results exist on disk and are deduplicated case-insensitively with primary launch
+// candidates first.
+func collectAnthropicClaudeDesktopCandidates(localAppData, progFiles string, runningPaths []string) []string {
+	var raw []string
+	if lad := strings.TrimSpace(localAppData); lad != "" {
+		base := filepath.Join(lad, "AnthropicClaude")
+		raw = append(raw,
+			filepath.Join(base, "Claude.exe"),
+			filepath.Join(base, "current", "Claude.exe"),
+		)
+		if matches, err := filepath.Glob(filepath.Join(base, "app-*", "Claude.exe")); err == nil && len(matches) > 0 {
+			sort.Slice(matches, func(i, j int) bool {
+				return compareAppExeDesc(matches[i], matches[j])
+			})
+			raw = append(raw, matches...)
+		}
+	}
+	if pf := strings.TrimSpace(progFiles); pf != "" {
+		raw = append(raw, filepath.Join(pf, "Claude", "Claude.exe"))
+	}
+	for _, rp := range runningPaths {
+		if rp = strings.TrimSpace(rp); rp != "" && isAnthropicDesktopImagePath(rp) {
+			raw = append(raw, rp)
+		}
+	}
+
+	var out []string
+	seen := make(map[string]bool, len(raw))
+	for _, c := range raw {
+		st, err := os.Stat(c)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		key := strings.ToLower(filepath.Clean(c))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, c)
 	}
 	return out
 }

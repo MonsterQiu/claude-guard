@@ -349,6 +349,8 @@ func runCLI(selfExe, sub string, args []string) int {
 			routeLbl := "FAIL"
 			if res.RouteConsistent {
 				routeLbl = "PASS"
+			} else if strings.Contains(res.RouteDetail, "未能核验") {
+				routeLbl = "UNVERIFIED"
 			}
 			purityLbl := "SKIP"
 			purityDetail := "代理未就绪或受限，未执行纯净度探测"
@@ -736,69 +738,79 @@ func printOutput(snap core.StatusSnapshot, asJSON bool) {
 	}
 	fmt.Printf("Furci v%s [%s] 模式=%s\n", snap.Version, state, snap.ChannelMode)
 	fmt.Printf("  本地通道 : 127.0.0.1:%d (就绪=%v)\n", snap.ProxyPort, snap.ProxyPortOpen)
+	if snap.RoutePathSummary != "" {
+		fmt.Printf("  路由链路 : %s\n", snap.RoutePathSummary)
+	}
 	fmt.Printf("  出口地区 : %s (%s %s) — %s\n", snap.ExitCountryName, snap.DisplayExitIP(), snap.ExitNodeLabel, snap.StatusNote)
+	if snap.RouteDiagReason != "" {
+		fmt.Printf("  诊断提示 : %s\n", snap.RouteDiagReason)
+	}
 }
 
 func renderPreviewFiles(outDir string) int {
 	_ = os.MkdirAll(outDir, 0o755)
 	_ = os.Setenv("FURCI_HOME", "/Users/user/.furci")
 	snapOn := core.StatusSnapshot{
-		Version:              core.Version,
-		Platform:             "darwin",
-		Enabled:              true,
-		ChannelMode:          core.ChannelUpstream,
-		UpstreamConfigured:   true,
-		UpstreamSummary:      "美西原生独享 · 预置加密节点",
-		UpstreamDialMode:     core.DialAuto,
-		BackupConfigured:     true,
-		AllowClaudeOnly:      true,
-		ExpiresAt:            "2026-12-31",
-		DaysRemaining:        32,
-		ExpiryStatus:         core.ExpiryStatusActive,
-		SubscriptionURL:      "https://sub.isp.example/v1/token",
-		TodayTrafficBytes:    18_432_000,
-		TotalTrafficBytes:    642_880_000,
-		BlockedDomainCount:   14,
-		RelayPort:            17890,
-		RelayActive:          true,
-		LocalChainPort:       7890,
-		WatchdogActive:       true,
-		ProxyPort:            17890,
-		ProxyPortOpen:        true,
-		ProxyProtocol:        "http",
-		AutoPort:             true,
-		TunInterface:         "utun5",
-		TunActive:            true,
-		ExitReachable:        true,
-		ExitIP:               "198.51.100.24",
-		ExitIPMasked:         "198.51.*.*",
-		ExitCountry:          "US",
-		ExitCountryName:      "美国",
-		ExitNodeType:         "isp",
-		ExitNodeLabel:        "ISP 住宅",
-		ExitTimezone:         "America/Los_Angeles",
-		TimezoneMode:         core.TimezoneAuto,
-		EffectiveTimezone:    "America/Los_Angeles",
-		LocaleAlign:          true,
-		AutoStart:            true,
-		GuardDesktopLaunch:   true,
-		ProtectIDEExtensions: true,
-		FastTerminalLaunch:   true,
-		PoolCount:            3,
-		UpdateURL:            "https://updates.furci.example/latest.json",
-		UpdateConfigured:     true,
-		AutoUpdate:           true,
-		UpdateStatus:         "已是最新版本（12-02 09:30 检查）",
-		ProtectedIDEs:        []string{"Cursor", "VS Code"},
-		ExitRestricted:       false,
-		ExitLatencyMs:        118,
-		StatusNote:           "出口地区受支持",
-		ClaudeCLIPath:        "/Users/user/.local/bin/claude",
-		ClaudeAppPath:        "/Applications/Claude.app",
-		ClaudeAppInstalled:   true,
-		ClaudeAppRunning:     true,
-		KernelLockMode:       "macOS Seatbelt 内核级防直连 + 路由断连急停",
-		UpdatedAt:            "19:18:00",
+		Version:                 core.Version,
+		Platform:                "darwin",
+		Enabled:                 true,
+		ChannelMode:             core.ChannelUpstream,
+		UpstreamConfigured:      true,
+		UpstreamSummary:         "美西原生独享 · 预置加密节点",
+		UpstreamDialMode:        core.DialAuto,
+		BackupConfigured:        true,
+		AllowClaudeOnly:         true,
+		ExpiresAt:               "2026-12-31",
+		DaysRemaining:           32,
+		ExpiryStatus:            core.ExpiryStatusActive,
+		SubscriptionURL:         "https://sub.isp.example/v1/token",
+		TodayTrafficBytes:       18_432_000,
+		TotalTrafficBytes:       642_880_000,
+		BlockedDomainCount:      14,
+		RelayPort:               17890,
+		RelayActive:             true,
+		LocalChainPort:          7890,
+		WatchdogActive:          true,
+		ProxyPort:               17890,
+		ProxyPortOpen:           true,
+		ProxyProtocol:           "http",
+		AutoPort:                true,
+		TunInterface:            "utun5",
+		TunActive:               true,
+		ExitReachable:           true,
+		ExitIP:                  "198.51.100.24",
+		ExitIPMasked:            "198.51.*.*",
+		ExitCountry:             "US",
+		ExitCountryName:         "美国",
+		ExitNodeType:            "isp",
+		ExitNodeLabel:           "ISP 住宅",
+		ExitTimezone:            "America/Los_Angeles",
+		TimezoneMode:            core.TimezoneAuto,
+		EffectiveTimezone:       "America/Los_Angeles",
+		LocaleAlign:             true,
+		AutoStart:               true,
+		GuardDesktopLaunch:      true,
+		ProtectIDEExtensions:    true,
+		FastTerminalLaunch:      true,
+		PoolCount:               3,
+		UpdateURL:               "https://updates.furci.example/latest.json",
+		UpdateConfigured:        true,
+		AutoUpdate:              true,
+		UpdateStatus:            "已是最新版本（12-02 09:30 检查）",
+		ProtectedIDEs:           []string{"Cursor", "VS Code"},
+		ExitRestricted:          false,
+		ExitLatencyMs:           118,
+		StatusNote:              "出口地区受支持",
+		ClaudeCLIPath:           "/Users/user/.local/bin/claude",
+		ClaudeAppPath:           "/Applications/Claude.app",
+		ClaudeAppInstalled:      true,
+		ClaudeAppRunning:        true,
+		KernelLockMode:          "macOS Seatbelt 内核级防直连 + 路由断连急停",
+		UpdatedAt:               "19:18:00",
+		ProxyAppName:            "Shadowrocket",
+		RoutePathSummary:        "经 Shadowrocket (:7890) 借道",
+		WatchdogState:           "healthy",
+		RouteConsistentVerified: true,
 	}
 
 	snapSoon := snapOn
@@ -808,8 +820,13 @@ func renderPreviewFiles(outDir string) int {
 
 	snapLocal := snapOn
 	snapLocal.ChannelMode = core.ChannelLocal
-	snapLocal.ProxyPort = 7890
-	snapLocal.ProxyProtocol = "mixed"
+	snapLocal.ProxyPort = 17890
+	snapLocal.RelayPort = 17890
+	snapLocal.RelayActive = true
+	snapLocal.LocalChainPort = 7897
+	snapLocal.ProxyProtocol = "http"
+	snapLocal.ProxyAppName = "Clash Verge"
+	snapLocal.RoutePathSummary = "经 Clash Verge (:7897) 转发"
 	snapLocal.ExpiresAt = ""
 	snapLocal.ExpiryStatus = ""
 	snapLocal.SubscriptionURL = ""
@@ -817,12 +834,15 @@ func renderPreviewFiles(outDir string) int {
 	snapOff := snapLocal
 	snapOff.Enabled = false
 	snapOff.AutoPort = false
+	snapOff.WatchdogState = ""
 
 	snapNew := snapOff
 	snapNew.UpstreamConfigured = false
 	snapNew.UpstreamSummary = ""
 	snapNew.ProxyPortOpen = false
 	snapNew.ExitReachable = false
+	snapNew.ProxyAppName = ""
+	snapNew.RoutePathSummary = ""
 	snapNew.TotalTrafficBytes, snapNew.TodayTrafficBytes = 0, 0
 
 	snapElevate := snapOn
@@ -845,6 +865,10 @@ func renderPreviewFiles(outDir string) int {
 	snapBlocked.ProxyPortOpen = false
 	snapBlocked.ExitReachable = false
 	snapBlocked.TunActive = false
+	snapBlocked.ProxyAppName = ""
+	snapBlocked.RoutePathSummary = ""
+	snapBlocked.RouteDiagReason = "未检测到运行中的本地代理软件，请先启动代理客户端或改用专属 IP"
+	snapBlocked.RouteDiagAction = "refresh"
 
 	purityGood := &core.PurityResult{
 		Checked:      true,
