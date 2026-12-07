@@ -397,3 +397,222 @@ func TestFastTerminalLaunchPreflightAndInvalidationHooks(t *testing.T) {
 		t.Fatalf("expected exit code 78 when local proxy port closes, got %d", code)
 	}
 }
+
+func TestWFPDesktopDiscoveryMSIXAndSquirrelPriority(t *testing.T) {
+	root := t.TempDir()
+	localAppData := filepath.Join(root, "LocalAppData")
+	progFiles := filepath.Join(root, "ProgramFiles")
+
+	stubExe := filepath.Join(localAppData, "AnthropicClaude", "Claude.exe")
+	currentExe := filepath.Join(localAppData, "AnthropicClaude", "current", "Claude.exe")
+	appOld := filepath.Join(localAppData, "AnthropicClaude", "app-1.2.0", "Claude.exe")
+	appNew := filepath.Join(localAppData, "AnthropicClaude", "app-1.10.0", "Claude.exe")
+	pfClassic := filepath.Join(progFiles, "Claude", "Claude.exe")
+	msixRegOld := filepath.Join(root, "ProgramFiles", "WindowsApps", "Claude_0.9.1.0_x64__pzs8sxrjxfjjc", "app", "Claude.exe")
+	msixRegNew := filepath.Join(root, "ProgramFiles", "WindowsApps", "Claude_0.12.28.0_x64__pzs8sxrjxfjjc", "app", "Claude.exe")
+	winAppsAliasDir := filepath.Join(localAppData, "Microsoft", "WindowsApps", "Claude_pzs8sxrjxfjjc", "Claude.exe")
+	winAppsAliasRoot := filepath.Join(localAppData, "Microsoft", "WindowsApps", "Claude.exe")
+	nonAnthropic := filepath.Join(root, "Evil", "Claude.exe")
+
+	for _, f := range []string{
+		stubExe, currentExe, appOld, appNew, pfClassic,
+		msixRegOld, msixRegNew, winAppsAliasDir, winAppsAliasRoot, nonAnthropic,
+	} {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte("pe"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got := collectAnthropicClaudeDesktopCandidatesWithMSIX(
+		localAppData,
+		progFiles,
+		[]string{nonAnthropic, appNew},
+		[]string{msixRegOld, msixRegNew, nonAnthropic},
+	)
+	want := []string{
+		currentExe,       // Velopack real binary first
+		appNew,           // Newest Squirrel app-* ahead of stub
+		appOld,           // Older Squirrel app-* ahead of stub
+		stubExe,          // Squirrel launcher stub as fallback
+		pfClassic,        // Program Files classic install
+		msixRegNew,       // Newest MSIX package binary ahead of older MSIX and alias
+		msixRegOld,       // Older MSIX package binary
+		winAppsAliasDir,  // Per-family WindowsApps execution alias
+		winAppsAliasRoot, // Root WindowsApps execution alias
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("collectAnthropicClaudeDesktopCandidatesWithMSIX:\ngot:  %v\nwant: %v", got, want)
+	}
+
+	// Verify MSIX-only install (no Squirrel / Program Files) discovers MSIX cleanly.
+	msixOnlyRoot := t.TempDir()
+	msixOnlyLAD := filepath.Join(msixOnlyRoot, "LocalAppData")
+	msixOnlyPF := filepath.Join(msixOnlyRoot, "ProgramFiles")
+	msixPkg := filepath.Join(msixOnlyPF, "WindowsApps", "Claude_1.0.5.0_x64__pzs8sxrjxfjjc", "app", "Claude.exe")
+	msixAlias := filepath.Join(msixOnlyLAD, "Microsoft", "WindowsApps", "Claude.exe")
+	for _, f := range []string{msixPkg, msixAlias} {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte("pe"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotMSIX := collectAnthropicClaudeDesktopCandidatesWithMSIX(msixOnlyLAD, msixOnlyPF, nil, []string{msixPkg})
+	wantMSIX := []string{msixPkg, msixAlias}
+	if !reflect.DeepEqual(gotMSIX, wantMSIX) {
+		t.Fatalf("MSIX-only discovery:\ngot:  %v\nwant: %v", gotMSIX, wantMSIX)
+	}
+}
+
+func TestWFPDaemonActionLifecycleAndVersionUpdate(t *testing.T) {
+	// 1. Clean GUI quit writes desired.Enabled=false even while config.Enabled=true -> drop filters (no lockout!).
+	if got := decideWFPDaemonAction(true, true, WFPDesiredState{Enabled: false, BinaryVersion: "1.5.1"}, true, true, "1.5.1"); got != wfpDaemonDrop {
+		t.Fatalf("clean quit action = %v, want wfpDaemonDrop", got)
+	}
+	// 2. Crash leaves desired.Enabled=true -> stay fail-closed.
+	if got := decideWFPDaemonAction(true, true, WFPDesiredState{Enabled: true, BinaryVersion: "1.5.1"}, true, true, "1.5.1"); got != wfpDaemonEnforce {
+		t.Fatalf("crash fail-closed action = %v, want wfpDaemonEnforce", got)
+	}
+	// 3. First logon before wfp_desired.json exists falls back to cfg.Enabled.
+	if got := decideWFPDaemonAction(true, true, WFPDesiredState{}, false, true, "1.5.1"); got != wfpDaemonEnforce {
+		t.Fatalf("first logon fallback(enabled) = %v, want wfpDaemonEnforce", got)
+	}
+	if got := decideWFPDaemonAction(true, true, WFPDesiredState{}, false, false, "1.5.1"); got != wfpDaemonDrop {
+		t.Fatalf("first logon fallback(disabled) = %v, want wfpDaemonDrop", got)
+	}
+	// 4. Auto-update version bump triggers clean daemon exit so new Furci.exe can take over.
+	if got := decideWFPDaemonAction(true, true, WFPDesiredState{Enabled: true, BinaryVersion: "1.5.1"}, true, true, "1.5.0"); got != wfpDaemonExitVersionMismatch {
+		t.Fatalf("version mismatch action = %v, want wfpDaemonExitVersionMismatch", got)
+	}
+	// 5. Explicit uninstall flag or removed ~/.furci after being seen -> uninstall exit.
+	if got := decideWFPDaemonAction(true, true, WFPDesiredState{UninstallTask: true}, true, true, "1.5.1"); got != wfpDaemonExitUninstall {
+		t.Fatalf("uninstall flag action = %v, want wfpDaemonExitUninstall", got)
+	}
+	if got := decideWFPDaemonAction(false, true, WFPDesiredState{}, false, true, "1.5.1"); got != wfpDaemonExitUninstall {
+		t.Fatalf("removed home action = %v, want wfpDaemonExitUninstall", got)
+	}
+	// 6. Cold logon before ~/.furci has ever existed -> idle drop, do not self-uninstall.
+	if got := decideWFPDaemonAction(false, false, WFPDesiredState{}, false, true, "1.5.1"); got != wfpDaemonDrop {
+		t.Fatalf("uninitialized home action = %v, want wfpDaemonDrop", got)
+	}
+}
+
+func TestV151WinHelpersCrossPlatform(t *testing.T) {
+	// 1. WFPDesiredState persists BinaryVersion cleanly.
+	tmp := t.TempDir()
+	t.Setenv("FURCI_HOME", tmp)
+	if err := SaveWFPDesiredState(WFPDesiredState{
+		Enabled:       true,
+		BinaryVersion: " 1.5.1 ",
+		ClaudePaths:   []string{`C:\Users\alice\AppData\Local\AnthropicClaude\app-1.10.0\Claude.exe`},
+	}); err != nil {
+		t.Fatalf("SaveWFPDesiredState: %v", err)
+	}
+	loaded, ok := LoadWFPDesiredState()
+	if !ok || loaded.BinaryVersion != "1.5.1" {
+		t.Fatalf("loaded desired state = (%+v, %v), want BinaryVersion=1.5.1", loaded, ok)
+	}
+
+	// 2. StartupApproved\Run byte-0 parity semantics.
+	if isStartupApprovedDisabled(nil) {
+		t.Fatal("nil StartupApproved value should be enabled")
+	}
+	if isStartupApprovedDisabled([]byte{0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}) {
+		t.Fatal("0x02 StartupApproved value should be enabled")
+	}
+	if !isStartupApprovedDisabled([]byte{0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}) {
+		t.Fatal("0x03 StartupApproved value should be disabled")
+	}
+	if !isStartupApprovedDisabled([]byte{0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}) {
+		t.Fatal("0x07 StartupApproved value should be disabled")
+	}
+
+	// 3. Windows proxy env order: lowercase first, uppercase LAST so os/exec dedupEnvCase keeps uppercase.
+	entries := buildWinProxyEnvEntries("http://127.0.0.1:17890")
+	dedup := make(map[string]string)
+	dedupKey := make(map[string]string)
+	for _, kv := range entries {
+		k, v, _ := strings.Cut(kv, "=")
+		upper := strings.ToUpper(k)
+		dedup[upper] = v
+		dedupKey[upper] = k // simulates os/exec.dedupEnvCase(true, ...) keeping LAST key
+	}
+	for _, wantKey := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"} {
+		if gotKey := dedupKey[wantKey]; gotKey != wantKey {
+			t.Fatalf("dedupEnvCase kept key %q for %s, want uppercase %q (entries=%v)", gotKey, wantKey, wantKey, entries)
+		}
+	}
+
+	// 4. Case-insensitive WMI Name='Claude.exe' query returning CLI claude.exe (unverified PID 4000)
+	// alongside protected Desktop Claude.exe (verified PID 5000) must NOT report Unprotected=true.
+	cim := strings.Join([]string{
+		`4000	1000	"C:\Users\alice\.local\bin\claude.exe" -p "hello"`,
+		`5000	1200	"C:\Users\alice\AppData\Local\AnthropicClaude\app-1.10.0\Claude.exe" --proxy-server=http://127.0.0.1:17890`,
+		`5001	5000	"C:\Users\alice\AppData\Local\AnthropicClaude\app-1.10.0\Claude.exe" --type=renderer`,
+	}, "\n")
+	verified := map[int]bool{5000: true, 5001: true}
+	st := parseWindowsClaudeRunState(cim, 9999, verified, 17890, "http://127.0.0.1:17890")
+	if st.Unprotected || !st.MainRunning || !st.SameProxy {
+		t.Fatalf("CLI claude.exe leaked into Desktop run state: %+v", st)
+	}
+
+	// 5. CLI install under %LOCALAPPDATA%\Programs\claude\claude.exe must NOT be misclassified as Desktop.
+	for _, reject := range []string{
+		`C:\Users\alice\AppData\Local\Programs\claude\claude.exe`,
+		`C:\Users\alice\.local\bin\claude.exe`,
+		`C:\Tools\claude\claude.exe`,
+	} {
+		if isAnthropicDesktopImagePath(reject) {
+			t.Errorf("isAnthropicDesktopImagePath(%q) = true, want false (CLI/non-Desktop path)", reject)
+		}
+	}
+	for _, accept := range []string{
+		`C:\Users\alice\AppData\Local\AnthropicClaude\app-1.10.0\Claude.exe`,
+		`C:\Program Files\Claude\Claude.exe`,
+		`C:\Program Files (x86)\Claude\Claude.exe`,
+		`C:\Program Files\WindowsApps\Claude_0.12.28.0_x64__pzs8sxrjxfjjc\app\Claude.exe`,
+		`C:\Users\alice\AppData\Local\Microsoft\WindowsApps\Claude.exe`,
+	} {
+		if !isAnthropicDesktopImagePath(accept) {
+			t.Errorf("isAnthropicDesktopImagePath(%q) = false, want true", accept)
+		}
+	}
+
+	// 6. wfpDesiredCache must NOT cache transient parse/read failures as valid empty state.
+	cacheDir := t.TempDir()
+	t.Setenv("FURCI_HOME", cacheDir)
+	badPayload := []byte("{bad-json-same-len}")
+	if err := os.WriteFile(WFPDesiredStatePath(), badPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badInfo, err := os.Stat(WFPDesiredStatePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cache wfpDesiredCache
+	if _, ok := cache.Get(); ok {
+		t.Fatal("expected invalid JSON to return ok=false")
+	}
+	if cache.valid {
+		t.Fatal("wfpDesiredCache must not mark cache.valid=true after failed LoadWFPDesiredState")
+	}
+	// Overwrite with valid JSON of the EXACT same byte length and mtime to prove failure was not cached.
+	goodPayload := []byte(`{"enabled":true}   `)
+	if len(goodPayload) != len(badPayload) {
+		t.Fatalf("test setup error: payload length mismatch (%d vs %d)", len(goodPayload), len(badPayload))
+	}
+	if err := os.WriteFile(WFPDesiredStatePath(), goodPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(WFPDesiredStatePath(), badInfo.ModTime(), badInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	gotState, ok := cache.Get()
+	if !ok || !gotState.Enabled {
+		t.Fatalf("expected cache recovery after transient error, got (%+v, %v)", gotState, ok)
+	}
+}

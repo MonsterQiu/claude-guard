@@ -131,8 +131,8 @@ func (d *DesktopUI) onboardingLocalTrack(c *ui.Context, p palette) {
 	base, fg := p.tint(toneGood)
 	app := d.localProxyDisplayName()
 	headline := "已检测到 " + app
-	if d.snap.ProxyPort > 0 {
-		headline = fmt.Sprintf("已检测到 %s (:%d)", app, d.snap.ProxyPort)
+	if lp := displayLocalProxyPort(d.snap); lp > 0 {
+		headline = fmt.Sprintf("已检测到 %s (:%d)", app, lp)
 	}
 	var meta []string
 	if d.snap.ExitCountryName != "" {

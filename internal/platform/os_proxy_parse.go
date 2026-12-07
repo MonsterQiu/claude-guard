@@ -170,7 +170,10 @@ func parseDarwinScutilProxies(scutilOut string) []OSProxyCandidate {
 func parseWindowsProxyServer(proxyServer string) []OSProxyCandidate {
 	var httpList, httpsList, socksList []OSProxyCandidate
 
-	for _, rawSeg := range strings.Split(proxyServer, ";") {
+	rawSegs := strings.FieldsFunc(proxyServer, func(r rune) bool {
+		return r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+	})
+	for _, rawSeg := range rawSegs {
 		seg := strings.TrimSpace(rawSeg)
 		if seg == "" {
 			continue
@@ -180,18 +183,21 @@ func parseWindowsProxyServer(proxyServer string) []OSProxyCandidate {
 		val := seg
 		if eq := strings.IndexByte(seg, '='); eq > 0 {
 			key := strings.ToLower(strings.TrimSpace(seg[:eq]))
-			val = strings.TrimSpace(seg[eq+1:])
 			switch key {
 			case "http":
 				scheme = "http"
+				val = strings.TrimSpace(seg[eq+1:])
 			case "https":
 				scheme = "https"
+				val = strings.TrimSpace(seg[eq+1:])
 			case "socks", "socks5", "socks5h", "socks4", "socks4a":
 				scheme = "socks5"
-			default:
-				// Ignore ftp=, gopher=, or unknown non-HTTP/SOCKS protocols.
+				val = strings.TrimSpace(seg[eq+1:])
+			case "ftp", "gopher":
+				// Ignore ftp= / gopher= non-HTTP/SOCKS protocol entries.
 				continue
 			}
+			// Do not split on '=' for non-scheme prefixes (e.g. passwords containing '=').
 		}
 
 		lowerVal := strings.ToLower(val)
@@ -253,7 +259,7 @@ func parseWindowsProxyServer(proxyServer string) []OSProxyCandidate {
 			continue
 		}
 		host = normalizeOSProxyHost(host, false)
-		if host == "" {
+		if host == "" || strings.Contains(host, "=") {
 			continue
 		}
 		if scheme == "" {
@@ -491,6 +497,8 @@ func matchProxyAppNameFromProcessNames(procNames []string, port int) string {
 // isRelevantDarwinRouteEvent filters macOS `route -n monitor` lines (or complete message
 // blocks) so only meaningful route or interface state changes wake the watchdog,
 // dropping noisy ARP/LLINFO, RTM_MISS, mDNS, multicast, and link-local events.
+// Note: macOS default routes on TUN (`CLONING`) and `en0` (`PRCLONING`) legitimately
+// carry cloning flags, so cloning flags must NEVER be filtered out.
 func isRelevantDarwinRouteEvent(line string) bool {
 	s := strings.TrimSpace(line)
 	if s == "" {
@@ -498,7 +506,7 @@ func isRelevantDarwinRouteEvent(line string) bool {
 	}
 	lower := strings.ToLower(s)
 
-	// Drop noisy / non-routing event types and ARP/neighbor/multicast/link-local lines.
+	// Drop noisy / non-routing event types and ARP/neighbor/multicast lines.
 	for _, noise := range []string{
 		"rtm_miss",
 		"rtm_losing",
@@ -511,11 +519,6 @@ func isRelevantDarwinRouteEvent(line string) bool {
 		"rtm_delmaddr",
 		"llinfo",
 		"wascloned",
-		"cloning",
-		"224.0.0.",
-		"239.",
-		"169.254.",
-		"fe80:",
 		"ff01:",
 		"ff02:",
 		"ff05:",
@@ -525,18 +528,30 @@ func isRelevantDarwinRouteEvent(line string) bool {
 			return false
 		}
 	}
+	for _, ipPrefix := range []string{"224.0.0.", "239.", "169.254."} {
+		if hasBoundedIPPrefix(lower, ipPrefix) {
+			return false
+		}
+	}
 	if hasAlphaNumToken(lower, "arp") {
 		return false
 	}
 
 	isIfInfo := strings.Contains(lower, "rtm_ifinfo")
-	isRouteOrAddr := strings.Contains(lower, "rtm_add") ||
+	isRouteChange := strings.Contains(lower, "rtm_add") ||
 		strings.Contains(lower, "rtm_delete") ||
-		strings.Contains(lower, "rtm_change") ||
-		strings.Contains(lower, "rtm_newaddr") ||
+		strings.Contains(lower, "rtm_change")
+	isAddrChange := strings.Contains(lower, "rtm_newaddr") ||
 		strings.Contains(lower, "rtm_deladdr")
 
-	if !isIfInfo && !isRouteOrAddr {
+	if !isIfInfo && !isRouteChange && !isAddrChange {
+		return false
+	}
+
+	hasDefaultTarget := hasDarwinDefaultRouteTarget(lower)
+	// Drop IPv6 link-local address churn (e.g. RTM_NEWADDR fe80::1%en0), but never
+	// drop default routes whose IPv6 next-hop gateway happens to be link-local fe80::.
+	if strings.Contains(lower, "fe80:") && !(isRouteChange && hasDefaultTarget) {
 		return false
 	}
 
@@ -550,7 +565,39 @@ func isRelevantDarwinRouteEvent(line string) bool {
 			hasRelevantDarwinIfaceToken(lower)
 	}
 
-	return hasAlphaNumToken(lower, "default") || hasRelevantDarwinIfaceToken(lower)
+	return hasDefaultTarget || hasRelevantDarwinIfaceToken(lower)
+}
+
+func hasBoundedIPPrefix(lower, prefix string) bool {
+	search := lower
+	for {
+		idx := strings.Index(search, prefix)
+		if idx < 0 {
+			return false
+		}
+		if idx == 0 {
+			return true
+		}
+		prev := search[idx-1]
+		if !((prev >= '0' && prev <= '9') || prev == '.') {
+			return true
+		}
+		search = search[idx+len(prefix):]
+	}
+}
+
+func hasDarwinDefaultRouteTarget(lower string) bool {
+	if hasAlphaNumToken(lower, "default") {
+		return true
+	}
+	for _, field := range strings.Fields(lower) {
+		trimmed := strings.Trim(field, ",;()<>")
+		if trimmed == "0.0.0.0" || strings.HasPrefix(trimmed, "0.0.0.0/") ||
+			trimmed == "::" || strings.HasPrefix(trimmed, "::/") {
+			return true
+		}
+	}
+	return false
 }
 
 func splitAlphaNumTokens(s string) []string {

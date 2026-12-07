@@ -825,3 +825,139 @@ func TestSOCKS5SRoundTripAndDialModePreservation(t *testing.T) {
 		t.Fatalf("bundled pool node must preserve its sealed DialMode, got %q", pool2[1].DialMode)
 	}
 }
+
+func TestDisplayLocalProxyPortNeverExposesGuardRelay(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
+
+	cases := []struct {
+		name string
+		snap core.StatusSnapshot
+		want int
+	}{
+		{
+			name: "relay port with real local chain port",
+			snap: core.StatusSnapshot{ProxyPort: 17890, LocalChainPort: 7897},
+			want: 7897,
+		},
+		{
+			name: "relay port with no local chain port",
+			snap: core.StatusSnapshot{ProxyPort: 17890, LocalChainPort: 0},
+			want: 0,
+		},
+		{
+			name: "both in guard relay range",
+			snap: core.StatusSnapshot{ProxyPort: 17895, LocalChainPort: 17890},
+			want: 0,
+		},
+		{
+			name: "plain local proxy port",
+			snap: core.StatusSnapshot{ProxyPort: 7890, LocalChainPort: 0},
+			want: 7890,
+		},
+		{
+			name: "prefers LocalChainPort when both non-relay",
+			snap: core.StatusSnapshot{ProxyPort: 7890, LocalChainPort: 7897},
+			want: 7897,
+		},
+	}
+	for _, tc := range cases {
+		if got := displayLocalProxyPort(tc.snap); got != tc.want {
+			t.Fatalf("%s: displayLocalProxyPort() = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	// applySnapshot must never write 17890 into portInput when in auto local mode.
+	d := &DesktopUI{portInput: "7890"}
+	snapWithChain := sampleSnapshot()
+	snapWithChain.ChannelMode = core.ChannelLocal
+	snapWithChain.AutoPort = true
+	snapWithChain.ProxyPort = 17890
+	snapWithChain.LocalChainPort = 7897
+	d.applySnapshot(snapWithChain)
+	if d.portInput != "7897" {
+		t.Fatalf("applySnapshot portInput = %q, want %q", d.portInput, "7897")
+	}
+
+	snapRelayOnly := sampleSnapshot()
+	snapRelayOnly.ChannelMode = core.ChannelLocal
+	snapRelayOnly.AutoPort = true
+	snapRelayOnly.ProxyPort = 17890
+	snapRelayOnly.LocalChainPort = 0
+	d.applySnapshot(snapRelayOnly)
+	if d.portInput != "7897" {
+		t.Fatalf("applySnapshot must not overwrite portInput with guard relay port 17890, got %q", d.portInput)
+	}
+}
+
+func TestRouteCheckCompletedPassNotOverriddenByLiveWarning(t *testing.T) {
+	liveWarnSnap := sampleSnapshot()
+	liveWarnSnap.RouteConsistentVerified = false
+	liveWarnSnap.ExitProbeWarning = "未能核验 claude.ai 独立分流（边缘超时）"
+
+	passRes := &core.SelfTestResult{
+		DirectVerified: true, DirectLeakBlocked: true,
+		IPv6Verified: true, IPv6LeakBlocked: true,
+		ProxyPassOK: true, RouteConsistent: true,
+		DirectDetail: "ok", IPv6Detail: "ok", ProxyDetail: "ok", RouteDetail: "ok",
+	}
+	d := &DesktopUI{snap: liveWarnSnap, lastTest: passRes}
+	if d.routeCheckUnverified(passRes) {
+		t.Fatal("completed passing self-test (RouteConsistent=true) must not be marked unverified by live ExitProbeWarning")
+	}
+	if label, tn := d.routeCheckVerdict(passRes); label != "通过" || tn != toneGood {
+		t.Fatalf("routeCheckVerdict() = (%q, %v), want (\"通过\", toneGood)", label, tn)
+	}
+	for _, it := range d.checkItems() {
+		if it.name == "分流一致性" && (it.result != "通过" || it.tone != toneGood) {
+			t.Fatalf("checkItems 分流一致性 = %+v, want 通过/toneGood", it)
+		}
+	}
+	if got := d.navAlert(pageDiag); got != toneNeutral {
+		t.Fatalf("navAlert(pageDiag) = %v, want toneNeutral", got)
+	}
+	if tn, _ := d.selfTestReport(*passRes); tn != toneGood {
+		t.Fatalf("selfTestReport() tone = %v, want toneGood", tn)
+	}
+}
+
+func TestGuardDesktopTakeoverTextByOS(t *testing.T) {
+	winLabel, winTip := guardDesktopTakeoverText("windows")
+	if strings.Contains(winLabel, "Dock") || strings.Contains(winTip, "Dock") {
+		t.Fatalf("Windows takeover wording must not mention Dock: %q / %q", winLabel, winTip)
+	}
+	if !strings.Contains(winLabel, "开始菜单") || !strings.Contains(winTip, "开始菜单") {
+		t.Fatalf("Windows takeover wording should mention 开始菜单: %q / %q", winLabel, winTip)
+	}
+
+	macLabel, macTip := guardDesktopTakeoverText("darwin")
+	if !strings.Contains(macLabel, "Dock") || !strings.Contains(macTip, "Dock") {
+		t.Fatalf("macOS takeover wording should mention Dock: %q / %q", macLabel, macTip)
+	}
+}
+
+func TestRestartToUpdateConfirmsWhenClaudeRunning(t *testing.T) {
+	s := sampleSnapshot()
+	s.Enabled = true
+	s.ClaudeAppRunning = true
+	s.UpdateReadyVersion = "1.5.1"
+
+	d := &DesktopUI{snap: s}
+	if !d.ShouldConfirmQuit() {
+		t.Fatal("expected ShouldConfirmQuit() == true")
+	}
+	d.triggerRestartToUpdate()
+	if !d.confirmRestartUpdate {
+		t.Fatal("triggerRestartToUpdate must open confirmation dialog when Claude is actively running")
+	}
+	if d.IsQuitting() {
+		t.Fatal("triggerRestartToUpdate must not mark quitting before user confirms")
+	}
+	if !d.hasOpenModal() {
+		t.Fatal("hasOpenModal() must report true while confirmRestartUpdate is open")
+	}
+
+	for _, dark := range []bool{false, true} {
+		RenderPreview(Preview{Snap: s, Page: pageOverview, Dark: dark, ConfirmRestartUpdate: true})
+		RenderPreview(Preview{Snap: s, Page: pageOverview, Dark: dark, ConfirmRestartUpdate: true, Width: minPanelWidth, Height: minPanelHeight})
+	}
+}

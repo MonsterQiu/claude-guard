@@ -123,6 +123,7 @@ type DesktopUI struct {
 	deleteTarget          core.AccountProfile
 	confirmRestartClaude  bool
 	confirmQuitWithClaude bool
+	confirmRestartUpdate  bool
 	restartPromptTitle    string
 	restartPromptBody     string
 	restartPromptConfirm  string
@@ -234,6 +235,7 @@ type Preview struct {
 	OpenProfileModal      bool
 	ConfirmRestartClaude  bool
 	ConfirmQuitWithClaude bool
+	ConfirmRestartUpdate  bool
 	Profiles              []core.AccountProfile
 	Test                  *core.SelfTestResult
 	UpstreamTest          *core.UpstreamTestResult // shown in the node editor, or in the first-use guide
@@ -242,6 +244,18 @@ type Preview struct {
 	History               []core.SelfTestRecord
 	Width                 int
 	Height                int
+}
+
+// displayLocalProxyPort returns the detected upstream local proxy port for UI display
+// and input defaults, never returning Furci's own guard relay port range (17890–17899).
+func displayLocalProxyPort(snap core.StatusSnapshot) int {
+	if snap.LocalChainPort > 0 && !core.IsGuardRelayPort(snap.LocalChainPort) {
+		return snap.LocalChainPort
+	}
+	if snap.ProxyPort > 0 && !core.IsGuardRelayPort(snap.ProxyPort) {
+		return snap.ProxyPort
+	}
+	return 0
 }
 
 // RenderPreview generates an offscreen @2x Retina image of the control window for visual verification.
@@ -254,7 +268,7 @@ func RenderPreview(pv Preview) *image.RGBA {
 	if tzm == "" {
 		tzm = core.TimezoneAuto
 	}
-	pport := pv.Snap.ProxyPort
+	pport := displayLocalProxyPort(pv.Snap)
 	if pport <= 0 {
 		pport = 7890
 	}
@@ -285,6 +299,7 @@ func RenderPreview(pv Preview) *image.RGBA {
 		history:               pv.History,
 		confirmRestartClaude:  pv.ConfirmRestartClaude,
 		confirmQuitWithClaude: pv.ConfirmQuitWithClaude,
+		confirmRestartUpdate:  pv.ConfirmRestartUpdate,
 		restartPromptTitle:    "重启 Claude 以切换代理？",
 		restartPromptBody:     "当前打开的 Claude 仍在使用 http://127.0.0.1:7890，需要重启才能切换到 http://127.0.0.1:17890（独立账号分身不受影响）。",
 		restartPromptConfirm:  "重启并切换",
@@ -723,6 +738,9 @@ func (d *DesktopUI) ensureWindow() *mygo.Window {
 	d.noticeShown = d.noticeSeq
 	win.OnClosed(func() {
 		d.win = nil
+		if runtime.GOOS == "darwin" && d.tray != nil && !d.quitting {
+			mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
+		}
 		go func() {
 			time.Sleep(150 * time.Millisecond)
 			runtime.GC()
@@ -759,8 +777,10 @@ func (d *DesktopUI) applySnapshot(snap core.StatusSnapshot) {
 	} else {
 		d.portMode = 1
 	}
-	if snap.ProxyPort > 0 && d.portMode == 0 && snap.ChannelMode != core.ChannelUpstream {
-		d.portInput = strconv.Itoa(snap.ProxyPort)
+	if d.portMode == 0 && snap.ChannelMode != core.ChannelUpstream {
+		if lp := displayLocalProxyPort(snap); lp > 0 {
+			d.portInput = strconv.Itoa(lp)
+		}
 	}
 	if snap.TimezoneMode != "" {
 		d.tzMode = snap.TimezoneMode
@@ -894,18 +914,60 @@ func (d *DesktopUI) shouldConfirmQuit() bool {
 	return d.snap.Enabled && d.snap.ClaudeAppRunning
 }
 
+// ShouldConfirmQuit reports whether quitting Furci right now would disconnect an
+// active protected Claude Desktop session and requires user confirmation.
+func (d *DesktopUI) ShouldConfirmQuit() bool {
+	return d.shouldConfirmQuit()
+}
+
+// IsQuitting reports whether an exit or update relaunch has already been confirmed.
+func (d *DesktopUI) IsQuitting() bool {
+	return d.quitting
+}
+
+func (d *DesktopUI) hasOpenModal() bool {
+	return d.showUpstreamModal || d.showProfileModal ||
+		d.confirmUninstall || d.confirmDelete ||
+		d.confirmRestartClaude || d.confirmQuitWithClaude ||
+		d.confirmRestartUpdate
+}
+
 func (d *DesktopUI) requestQuit() {
 	if d.shouldConfirmQuit() {
 		d.confirmQuitWithClaude = true
-		if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
-			d.ShowWindow()
-		} else {
-			mygo.App.Focus()
+		if mygo.App.IsReady() {
+			if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
+				d.ShowWindow()
+			} else {
+				mygo.App.Focus()
+			}
 		}
 		return
 	}
 	d.quitting = true
 	mygo.App.Quit()
+}
+
+// RequestQuit triggers a guarded quit on the UI thread (confirming if Claude is active).
+func (d *DesktopUI) RequestQuit() {
+	d.dispatchUI(d.requestQuit)
+}
+
+// TriggerRefresh triggers a status refresh on the UI thread.
+func (d *DesktopUI) TriggerRefresh() {
+	d.dispatchUI(d.triggerRefresh)
+}
+
+func (d *DesktopUI) handleCloseShortcut() {
+	if d.hasOpenModal() {
+		return
+	}
+	d.closeWindowToTray()
+}
+
+// HandleCloseShortcut closes the window to the tray on the UI thread when no modal is open.
+func (d *DesktopUI) HandleCloseShortcut() {
+	d.dispatchUI(d.handleCloseShortcut)
 }
 
 func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
@@ -996,7 +1058,7 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 		mygo.Separator(),
 		d.trayUpdateItem(),
 		{Label: "退出 Furci", Click: func(*mygo.MenuItem, *mygo.Window) {
-			d.requestQuit()
+			d.RequestQuit()
 		}},
 	})
 }
@@ -1009,12 +1071,15 @@ func (d *DesktopUI) trayUpdateItem() *mygo.MenuItem {
 		Label:  "重启并更新到 v" + ver,
 		Hidden: ver == "",
 		Click: func(*mygo.MenuItem, *mygo.Window) {
-			d.triggerRestartToUpdate()
+			d.dispatchUI(d.triggerRestartToUpdate)
 		},
 	}
 }
 
 func (d *DesktopUI) ShowWindow() {
+	if runtime.GOOS == "darwin" && mygo.App.ActivationPolicy() != mygo.ActivationPolicyRegular {
+		mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
+	}
 	win := d.ensureWindow()
 	if !win.IsVisible() {
 		win.Center()
@@ -1045,7 +1110,7 @@ func (d *DesktopUI) View(c *ui.Context) {
 	c.SetTheme(&t)
 	c.Root().Background(p.window)
 
-	if !d.showUpstreamModal && !d.showProfileModal && !d.confirmUninstall && !d.confirmDelete && !d.confirmRestartClaude && !d.confirmQuitWithClaude {
+	if !d.hasOpenModal() {
 		if c.Shortcut(ui.Cmd, ui.KeyW) || c.Shortcut(0, ui.KeyEscape) {
 			d.closeWindowToTray()
 		}
@@ -1094,6 +1159,17 @@ func (d *DesktopUI) View(c *ui.Context) {
 	); choice == 1 {
 		d.quitting = true
 		mygo.App.Quit()
+	}
+	updateTitle := "确定重启 Furci 并完成更新？"
+	if ver := strings.TrimSpace(d.snap.UpdateReadyVersion); ver != "" {
+		updateTitle = fmt.Sprintf("确定重启 Furci 并更新到 v%s？", ver)
+	}
+	if choice := ui.AlertDialog(c, &d.confirmRestartUpdate,
+		updateTitle,
+		"Claude 正在通过 Furci 本地守护网关联网，重启期间 Claude 连接将短暂中断。",
+		"稍后再说", "立即重启更新",
+	); choice == 1 {
+		d.performRestartToUpdate()
 	}
 
 	d.upstreamModal(c, p)
@@ -1540,8 +1616,10 @@ func (d *DesktopUI) triggerChannelChange(mode string) {
 				d.report(toneGood, "已切换到专属 IP")
 			} else if app := strings.TrimSpace(snap.ProxyAppName); app != "" {
 				d.report(toneGood, "已切换到 "+app)
+			} else if lp := displayLocalProxyPort(snap); lp > 0 {
+				d.report(toneGood, fmt.Sprintf("已切换到本地代理 :%d", lp))
 			} else {
-				d.report(toneGood, fmt.Sprintf("已切换到本地代理 :%d", snap.ProxyPort))
+				d.report(toneGood, "已切换到本地代理")
 			}
 		})
 	}()
@@ -1905,7 +1983,11 @@ func (d *DesktopUI) triggerPortSave(port int, auto bool) {
 			if err != nil {
 				d.report(toneBad, "保存失败："+err.Error())
 			} else if auto {
-				d.report(toneGood, fmt.Sprintf("已自动识别端口 :%d", snap.ProxyPort))
+				if lp := displayLocalProxyPort(snap); lp > 0 {
+					d.report(toneGood, fmt.Sprintf("已自动识别端口 :%d", lp))
+				} else {
+					d.report(toneGood, "已切换为自动识别端口")
+				}
 			} else {
 				d.report(toneGood, fmt.Sprintf("已使用端口 :%d", port))
 			}
@@ -2358,11 +2440,27 @@ func (d *DesktopUI) triggerCheckUpdate() {
 	}()
 }
 
-// triggerRestartToUpdate restarts Furci into the update installed in the background.
+// triggerRestartToUpdate restarts Furci into the update installed in the background,
+// asking for confirmation first when Claude Desktop is actively connected through Furci.
 func (d *DesktopUI) triggerRestartToUpdate() {
 	if d.busy {
 		return
 	}
+	if d.shouldConfirmQuit() {
+		d.confirmRestartUpdate = true
+		if mygo.App.IsReady() {
+			if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
+				d.ShowWindow()
+			} else {
+				mygo.App.Focus()
+			}
+		}
+		return
+	}
+	d.performRestartToUpdate()
+}
+
+func (d *DesktopUI) performRestartToUpdate() {
 	d.quitting = true
 	if core.RequestUpdateRelaunch() {
 		// macOS: the helper that swaps the app bundle once this process has exited opens the

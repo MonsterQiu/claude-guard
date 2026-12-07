@@ -4,6 +4,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -30,8 +32,10 @@ import (
 //      Enabled == false or uninstalled — eliminating repeated UAC prompts across reboots.
 
 var (
-	modShell32          = windows.NewLazySystemDLL("shell32.dll")
-	procShellExecuteExW = modShell32.NewProc("ShellExecuteExW")
+	modShell32              = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteExW     = modShell32.NewProc("ShellExecuteExW")
+	modKernel32Elevate      = windows.NewLazySystemDLL("kernel32.dll")
+	procMultiByteToWideChar = modKernel32Elevate.NewProc("MultiByteToWideChar")
 )
 
 const (
@@ -72,8 +76,68 @@ type shellExecuteInfo struct {
 	hProcess       windows.Handle
 }
 
-func helperStopEventName(guardPID int) string {
-	return fmt.Sprintf(`Local\Furci-WFP-Stop-%d`, guardPID)
+func isValidEventNonce(nonce string) bool {
+	if len(nonce) == 0 || len(nonce) > 64 {
+		return false
+	}
+	for i := 0; i < len(nonce); i++ {
+		c := nonce[i]
+		ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func helperStopEventName(guardPID int, nonce string) string {
+	if nonce == "" {
+		return fmt.Sprintf(`Local\Furci-WFP-Stop-%d`, guardPID)
+	}
+	return fmt.Sprintf(`Local\Furci-WFP-Stop-%d-%s`, guardPID, nonce)
+}
+
+func helperReadyEventName(guardPID int, nonce string) string {
+	if nonce == "" {
+		return fmt.Sprintf(`Local\Furci-WFP-Ready-%d`, guardPID)
+	}
+	return fmt.Sprintf(`Local\Furci-WFP-Ready-%d-%s`, guardPID, nonce)
+}
+
+// decodeWindowsACP decodes non-UTF-8 console output (e.g. GBK/CP936 from localized
+// schtasks.exe) to UTF-8 via Win32 MultiByteToWideChar(CP_ACP) with zero dependencies.
+func decodeWindowsACP(data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	if utf8.Valid(data) {
+		return string(data)
+	}
+	const cpACP = 0
+	n, _, _ := procMultiByteToWideChar.Call(
+		cpACP,
+		0,
+		uintptr(unsafe.Pointer(&data[0])),
+		uintptr(len(data)),
+		0,
+		0,
+	)
+	if n == 0 {
+		return string(data)
+	}
+	wbuf := make([]uint16, n)
+	m, _, _ := procMultiByteToWideChar.Call(
+		cpACP,
+		0,
+		uintptr(unsafe.Pointer(&data[0])),
+		uintptr(len(data)),
+		uintptr(unsafe.Pointer(&wbuf[0])),
+		n,
+	)
+	if m == 0 {
+		return string(data)
+	}
+	return windows.UTF16ToString(wbuf[:m])
 }
 
 func isLocalDrivePath(p string) bool {
@@ -136,7 +200,7 @@ func runSchtasks(timeout time.Duration, args ...string) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		msg := strings.TrimSpace(string(out))
+		msg := strings.TrimSpace(decodeWindowsACP(out))
 		if msg != "" {
 			return fmt.Errorf("%w (%s)", err, msg)
 		}
@@ -182,20 +246,36 @@ func deleteWFPScheduledTask() error {
 	return runSchtasks(6*time.Second, schtasksDeleteArgs()...)
 }
 
-func createEventWithSDDL(sddl string, manualReset uint32, initialState uint32, name string) (windows.Handle, error) {
+// createEventWithSDDL creates or opens a named Win32 event with an explicit SDDL
+// security descriptor. It returns existed=true when ERROR_ALREADY_EXISTS occurred
+// and never falls back to a nil SECURITY_ATTRIBUTES (which on elevated daemons would
+// create a High-IL event inaccessible to the unelevated GUI).
+func createEventWithSDDL(sddl string, manualReset uint32, initialState uint32, name string) (windows.Handle, bool, error) {
 	namePtr, err := windows.UTF16PtrFromString(name)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	if sd, err := windows.SecurityDescriptorFromString(sddl); err == nil && sd != nil {
-		var sa windows.SecurityAttributes
-		sa.Length = uint32(unsafe.Sizeof(sa))
-		sa.SecurityDescriptor = sd
-		if h, err := windows.CreateEvent(&sa, manualReset, initialState, namePtr); err == nil {
-			return h, nil
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil || sd == nil {
+		if err == nil {
+			err = fmt.Errorf("empty security descriptor for %s", name)
 		}
+		return 0, false, err
 	}
-	return windows.CreateEvent(nil, manualReset, initialState, namePtr)
+	var sa windows.SecurityAttributes
+	sa.Length = uint32(unsafe.Sizeof(sa))
+	sa.SecurityDescriptor = sd
+	h, err := windows.CreateEvent(&sa, manualReset, initialState, namePtr)
+	if h != 0 && err == nil {
+		return h, false, nil
+	}
+	if h != 0 && errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		return h, true, nil
+	}
+	if h != 0 {
+		_ = windows.CloseHandle(h)
+	}
+	return 0, false, err
 }
 
 func signalWFPDesiredEvent() {
@@ -244,6 +324,44 @@ func waitForWFPDaemonInactive(timeout time.Duration) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// waitForWFPDaemonExited polls until the prior __wfp-daemon has actually exited and
+// closed its WFPActiveEventName handle (OpenEvent fails with ERROR_FILE_NOT_FOUND),
+// rather than merely resetting the event while still holding the daemon mutex.
+func waitForWFPDaemonExited(timeout time.Duration) bool {
+	namePtr, err := windows.UTF16PtrFromString(WFPActiveEventName)
+	if err != nil {
+		return true
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		ev, err := windows.OpenEvent(windows.SYNCHRONIZE, false, namePtr)
+		if err != nil {
+			return errors.Is(err, windows.ERROR_FILE_NOT_FOUND)
+		}
+		_ = windows.CloseHandle(ev)
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+}
+
+// restartWFPDaemonWithRetry waits for any exiting prior daemon to close its handles,
+// then retries Task Scheduler startup up to 3 times so IgnoreNew never drops takeover.
+func restartWFPDaemonWithRetry() bool {
+	waitForWFPDaemonExited(1500 * time.Millisecond)
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(150 * time.Millisecond)
+		}
+		_ = startWFPScheduledTask()
+		if waitForWFPDaemonActive(800 * time.Millisecond) {
+			return true
+		}
+	}
+	return isWFPDaemonActive()
 }
 
 func (w *windowsAdapter) invalidateTaskCache() {
@@ -355,6 +473,7 @@ func (w *windowsAdapter) SetKernelAutoTask(enabled bool) error {
 			Enabled:       cfg.Enabled,
 			ClaudePaths:   w.discoverClaudePaths(),
 			UninstallTask: false,
+			BinaryVersion: core.Version,
 		})
 		if windows.GetCurrentProcessToken().IsElevated() {
 			if err := installWFPScheduledTask(selfClean, userID); err != nil {
@@ -416,6 +535,9 @@ func (w *windowsAdapter) ElevationAvailable() bool {
 // scheduled task in the same single UAC elevation if AutoStart or KernelAutoTask
 // is enabled), returning once the filters are held, or failed or was declined.
 func (w *windowsAdapter) StartElevatedFirewall(selfExe string, claudePaths []string) error {
+	w.elevateMu.Lock()
+	defer w.elevateMu.Unlock()
+
 	if selfExe != "" {
 		w.setSelfExe(selfExe)
 	}
@@ -435,6 +557,7 @@ func (w *windowsAdapter) StartElevatedFirewall(selfExe string, claudePaths []str
 		Enabled:       true,
 		ClaudePaths:   exePaths,
 		UninstallTask: false,
+		BinaryVersion: core.Version,
 	})
 	signalWFPDesiredEvent()
 
@@ -450,14 +573,26 @@ func (w *windowsAdapter) StartElevatedFirewall(selfExe string, claudePaths []str
 	}
 
 	guardPID := os.Getpid()
-	stopName, _ := windows.UTF16PtrFromString(helperStopEventName(guardPID))
-	stop, err := windows.CreateEvent(nil, 1, 0, stopName) // manual reset, not signaled
+	nonce := fmt.Sprintf("%d-%d", guardPID, time.Now().UnixNano())
+
+	// Use sddlDesiredEvent (SY + BA + IU + Medium IL) on both stop and ready events so
+	// Over-The-Shoulder UAC elevation as another Administrator account can open them cleanly,
+	// and a unique per-launch nonce prevents an older helper's teardown from signaling a new one.
+	stop, _, err := createEventWithSDDL(sddlDesiredEvent, 1, 0, helperStopEventName(guardPID, nonce))
 	if err != nil {
 		return fmt.Errorf("无法创建内核拦截控制事件: %w", err)
 	}
 	_ = windows.ResetEvent(stop)
 
-	args := []string{"__wfp-hold"}
+	readyEv, _, err := createEventWithSDDL(sddlDesiredEvent, 1, 0, helperReadyEventName(guardPID, nonce))
+	if err != nil {
+		_ = windows.CloseHandle(stop)
+		return fmt.Errorf("无法创建内核拦截就绪事件: %w", err)
+	}
+	defer windows.CloseHandle(readyEv)
+	_ = windows.ResetEvent(readyEv)
+
+	args := []string{"__wfp-hold", "--nonce", nonce}
 	wantTask := cfg.AutoStart || cfg.KernelAutoTask
 	if wantTask {
 		if userID := currentWindowsUserPrincipal(); userID != "" {
@@ -473,18 +608,35 @@ func (w *windowsAdapter) StartElevatedFirewall(selfExe string, claudePaths []str
 		return err
 	}
 
-	// The helper exits at once when it cannot add the filters; holding them,
-	// it waits (allow extra headroom if schtasks /Create also runs in this elevation).
-	waitMs := uint32(2000)
+	// Wait deterministically for either the helper's ready event (signaled right after
+	// openDynamicWFP succeeds) or premature process exit instead of sleeping blindly.
+	waitMs := uint32(5000)
 	if wantTask {
-		waitMs = 3500
+		waitMs = 12000
 	}
-	if ev, _ := windows.WaitForSingleObject(proc, waitMs); ev != uint32(windows.WAIT_TIMEOUT) {
+	ev, waitErr := windows.WaitForMultipleObjects([]windows.Handle{readyEv, proc}, false, waitMs)
+	switch {
+	case waitErr == nil && ev == uint32(windows.WAIT_OBJECT_0):
+		// Verify helper is still alive holding the dynamic WFP session.
+		if aliveCheck, _ := windows.WaitForSingleObject(proc, 0); aliveCheck != uint32(windows.WAIT_TIMEOUT) {
+			var code uint32
+			_ = windows.GetExitCodeProcess(proc, &code)
+			_ = windows.CloseHandle(proc)
+			_ = windows.CloseHandle(stop)
+			return fmt.Errorf("内核拦截未能启用（代码 %d）", code)
+		}
+	case waitErr == nil && ev == uint32(windows.WAIT_OBJECT_0)+1:
 		var code uint32
 		_ = windows.GetExitCodeProcess(proc, &code)
 		_ = windows.CloseHandle(proc)
 		_ = windows.CloseHandle(stop)
 		return fmt.Errorf("内核拦截未能启用（代码 %d）", code)
+	default:
+		_ = windows.SetEvent(stop)
+		_, _ = windows.WaitForSingleObject(proc, 500)
+		_ = windows.CloseHandle(proc)
+		_ = windows.CloseHandle(stop)
+		return fmt.Errorf("内核拦截助手启动超时")
 	}
 
 	if wantTask {
@@ -533,7 +685,7 @@ func (w *windowsAdapter) closeHelperLocked() {
 	}
 }
 
-// RunWFPHolder is the elevated helper ("__wfp-hold [--install-task <user>] <guard pid> <paths...>"):
+// RunWFPHolder is the elevated helper ("__wfp-hold [--nonce <id>] [--install-task <user>] <guard pid> <paths...>"):
 // it optionally registers the logon scheduled task in the same single UAC elevation,
 // adds the WFP filters for the paths, and holds them until the guard exits or sets its stop event.
 func RunWFPHolder(args []string) int {
@@ -541,12 +693,24 @@ func RunWFPHolder(args []string) int {
 		return RunWFPDaemon(args[1:])
 	}
 	installUser := ""
-	if len(args) >= 2 && args[0] == "--install-task" {
-		installUser = strings.TrimSpace(args[1])
-		if installUser == "" {
+	nonce := ""
+	for len(args) > 0 && strings.HasPrefix(args[0], "--") {
+		switch args[0] {
+		case "--install-task":
+			if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
+				return 2
+			}
+			installUser = strings.TrimSpace(args[1])
+			args = args[2:]
+		case "--nonce":
+			if len(args) < 2 || !isValidEventNonce(args[1]) {
+				return 2
+			}
+			nonce = args[1]
+			args = args[2:]
+		default:
 			return 2
 		}
-		args = args[2:]
 	}
 	if len(args) < 2 {
 		return 2
@@ -566,7 +730,7 @@ func RunWFPHolder(args []string) int {
 	}
 	defer windows.CloseHandle(guard)
 
-	stopName, _ := windows.UTF16PtrFromString(helperStopEventName(guardPID))
+	stopName, _ := windows.UTF16PtrFromString(helperStopEventName(guardPID, nonce))
 	stop, err := windows.OpenEvent(windows.SYNCHRONIZE, false, stopName)
 	if err != nil {
 		return 3
@@ -583,9 +747,51 @@ func RunWFPHolder(args []string) int {
 	if !ok {
 		return 4
 	}
-	defer procFwpmEngineClose0.Call(engine)
+	defer func() {
+		if engine != 0 {
+			procFwpmEngineClose0.Call(engine)
+		}
+	}()
 
-	_, _ = windows.WaitForMultipleObjects([]windows.Handle{guard, stop}, false, windows.INFINITE)
+	// Signal StartElevatedFirewall immediately once dynamic WFP rules are mounted.
+	if readyName, err := windows.UTF16PtrFromString(helperReadyEventName(guardPID, nonce)); err == nil {
+		if readyEv, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, readyName); err == nil {
+			_ = windows.SetEvent(readyEv)
+			_ = windows.CloseHandle(readyEv)
+		}
+	}
+
+	adapter := &windowsAdapter{}
+	activeSig := strings.Join(exePaths, "|")
+	handles := []windows.Handle{guard, stop}
+	for {
+		res, err := windows.WaitForMultipleObjects(handles, false, 5000)
+		if err != nil || res != uint32(windows.WAIT_TIMEOUT) {
+			break
+		}
+		// Periodically re-scan Claude paths every 5s so Squirrel app-* auto-updates
+		// receive WFP coverage automatically while the helper holds the session.
+		candidates := append(append([]string(nil), exePaths...), adapter.discoverClaudePaths()...)
+		curPaths := validWFPExePaths(candidates)
+		if len(curPaths) == 0 {
+			continue
+		}
+		sig := strings.Join(curPaths, "|")
+		if sig == activeSig {
+			continue
+		}
+		procFwpmEngineClose0.Call(engine)
+		engine = 0
+		if newEng, ok := openDynamicWFP(curPaths); ok {
+			engine = newEng
+			activeSig = sig
+		} else if fallbackEng, ok := openDynamicWFP(exePaths); ok {
+			engine = fallbackEng
+			activeSig = strings.Join(exePaths, "|")
+		} else {
+			return 4
+		}
+	}
 	return 0
 }
 
@@ -655,15 +861,18 @@ func RunWFPDaemon(args []string) int {
 	}
 	defer windows.CloseHandle(mtx)
 
-	desiredEv, err := createEventWithSDDL(sddlDesiredEvent, 0, 0, WFPDesiredEventName)
+	desiredEv, _, err := createEventWithSDDL(sddlDesiredEvent, 0, 0, WFPDesiredEventName)
 	if err != nil {
 		return 3
 	}
 	defer windows.CloseHandle(desiredEv)
 
-	activeEv, err := createEventWithSDDL(sddlActiveEvent, 1, 0, WFPActiveEventName)
+	activeEv, activeExisted, err := createEventWithSDDL(sddlActiveEvent, 1, 0, WFPActiveEventName)
 	if err != nil {
 		return 3
+	}
+	if activeExisted {
+		_ = windows.ResetEvent(activeEv)
 	}
 	defer func() {
 		_ = windows.ResetEvent(activeEv)
@@ -693,27 +902,28 @@ func RunWFPDaemon(args []string) int {
 		homeExists := homeErr == nil && homeSt.IsDir()
 		if homeExists {
 			sawHomeDir = true
-		} else if sawHomeDir {
-			// ~/.furci was removed by UninstallAll(): drop WFP filters, delete logon task, and exit.
-			dropFilters()
-			_ = deleteWFPScheduledTask()
-			return 0
 		}
 
 		desired, hasDesired := desiredCache.Get()
-		if hasDesired && desired.UninstallTask {
+		cfg := cfgCache.Get()
+		action := decideWFPDaemonAction(homeExists, sawHomeDir, desired, hasDesired, cfg.Enabled, core.Version)
+
+		switch action {
+		case wfpDaemonExitUninstall:
 			dropFilters()
-			_ = os.Remove(WFPDesiredStatePath())
+			if hasDesired && desired.UninstallTask {
+				_ = os.Remove(WFPDesiredStatePath())
+			}
 			_ = deleteWFPScheduledTask()
 			return 0
-		}
-
-		cfg := cfgCache.Get()
-		wantEnabled := homeExists && cfg.Enabled
-
-		if !wantEnabled {
+		case wfpDaemonExitVersionMismatch:
+			// Newer Furci binary requested takeover after auto-update: drop filters and
+			// exit cleanly so the updated executable can start its daemon and unlock old binaries.
 			dropFilters()
-		} else {
+			return 0
+		case wfpDaemonDrop:
+			dropFilters()
+		case wfpDaemonEnforce:
 			candidates := append([]string{}, desired.ClaudePaths...)
 			candidates = append(candidates, adapter.discoverClaudePaths()...)
 			exePaths := validWFPExePaths(candidates)

@@ -656,9 +656,9 @@ func discoverDistPlatformFiles(distDir string) (map[string]string, error) {
 		"Furci-windows-amd64.zip",
 		"Furci-windows-amd64.tar.gz",
 		"furci-windows-amd64.zip",
-		"Furci-windows-amd64.exe",
 		"Furci.exe",
 		"furci.exe",
+		"Furci-windows-amd64.exe",
 	); win != "" {
 		out["windows/amd64"] = win
 	}
@@ -776,11 +776,7 @@ func WriteSignedManifestFile(outPath string, m UpdateManifest) error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp := outPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, outPath)
+	return WriteFileAtomic(outPath, data, 0o644)
 }
 
 // ReadUpdateManifestFile reads and parses an UpdateManifest JSON file from disk.
@@ -860,7 +856,11 @@ func ResolvePlatformAsset(m UpdateManifest, goos, goarch string) (string, Update
 	}
 	switch goos {
 	case "darwin":
-		for _, candidate := range []string{"darwin/universal", "darwin/arm64", "darwin/amd64"} {
+		candidates := []string{"darwin/universal"}
+		if goarch != "" {
+			candidates = append(candidates, "darwin/"+goarch)
+		}
+		for _, candidate := range candidates {
 			if a, ok := m.Platforms[candidate]; ok {
 				return candidate, a, true
 			}
@@ -1053,7 +1053,7 @@ func DownloadVerifiedAsset(ctx context.Context, asset UpdateAsset, destPath stri
 	}
 
 	_ = os.Chmod(tmpPath, 0o644)
-	if err := os.Rename(tmpPath, cleanDest); err != nil {
+	if err := renameWithRetry(tmpPath, cleanDest); err != nil {
 		return fmt.Errorf("原子替换目标文件失败: %w", err)
 	}
 	committed = true
@@ -1232,7 +1232,7 @@ func NoteRunningVersion(current string) (previous string) {
 	prev := NormalizeSemver(string(data))
 	cur := NormalizeSemver(current)
 	if prev != cur {
-		_ = os.WriteFile(p, []byte(cur+"\n"), 0o644)
+		_ = WriteFileAtomic(p, []byte(cur+"\n"), 0o644)
 	}
 	if isValidSemverCore(prev) && CompareSemver(cur, prev) > 0 {
 		return prev
@@ -1262,7 +1262,7 @@ func CleanupStaleUpdateFiles(exePath string) {
 // and opens the app again (with opener, /usr/bin/open) when RequestUpdateRelaunch asked for it by
 // creating work/relaunch. The app reopens even when the swap failed, as the old version.
 const postExitBundleSwapScript = `pid=$1 target=$2 new=$3 work=$4 opener=$5
-trap '' HUP
+trap '' HUP TERM
 while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
 if mv "$target" "$work/old"; then
 	mv "$new" "$target" || mv "$work/old" "$target"
@@ -1285,6 +1285,7 @@ var pendingBundleSwap struct {
 // in place of any helper started before, whose work directory it removes.
 func startBundleSwapHelper(pid int, target, newApp, work, opener string) error {
 	cmd := exec.Command("/bin/sh", "-c", postExitBundleSwapScript, "cg-update", strconv.Itoa(pid), target, newApp, work, opener)
+	detachSwapCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -1367,7 +1368,7 @@ func StageOrApplyUpdate(downloadedPath string, targetVersion string, currentExeP
 			resolvedSelf = real
 		}
 	}
-	isSelfRunning := resolvedExe != "" && resolvedSelf != "" && filepath.Clean(resolvedExe) == filepath.Clean(resolvedSelf)
+	isSelfRunning := sameExecutablePath(resolvedExe, resolvedSelf, runtime.GOOS)
 
 	if bundlePath, ok := detectMacAppBundlePath(resolvedExe); ok {
 		return stageOrApplyMacBundle(cleanDownload, normVer, bundlePath, isSelfRunning)
@@ -1383,6 +1384,17 @@ func StageOrApplyUpdate(downloadedPath string, targetVersion string, currentExeP
 		NeedsRestart: false,
 		Summary:      fmt.Sprintf("新版本 v%s 已通过校验并下载至 %s", normVer, cleanDownload),
 	}, nil
+}
+
+func sameExecutablePath(a, b, goos string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if goos == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }
 
 func detectMacAppBundlePath(exePath string) (string, bool) {
@@ -1565,15 +1577,15 @@ func stageOrApplyWindowsExe(downloadedPath, normVer, exePath string, isSelfRunni
 
 	hadExisting := false
 	if _, statErr := os.Lstat(exePath); statErr == nil {
-		if err := os.Rename(exePath, asidePath); err != nil {
+		if err := renameWithRetry(exePath, asidePath); err != nil {
 			return UpdateStageResult{}, fmt.Errorf("重命名当前可执行文件失败: %w", err)
 		}
 		hadExisting = true
 	}
 
-	if err := os.Rename(stagedExe, exePath); err != nil {
+	if err := renameWithRetry(stagedExe, exePath); err != nil {
 		if hadExisting {
-			_ = os.Rename(asidePath, exePath)
+			_ = renameWithRetry(asidePath, exePath)
 		}
 		return UpdateStageResult{}, fmt.Errorf("写入新版可执行文件失败: %w", err)
 	}
@@ -1802,20 +1814,38 @@ func findAppBundleInDir(dir string) (string, error) {
 }
 
 func findExeInDir(dir string) (string, error) {
-	var found string
+	var bestPath string
+	bestRank := 99
+	bestDepth := 999
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || found != "" {
+		if err != nil || d.IsDir() {
 			return nil
 		}
-		if strings.HasSuffix(strings.ToLower(d.Name()), ".exe") && !strings.HasPrefix(d.Name(), ".") {
-			found = p
+		name := d.Name()
+		low := strings.ToLower(name)
+		if !strings.HasSuffix(low, ".exe") || strings.HasPrefix(name, ".") {
+			return nil
+		}
+		rank := 2
+		switch low {
+		case "furci.exe":
+			rank = 0
+		case "furci-windows-amd64.exe":
+			rank = 1
+		}
+		rel, _ := filepath.Rel(dir, p)
+		depth := strings.Count(filepath.ToSlash(rel), "/")
+		if bestPath == "" || rank < bestRank || (rank == bestRank && depth < bestDepth) {
+			bestPath = p
+			bestRank = rank
+			bestDepth = depth
 		}
 		return nil
 	})
-	if found == "" {
+	if bestPath == "" {
 		return "", errors.New("更新压缩包中未找到 Windows .exe 可执行文件")
 	}
-	return found, nil
+	return bestPath, nil
 }
 
 func copyRegularFile(src, dst string, mode fs.FileMode) error {

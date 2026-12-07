@@ -38,7 +38,11 @@ func TestRunWFPHolderRefusesBadLaunches(t *testing.T) {
 		{[]string{"4294967", `C:\Users\u\AppData\Roaming\npm\claude.cmd`}, 2}, // .cmd wrapper rejected
 		{[]string{"--install-task", "", "4294967", `C:\Claude\claude.exe`}, 2},
 		{[]string{"--install-task", "S-1-5-21-1000-1001", "0", `C:\Claude\claude.exe`}, 2},
-		{[]string{"4294967", `C:\Claude\claude.exe`}, 3}, // no such guard process
+		{[]string{"--nonce", "", "4294967", `C:\Claude\claude.exe`}, 2},
+		{[]string{"--nonce", `bad\slash`, "4294967", `C:\Claude\claude.exe`}, 2},
+		{[]string{"--unknown-flag", "4294967", `C:\Claude\claude.exe`}, 2},
+		{[]string{"--nonce", "1234-99999", "4294967", `C:\Claude\claude.exe`}, 3}, // valid nonce, no such guard process
+		{[]string{"4294967", `C:\Claude\claude.exe`}, 3},                          // no such guard process
 	} {
 		if got := RunWFPHolder(tc.args); got != tc.want {
 			t.Errorf("RunWFPHolder(%q) = %d, want %d", tc.args, got, tc.want)

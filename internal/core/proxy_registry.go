@@ -40,9 +40,10 @@ func (p ProxyProfile) IsUsable() bool {
 	if p.Proto != ProtoUnknown {
 		return true
 	}
-	// An OS-configured system proxy that accepts TCP without failing as a non-proxy web server
-	// may silently drop loopback probes (e.g. Clash REJECT-DROP on LAN). Keep it usable.
-	return p.Source == "system" && p.tcpOpen
+	// An OS-configured system or explicitly configured custom proxy that accepts TCP
+	// without failing as a non-proxy web server may silently drop loopback probes
+	// (e.g. Clash REJECT-DROP on LAN). Keep it usable.
+	return (p.Source == "system" || p.Source == "custom") && p.tcpOpen
 }
 
 // IsLoopback reports whether the proxy endpoint resides on a loopback address.
@@ -105,9 +106,59 @@ func (r *LocalProxyRegistry) Invalidate() {
 	InvalidateProxyProtocolCache()
 }
 
+// DiscoverPinned strictly probes ONLY 127.0.0.1:port without scanning CommonProxyPorts
+// or merging OS system proxy endpoints. If the pinned port is down, self-looping, or a
+// non-proxy HTTP server, returns nil (never fails over to other ports).
+func (r *LocalProxyRegistry) DiscoverPinned(ctx context.Context, port int) []ProxyProfile {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	r.mu.Lock()
+	excludePort := r.excludePort
+	if port <= 0 || port > 65535 || IsGuardRelayPort(port) || (excludePort > 0 && port == excludePort) {
+		r.mu.Unlock()
+		return nil
+	}
+	cacheKey := fmt.Sprintf("pinned:127.0.0.1:%d", port)
+	if !r.cachedAt.IsZero() && r.cachedKey == cacheKey {
+		ttl := registryHitTTL
+		if len(r.cached) == 0 {
+			ttl = registryEmptyTTL
+		}
+		if time.Since(r.cachedAt) < ttl {
+			out := slices.Clone(r.cached)
+			r.mu.Unlock()
+			return out
+		}
+	}
+	r.mu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, registryProbeBudget)
+	defer cancel()
+
+	closedTarget := ephemeralClosedAddr()
+	prof := probeProxyEndpointCached(probeCtx, "127.0.0.1", port, closedTarget)
+	prof.Source = "custom"
+
+	var profiles []ProxyProfile
+	if !prof.SelfLoop && !prof.rejectedNonProxy && (prof.Proto != ProtoUnknown || prof.tcpOpen) {
+		profiles = []ProxyProfile{prof}
+	}
+
+	r.mu.Lock()
+	r.cached = slices.Clone(profiles)
+	r.cachedKey = cacheKey
+	r.cachedAt = time.Now()
+	r.mu.Unlock()
+
+	return profiles
+}
+
 // Discover concurrently probes system proxy endpoints (preserving non-loopback hosts),
 // customPort, and CommonProxyPorts within <300ms, filters out SelfLoop and non-proxy dev servers,
-// prefers HTTP/Mixed over pure SOCKS5, and caches results until TTL or Invalidate().
+// preserves source priority (custom > system > scan) while preferring HTTP/Mixed over pure SOCKS5
+// within the same source tier, and caches results until TTL or Invalidate().
 func (r *LocalProxyRegistry) Discover(ctx context.Context, sysEndpoints []LocalProxyEndpoint, customPort int) []ProxyProfile {
 	if ctx == nil {
 		ctx = context.Background()
@@ -158,7 +209,7 @@ func (r *LocalProxyRegistry) Discover(ctx context.Context, sysEndpoints []LocalP
 		if res.profile.SelfLoop || res.profile.rejectedNonProxy {
 			continue
 		}
-		if res.profile.Proto == ProtoUnknown && !(res.profile.Source == "system" && res.profile.tcpOpen) {
+		if res.profile.Proto == ProtoUnknown && !((res.profile.Source == "system" || res.profile.Source == "custom") && res.profile.tcpOpen) {
 			continue
 		}
 		collected = append(collected, res)
@@ -172,7 +223,12 @@ func (r *LocalProxyRegistry) Discover(ctx context.Context, sysEndpoints []LocalP
 			}
 			return 1
 		}
-		// 2. Prefer HTTP / Mixed (and silent-drop system HTTP proxies) over pure SOCKS5
+		// 2. Source priority: custom > system > scan so an explicit custom or system
+		// proxy (even pure SOCKS5) is never beaten by a lower-priority scanned HTTP port.
+		if c := cmp.Compare(proxySourceRank(a.profile.Source), proxySourceRank(b.profile.Source)); c != 0 {
+			return c
+		}
+		// 3. Within the same source tier, prefer HTTP / Mixed over pure SOCKS5
 		// (e.g. v2rayN 10809 before 10808, Surge 6152 before 6153).
 		aHTTP := a.profile.Proto.SupportsHTTP()
 		bHTTP := b.profile.Proto.SupportsHTTP()
@@ -181,10 +237,6 @@ func (r *LocalProxyRegistry) Discover(ctx context.Context, sysEndpoints []LocalP
 				return -1
 			}
 			return 1
-		}
-		// 3. Source priority: system < custom < scan.
-		if c := cmp.Compare(proxySourceRank(a.profile.Source), proxySourceRank(b.profile.Source)); c != 0 {
-			return c
 		}
 		// 4. Preserve deterministic candidate order.
 		return cmp.Compare(a.idx, b.idx)
@@ -206,9 +258,9 @@ func (r *LocalProxyRegistry) Discover(ctx context.Context, sysEndpoints []LocalP
 
 func proxySourceRank(src string) int {
 	switch strings.ToLower(strings.TrimSpace(src)) {
-	case "system":
-		return 0
 	case "custom":
+		return 0
+	case "system":
 		return 1
 	case "scan":
 		return 2
@@ -242,15 +294,15 @@ func buildRegistryCandidates(sysEndpoints []LocalProxyEndpoint, customPort, excl
 		})
 	}
 
+	if customPort > 0 {
+		add("127.0.0.1", customPort, ProtoUnknown, "custom")
+	}
 	for _, ep := range sysEndpoints {
 		src := strings.TrimSpace(ep.Source)
 		if src == "" {
 			src = "system"
 		}
 		add(ep.Host, ep.Port, ep.Proto, src)
-	}
-	if customPort > 0 {
-		add("127.0.0.1", customPort, ProtoUnknown, "custom")
 	}
 	for _, p := range CommonProxyPorts {
 		add("127.0.0.1", p, ProtoUnknown, "scan")

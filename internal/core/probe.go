@@ -382,6 +382,37 @@ func ProbeExitCountryViaProxy(ctx context.Context, port int) ExitInfo {
 	return info
 }
 
+// ProbeExitViaDirectHTTPProxy probes the exit IP and full metadata strictly through an explicit
+// local HTTP CONNECT proxy at 127.0.0.1:port without running DetectProxyProtocol (zero loopback
+// CONNECT probe and zero proxyProtoCache insertion). When useRelayTimeouts is true, applies the
+// 2-hop guard relay timeout budget even for ephemeral ports (e.g. serveBypassProbeProxy).
+func ProbeExitViaDirectHTTPProxy(ctx context.Context, port int, useRelayTimeouts bool) ExitInfo {
+	if port <= 0 || port > 65535 {
+		return ExitInfo{
+			Reachable: false,
+			Message:   "未检测到本地代理监听端口",
+		}
+	}
+	info := probeExitWithBudget(ctx, port, ProtoHTTP, true, useRelayTimeouts)
+	info.Protocol = ProtoHTTP
+	return info
+}
+
+// ProbeExitCountryViaDirectHTTPProxy probes the exit IP and country via trace endpoints strictly
+// through an explicit local HTTP CONNECT proxy at 127.0.0.1:port without running DetectProxyProtocol
+// (zero loopback CONNECT probe and zero proxyProtoCache insertion).
+func ProbeExitCountryViaDirectHTTPProxy(ctx context.Context, port int, useRelayTimeouts bool) ExitInfo {
+	if port <= 0 || port > 65535 {
+		return ExitInfo{
+			Reachable: false,
+			Message:   "未检测到本地代理监听端口",
+		}
+	}
+	info := probeExitWithBudget(ctx, port, ProtoHTTP, false, useRelayTimeouts)
+	info.Protocol = ProtoHTTP
+	return info
+}
+
 type probeBudget struct {
 	tlsHandshake   time.Duration
 	responseHeader time.Duration
@@ -396,7 +427,11 @@ type probeBudget struct {
 // where normal cross-border handshakes take 3.5-5.5s and would otherwise get cut off
 // prematurely before DialAuto's 5s chain attempt budget finishes or when ipinfo.io returns 429.
 func probeTimeouts(port int) probeBudget {
-	if IsGuardRelayPort(port) {
+	return probeTimeoutsForRelay(IsGuardRelayPort(port))
+}
+
+func probeTimeoutsForRelay(useRelayTimeouts bool) probeBudget {
+	if useRelayTimeouts {
 		return probeBudget{
 			tlsHandshake:   6500 * time.Millisecond,
 			responseHeader: 7000 * time.Millisecond,
@@ -428,6 +463,10 @@ type probeStepResult struct {
 }
 
 func probeExit(ctx context.Context, port int, proto ProxyProtocol, details bool) ExitInfo {
+	return probeExitWithBudget(ctx, port, proto, details, IsGuardRelayPort(port))
+}
+
+func probeExitWithBudget(ctx context.Context, port int, proto ProxyProtocol, details bool, useRelayTimeouts bool) ExitInfo {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -437,7 +476,7 @@ func probeExit(ctx context.Context, port int, proto ProxyProtocol, details bool)
 	}
 
 	var proxyAuthErr atomic.Bool
-	budget := probeTimeouts(port)
+	budget := probeTimeoutsForRelay(useRelayTimeouts)
 	transport := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DisableKeepAlives:     true,

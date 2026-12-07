@@ -46,6 +46,20 @@ func TestClaudeDesktopChromiumArgsAvoidBlockedSwitches(t *testing.T) {
 	if openArgs[0] != "-n" || !slices.Contains(openArgs, "--proxy-bypass-list=localhost;127.0.0.1;[::1]") {
 		t.Fatalf("unexpected darwinOpenClaudeArgs: %v", openArgs)
 	}
+	for _, wantEnv := range []string{
+		"HTTP_PROXY=http://127.0.0.1:17890",
+		"HTTPS_PROXY=http://127.0.0.1:17890",
+		"ALL_PROXY=http://127.0.0.1:17890",
+		"NO_PROXY=localhost,127.0.0.1,::1",
+		"http_proxy=http://127.0.0.1:17890",
+		"https_proxy=http://127.0.0.1:17890",
+		"all_proxy=http://127.0.0.1:17890",
+		"no_proxy=localhost,127.0.0.1,::1",
+	} {
+		if !slices.Contains(openArgs, wantEnv) {
+			t.Fatalf("darwinOpenClaudeArgs missing %q: %v", wantEnv, openArgs)
+		}
+	}
 }
 
 func TestParseDarwinClaudeRunState(t *testing.T) {

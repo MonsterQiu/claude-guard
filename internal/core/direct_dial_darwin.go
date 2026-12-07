@@ -16,7 +16,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const physIfCacheTTL = 5 * time.Second
+const (
+	physIfCacheTTL   = 5 * time.Second
+	darwinRTFIfScope = 0x1000000 // RTF_IFSCOPE from <net/route.h> on Darwin
+)
 
 var (
 	physIfMu       sync.Mutex
@@ -97,22 +100,17 @@ func DialPhysicalBypass(ctx context.Context, addr string) (net.Conn, error) {
 func findDarwinPhysicalInterface() (string, int, error) {
 	if rib, err := route.FetchRIB(syscall.AF_INET, route.RIBTypeRoute, 0); err == nil {
 		if msgs, err := route.ParseRIB(route.RIBTypeRoute, rib); err == nil {
-			for _, m := range msgs {
-				rm, ok := m.(*route.RouteMessage)
-				if !ok || rm.Index <= 0 {
-					continue
-				}
-				if rm.Flags&syscall.RTF_UP == 0 || rm.Flags&syscall.RTF_GATEWAY == 0 {
-					continue
-				}
-				if !isDarwinDefaultV4Route(rm) {
-					continue
-				}
-				iface, err := net.InterfaceByIndex(rm.Index)
-				if err != nil || !isUsableDarwinPhysicalIface(iface) {
-					continue
-				}
-				return iface.Name, iface.Index, nil
+			if name, idx, ok := selectDarwinRIBInterface(msgs, isDarwinDefaultV4Route, net.InterfaceByIndex, ifaceHasRoutableIP); ok {
+				return name, idx, nil
+			}
+		}
+	}
+
+	// Fallback to IPv6 default route RIB for IPv6-only (NAT64/DNS64) networks.
+	if rib6, err := route.FetchRIB(syscall.AF_INET6, route.RIBTypeRoute, 0); err == nil {
+		if msgs6, err := route.ParseRIB(route.RIBTypeRoute, rib6); err == nil {
+			if name, idx, ok := selectDarwinRIBInterface(msgs6, isDarwinDefaultV6Route, net.InterfaceByIndex, ifaceHasRoutableIP); ok {
+				return name, idx, nil
 			}
 		}
 	}
@@ -144,6 +142,47 @@ func findDarwinPhysicalInterface() (string, int, error) {
 	return "", 0, errors.New("未找到可用的非 TUN 物理网络接口")
 }
 
+// selectDarwinRIBInterface selects the best non-TUN physical interface from a Darwin RIB dump:
+// prefers unscoped default routes (RTF_IFSCOPE == 0) whose interface passes hasRoutableIP,
+// falling back to scoped default routes (RTF_IFSCOPE != 0) with a routable IP.
+func selectDarwinRIBInterface(
+	msgs []route.Message,
+	isDefault func(*route.RouteMessage) bool,
+	lookupIface func(int) (*net.Interface, error),
+	hasRoutableIP func(*net.Interface) bool,
+) (string, int, bool) {
+	var scopedFallback *net.Interface
+	for _, m := range msgs {
+		rm, ok := m.(*route.RouteMessage)
+		if !ok || rm.Index <= 0 {
+			continue
+		}
+		if rm.Flags&syscall.RTF_UP == 0 || rm.Flags&syscall.RTF_GATEWAY == 0 || rm.Flags&syscall.RTF_HOST != 0 {
+			continue
+		}
+		if !isDefault(rm) {
+			continue
+		}
+		iface, err := lookupIface(rm.Index)
+		if err != nil || !isUsableDarwinPhysicalIface(iface) {
+			continue
+		}
+		if hasRoutableIP != nil && !hasRoutableIP(iface) {
+			continue
+		}
+		if rm.Flags&darwinRTFIfScope == 0 {
+			return iface.Name, iface.Index, true
+		}
+		if scopedFallback == nil {
+			scopedFallback = iface
+		}
+	}
+	if scopedFallback != nil {
+		return scopedFallback.Name, scopedFallback.Index, true
+	}
+	return "", 0, false
+}
+
 func isDarwinDefaultV4Route(rm *route.RouteMessage) bool {
 	if len(rm.Addrs) <= syscall.RTAX_DST {
 		return false
@@ -156,6 +195,25 @@ func isDarwinDefaultV4Route(rm *route.RouteMessage) bool {
 		if mask, ok := rm.Addrs[syscall.RTAX_NETMASK].(*route.Inet4Addr); ok {
 			// Skip TUN split routes like 0.0.0.0/1 (mask 128.0.0.0).
 			if mask.IP != [4]byte{0, 0, 0, 0} {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isDarwinDefaultV6Route(rm *route.RouteMessage) bool {
+	if len(rm.Addrs) <= syscall.RTAX_DST {
+		return false
+	}
+	dst, ok := rm.Addrs[syscall.RTAX_DST].(*route.Inet6Addr)
+	if !ok || dst.IP != ([16]byte{}) {
+		return false
+	}
+	if len(rm.Addrs) > syscall.RTAX_NETMASK && rm.Addrs[syscall.RTAX_NETMASK] != nil {
+		if mask, ok := rm.Addrs[syscall.RTAX_NETMASK].(*route.Inet6Addr); ok {
+			// Skip TUN split routes like ::/1 (mask 8000::).
+			if mask.IP != ([16]byte{}) {
 				return false
 			}
 		}

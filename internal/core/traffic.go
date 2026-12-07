@@ -217,22 +217,7 @@ func writeTrafficFile(path string, stats TrafficStats) bool {
 	if err != nil {
 		return false
 	}
-	f, err := os.CreateTemp(dir, "traffic-*.tmp")
-	if err != nil {
-		return false
-	}
-	tmp := f.Name()
-	_, wErr := f.Write(data)
-	cErr := f.Close()
-	if wErr != nil || cErr != nil {
-		_ = os.Remove(tmp)
-		return false
-	}
-	if os.Rename(tmp, path) != nil {
-		_ = os.Remove(tmp)
-		return false
-	}
-	return true
+	return WriteFileAtomic(path, data, 0o600) == nil
 }
 
 // maybeSave flushes when trafficSaveInterval has passed since counting last did.

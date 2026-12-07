@@ -164,16 +164,7 @@ func saveProfilesLocked(list []AccountProfile) error {
 	if err != nil {
 		return err
 	}
-	dst := ProfilesPath()
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Chmod(dst, 0o600)
+	return WriteFileAtomic(ProfilesPath(), data, 0o600)
 }
 
 // UpsertProfile inserts or updates an AccountProfile (auto-assigning a safe ID if empty)

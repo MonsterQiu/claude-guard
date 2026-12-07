@@ -44,6 +44,10 @@ func darwinOpenClaudeArgs(appPath string, proxyURL string, userDataDir string, e
 		"--env", "HTTPS_PROXY="+proxyURL,
 		"--env", "ALL_PROXY="+proxyURL,
 		"--env", "NO_PROXY=localhost,127.0.0.1,::1",
+		"--env", "http_proxy="+proxyURL,
+		"--env", "https_proxy="+proxyURL,
+		"--env", "all_proxy="+proxyURL,
+		"--env", "no_proxy=localhost,127.0.0.1,::1",
 	)
 	if effectiveTZ != "" {
 		openArgs = append(openArgs, "--env", "TZ="+effectiveTZ)
@@ -69,11 +73,33 @@ type ClaudeDesktopRunState struct {
 	CurrentProxy    string
 }
 
+func isDarwinBundleExecutableMatch(cmdStr, sub string) bool {
+	if sub == "" || !strings.HasPrefix(cmdStr, "/") {
+		return false
+	}
+	idx := strings.Index(cmdStr, sub)
+	if idx < 0 {
+		return false
+	}
+	prefix := cmdStr[:idx]
+	if strings.HasSuffix(prefix, " ") || strings.HasSuffix(prefix, "\t") ||
+		strings.Contains(prefix, " /") || strings.Contains(prefix, " -") ||
+		strings.ContainsAny(prefix, `"'`+";|") {
+		return false
+	}
+	return true
+}
+
 func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []string, proxyPort int, proxyURL string) ClaudeDesktopRunState {
-	var st ClaudeDesktopRunState
-	allMatch := true
-	for _, line := range strings.Split(psOutput, "\n") {
-		line = strings.TrimSpace(line)
+	type darwinProc struct {
+		pid  int
+		ppid int
+		cmd  string
+	}
+
+	var procs []darwinProc
+	for _, rawLine := range strings.Split(psOutput, "\n") {
+		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue
 		}
@@ -85,10 +111,30 @@ func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []s
 		if err != nil || pid <= 1 || pid == selfPID {
 			continue
 		}
-		cmdStr := strings.TrimSpace(line[len(fields[0]):])
+		rest := strings.TrimSpace(line[len(fields[0]):])
+		ppid := 0
+		cmdStr := rest
+		if len(fields) >= 3 && isAllDigits(fields[1]) {
+			if p, pErr := strconv.Atoi(fields[1]); pErr == nil && p >= 0 {
+				ppid = p
+				cmdStr = strings.TrimSpace(rest[len(fields[1]):])
+			}
+		}
+		if cmdStr == "" {
+			continue
+		}
+		procs = append(procs, darwinProc{pid: pid, ppid: ppid, cmd: cmdStr})
+	}
+
+	var st ClaudeDesktopRunState
+	allMatch := true
+	isolatedRoots := make(map[int]bool)
+	mainSet := make(map[int]bool)
+
+	for _, p := range procs {
 		matched := false
 		for _, sub := range matchSubstrings {
-			if sub != "" && strings.Contains(cmdStr, sub) {
+			if isDarwinBundleExecutableMatch(p.cmd, sub) {
 				matched = true
 				break
 			}
@@ -96,16 +142,18 @@ func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []s
 		if !matched {
 			continue
 		}
-		if strings.Contains(cmdStr, "--type=") || strings.Contains(cmdStr, "crashpad") {
+		if strings.Contains(p.cmd, "--type=") || strings.Contains(p.cmd, "crashpad") {
 			continue
 		}
-		if strings.Contains(cmdStr, "--user-data-dir=") {
+		if strings.Contains(p.cmd, "--user-data-dir=") {
 			st.IsolatedRunning = true
+			isolatedRoots[p.pid] = true
 			continue
 		}
 		st.MainRunning = true
-		st.MainPIDs = append(st.MainPIDs, pid)
-		proxyArg := extractProxyServerArg(cmdStr)
+		st.MainPIDs = append(st.MainPIDs, p.pid)
+		mainSet[p.pid] = true
+		proxyArg := extractProxyServerArg(p.cmd)
 		if proxyArg == "" {
 			st.Unprotected = true
 			allMatch = false
@@ -119,10 +167,34 @@ func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []s
 			st.CurrentProxy = proxyArg
 		}
 	}
-	slices.Sort(st.MainPIDs)
-	st.MainTreePIDs = append([]int(nil), st.MainPIDs...)
-	if st.MainRunning && allMatch {
-		st.SameProxy = true
+
+	if st.MainRunning {
+		slices.Sort(st.MainPIDs)
+		if allMatch {
+			st.SameProxy = true
+		}
+		treeSet := make(map[int]bool, len(mainSet))
+		for pid := range mainSet {
+			treeSet[pid] = true
+		}
+		changed := true
+		for changed {
+			changed = false
+			for _, p := range procs {
+				if treeSet[p.pid] || isolatedRoots[p.pid] {
+					continue
+				}
+				if p.ppid > 0 && treeSet[p.ppid] {
+					treeSet[p.pid] = true
+					changed = true
+				}
+			}
+		}
+		st.MainTreePIDs = make([]int, 0, len(treeSet))
+		for pid := range treeSet {
+			st.MainTreePIDs = append(st.MainTreePIDs, pid)
+		}
+		slices.Sort(st.MainTreePIDs)
 	}
 	return st
 }

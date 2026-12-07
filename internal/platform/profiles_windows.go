@@ -31,26 +31,11 @@ func LaunchIsolatedClaudeDesktop(appPath string, userDataDir string, proxyURL st
 	}
 
 	proxyPort := extractLoopbackPort(proxyURL)
-	var env []string
-	if proxyPort > 0 && strings.EqualFold(proxyURL, fmt.Sprintf("http://127.0.0.1:%d", proxyPort)) {
-		env = buildWinProtectedEnv(proxyPort, effectiveTZ, localeAlign)
-	} else {
-		env = buildWinProtectedEnv(0, effectiveTZ, localeAlign)
-		env = append(env,
-			"HTTP_PROXY="+proxyURL,
-			"HTTPS_PROXY="+proxyURL,
-			"ALL_PROXY="+proxyURL,
-			"http_proxy="+proxyURL,
-			"https_proxy="+proxyURL,
-			"all_proxy="+proxyURL,
-			"NO_PROXY=localhost,127.0.0.1,::1",
-			"no_proxy=localhost,127.0.0.1,::1",
-		)
-	}
+	env := buildWinProtectedEnvForURL(proxyPort, proxyURL, effectiveTZ, localeAlign)
 
 	cmd := exec.Command(appPath, claudeDesktopChromiumArgs(proxyURL, userDataDir)...)
 	cmd.Env = env
-	return cmd.Start()
+	return startAndCheckEarlyExit(cmd)
 }
 
 func extractLoopbackPort(proxyURL string) int {

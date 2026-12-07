@@ -208,6 +208,15 @@ func (d *DesktopUI) watchdogBadge() (tone, string) {
 	return toneNeutral, "未运行"
 }
 
+func guardDesktopTakeoverText(platform string) (label, tooltip string) {
+	isWin := strings.EqualFold(strings.TrimSpace(platform), "windows") ||
+		(strings.TrimSpace(platform) == "" && runtime.GOOS == "windows")
+	if isWin {
+		return "接管从开始菜单或桌面直接打开的 Claude", "从开始菜单或桌面直接打开 Claude 时自动加上保护"
+	}
+	return "接管从 Dock 或桌面直接打开的 Claude", "从 Dock 或桌面直接打开 Claude 时自动加上保护"
+}
+
 func isWindowsNpmClaudeCLI(s core.StatusSnapshot) bool {
 	if s.Platform != "windows" && runtime.GOOS != "windows" {
 		return false
@@ -218,6 +227,9 @@ func isWindowsNpmClaudeCLI(s core.StatusSnapshot) bool {
 
 func (d *DesktopUI) routeCheckUnverified(res *core.SelfTestResult) bool {
 	if res == nil {
+		return false
+	}
+	if res.RouteConsistent {
 		return false
 	}
 	if strings.Contains(res.RouteDetail, "未能核验") || strings.Contains(res.RouteDetail, "无法核验") || strings.Contains(res.RouteDetail, "未能完成分流核验") {
@@ -325,7 +337,11 @@ func (d *DesktopUI) channelTile() (value, caption string, tn tone) {
 			if !s.AutoPort {
 				mode = "手动指定"
 			}
-			caption, tn = fmt.Sprintf("端口 %d · %s", s.ProxyPort, mode), toneGood
+			port := displayLocalProxyPort(s)
+			if port <= 0 {
+				port = s.ProxyPort
+			}
+			caption, tn = fmt.Sprintf("端口 %d · %s", port, mode), toneGood
 		}
 	default:
 		caption = "未检测到代理"
@@ -670,8 +686,8 @@ func (d *DesktopUI) localProxyRows(c *ui.Context, p palette) {
 		})
 	} else {
 		value := "—"
-		if d.snap.ProxyPort > 0 {
-			value = fmt.Sprintf("127.0.0.1:%d", d.snap.ProxyPort)
+		if lp := displayLocalProxyPort(d.snap); lp > 0 {
+			value = fmt.Sprintf("127.0.0.1:%d", lp)
 		}
 		kvRow(c, p, "端口", value, true)
 	}
@@ -888,8 +904,9 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 		})
 		rowSeparator(c, p)
 		row(c, p, "接管直接打开", func() {
-			if toggleSwitch(c, p, &d.guardDeskOn, "接管从 Dock 或桌面直接打开的 Claude", d.busy).
-				Tooltip("从 Dock 或桌面直接打开 Claude 时自动加上保护").Changed() {
+			label, tip := guardDesktopTakeoverText(d.snap.Platform)
+			if toggleSwitch(c, p, &d.guardDeskOn, label, d.busy).
+				Tooltip(tip).Changed() {
 				d.triggerPolicyToggle("guardDesktop", d.guardDeskOn)
 			}
 		})
@@ -955,7 +972,7 @@ func (d *DesktopUI) checkItems() []checkItem {
 	}
 	items = append(items, exit)
 
-	if res.RouteDetail != "" || (!d.snap.RouteConsistentVerified && strings.TrimSpace(d.snap.ExitProbeWarning) != "") {
+	if res.RouteDetail != "" || (!res.RouteConsistent && !d.snap.RouteConsistentVerified && strings.TrimSpace(d.snap.ExitProbeWarning) != "") {
 		detail := res.RouteDetail
 		if detail == "" {
 			detail = strings.TrimSpace(d.snap.ExitProbeWarning)

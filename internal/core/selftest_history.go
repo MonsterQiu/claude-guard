@@ -49,10 +49,7 @@ func AppendSelfTestRecord(rec SelfTestRecord) {
 			sb.WriteByte('\n')
 		}
 	}
-	tmp := SelfTestHistoryPath() + ".tmp"
-	if os.WriteFile(tmp, []byte(sb.String()), 0o600) == nil {
-		_ = os.Rename(tmp, SelfTestHistoryPath())
-	}
+	_ = WriteFileAtomic(SelfTestHistoryPath(), []byte(sb.String()), 0o600)
 }
 
 // LoadSelfTestRecords returns the history, newest first.

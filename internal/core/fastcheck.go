@@ -160,33 +160,7 @@ func SaveVerifiedExit(cfg Config, port int, exit ExitInfo) error {
 	if err != nil {
 		return err
 	}
-
-	tmp, err := os.CreateTemp(dir, ".verified-exit-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanupTmp := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		cleanupTmp()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		cleanupTmp()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, VerifiedExitPath()); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return WriteFileAtomic(VerifiedExitPath(), data, 0o600)
 }
 
 // ClearVerifiedExit removes verified_exit.json immediately.

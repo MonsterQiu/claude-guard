@@ -129,9 +129,15 @@ CALLER_PWD="$PWD"
 ROOT_DIR="${0:A:h:h}"
 cd "$ROOT_DIR"
 
-if [[ ! -x "dist/furci-darwin-arm64" || ! -d "dist/Furci.app" || ! -f "dist/Furci-windows-amd64.exe" ]]; then
+WIN_BASE_EXE="dist/Furci.exe"
+if [[ ! -f "$WIN_BASE_EXE" && -f "dist/Furci-windows-amd64.exe" ]]; then
+  WIN_BASE_EXE="dist/Furci-windows-amd64.exe"
+fi
+HOST_FURCI="./dist/Furci.app/Contents/MacOS/Furci"
+if [[ ! -x "$HOST_FURCI" || ! -d "dist/Furci.app" || ! -f "$WIN_BASE_EXE" ]]; then
   print "==> 未检测到基础构建产物，先执行双端编译..."
   ./scripts/package.sh
+  WIN_BASE_EXE="dist/Furci.exe"
 fi
 
 if [[ -n "$OUT_DIR" ]]; then
@@ -174,7 +180,7 @@ if [[ -n "$UPDATE_PUBKEY" ]]; then
   GEN_PRESET_ARGS+=(--update-pubkey "$UPDATE_PUBKEY")
 fi
 
-FURCI_SKIP_RC=1 ./dist/furci-darwin-arm64 gen-preset "${GEN_PRESET_ARGS[@]}"
+FURCI_SKIP_RC=1 "$HOST_FURCI" gen-preset "${GEN_PRESET_ARGS[@]}"
 
 mkdir -p "$BUNDLE_DIR"
 MAC_STAGE="$STAGE_DIR/macos"
@@ -202,7 +208,7 @@ fi
 
 print "==> [3/3] 生成单文件内嵌专属 IP 的 Windows 64位版 (Furci-Windows-x64.zip)..."
 WIN_EXE="$STAGE_DIR/Furci.exe"
-cp "dist/Furci-windows-amd64.exe" "$WIN_EXE"
+cp "$WIN_BASE_EXE" "$WIN_EXE"
 {
   printf '\n__CG_PRESET_START__'
   cat "$PRESET_JSON"
@@ -236,10 +242,10 @@ done
 
 ACTIVATION_TOKEN=""
 if [[ "$DIAL_MODE" != "auto" ]]; then
-  ACTIVATION_TOKEN="$(FURCI_SKIP_RC=1 ./dist/furci-darwin-arm64 gen-token "${GEN_TOKEN_ARGS[@]}" --dial "$DIAL_MODE" 2>/dev/null || true)"
+  ACTIVATION_TOKEN="$(FURCI_SKIP_RC=1 "$HOST_FURCI" gen-token "${GEN_TOKEN_ARGS[@]}" --dial "$DIAL_MODE" 2>/dev/null || true)"
 fi
 if [[ "$ACTIVATION_TOKEN" != cg1://* ]]; then
-  ACTIVATION_TOKEN="$(FURCI_SKIP_RC=1 ./dist/furci-darwin-arm64 gen-token "${GEN_TOKEN_ARGS[@]}" 2>/dev/null || true)"
+  ACTIVATION_TOKEN="$(FURCI_SKIP_RC=1 "$HOST_FURCI" gen-token "${GEN_TOKEN_ARGS[@]}" 2>/dev/null || true)"
 fi
 if [[ "$ACTIVATION_TOKEN" == cg1://* ]]; then
   print ""

@@ -197,6 +197,24 @@ func TestParseWindowsProxyServer(t *testing.T) {
 			want:         nil,
 			wantLoopPort: 0,
 		},
+		{
+			name: "whitespace_delimited_wininet_entries",
+			raw:  "http=127.0.0.1:7890 https=127.0.0.1:7890\tsocks=127.0.0.1:7891",
+			want: []OSProxyCandidate{
+				{Host: "127.0.0.1", Port: 7890, Scheme: "http"},
+				{Host: "127.0.0.1", Port: 7891, Scheme: "socks5"},
+			},
+			wantLoopPort: 7890,
+		},
+		{
+			name: "equals_sign_in_credentials_not_misparsed_as_scheme",
+			raw:  "http://user:pa=ss@127.0.0.1:7890;socks=socks5://u:a=b@127.0.0.1:7891;unknown=127.0.0.1:9999",
+			want: []OSProxyCandidate{
+				{Host: "127.0.0.1", Port: 7890, Scheme: "http"},
+				{Host: "127.0.0.1", Port: 7891, Scheme: "socks5"},
+			},
+			wantLoopPort: 7890,
+		},
 	}
 
 	for _, tc := range tests {
@@ -272,6 +290,42 @@ func TestDarwinRouteFilter(t *testing.T) {
 				"locks:  inits:\n" +
 				"sockaddrs: <DST,GATEWAY,NETMASK,IFP>\n" +
 				" default 198.18.0.1 default utun4",
+		},
+		{
+			"authentic_tun_cloning_default_route",
+			"got message of size 192 on Sun Dec  6 16:00:02 2026\n" +
+				"RTM_ADD: Add Route: len 192, pid: 512, seq 1, errno 0, flags:<UP,DONE,CLONING,STATIC,GLOBAL>\n" +
+				"locks:  inits:\n" +
+				"sockaddrs: <DST,GATEWAY,NETMASK,IFP>\n" +
+				" default utun6 default utun6",
+		},
+		{
+			"authentic_en0_prcloning_ifscope_default_route",
+			"got message of size 200 on Sun Dec  6 16:00:03 2026\n" +
+				"RTM_ADD: Add Route: len 200, pid: 102, seq 42, errno 0, flags:<UP,GATEWAY,DONE,STATIC,PRCLONING,IFSCOPE,GLOBAL>\n" +
+				"locks:  inits:\n" +
+				"sockaddrs: <DST,GATEWAY,NETMASK,IFP>\n" +
+				" default 192.168.1.1 default en0",
+		},
+		{
+			"authentic_tun_split_default_0_0_0_0",
+			"got message of size 192 on Sun Dec  6 16:00:04 2026\n" +
+				"RTM_ADD: Add Route: len 192, pid: 512, seq 2, errno 0, flags:<UP,DONE,CLONING,STATIC>\n" +
+				"locks:  inits:\n" +
+				"sockaddrs: <DST,GATEWAY,NETMASK>\n" +
+				" 0.0.0.0 198.18.0.1 128.0.0.0",
+		},
+		{
+			"authentic_ipv6_default_with_fe80_gateway",
+			"got message of size 232 on Sun Dec  6 16:00:05 2026\n" +
+				"RTM_CHANGE: Change Metrics or Route: len 232, pid: 102, seq 43, errno 0, flags:<UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>\n" +
+				"locks:  inits:\n" +
+				"sockaddrs: <DST,GATEWAY,NETMASK,IFP>\n" +
+				" default fe80::1%en0 :: en0",
+		},
+		{
+			"lan_subnet_239_not_dropped_as_multicast",
+			"RTM_ADD: Add Route: len 200, flags:<UP,GATEWAY,DONE,STATIC> default 192.168.239.1 en0",
 		},
 	}
 	for _, tc := range relevant {
@@ -425,10 +479,10 @@ func TestWindowsClaudePathDiscoveryAndWFPWeights(t *testing.T) {
 		filepath.Join(localAppData, "AnthropicClaude", "app-1.10.0", "Claude.exe"), // duplicate
 	})
 	want := []string{
-		filepath.Join(localAppData, "AnthropicClaude", "Claude.exe"),
 		filepath.Join(localAppData, "AnthropicClaude", "current", "Claude.exe"),
 		filepath.Join(localAppData, "AnthropicClaude", "app-1.10.0", "Claude.exe"),
 		filepath.Join(localAppData, "AnthropicClaude", "app-1.2.0", "Claude.exe"),
+		filepath.Join(localAppData, "AnthropicClaude", "Claude.exe"),
 		filepath.Join(progFiles, "Claude", "Claude.exe"),
 		runningExtra,
 	}

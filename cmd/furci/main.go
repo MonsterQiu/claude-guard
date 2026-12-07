@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -26,12 +27,25 @@ import (
 func main() {
 	selfExe, _ := os.Executable()
 
+	// Fast exe-basename dispatch (Windows/macOS shim or IDE wrapper invoked via link/copy)
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(os.Args[0])), ".exe")
+	if base == "claude" && !(len(os.Args) > 1 && os.Args[1] == "__shim") {
+		attachParentConsoleIfNeeded()
+		ctrl := platform.NewController(selfExe, nil)
+		os.Exit(ctrl.RunCLIShim(os.Args[1:]))
+	}
+	if base == "claude-ide-wrapper" && !(len(os.Args) > 1 && os.Args[1] == "__wrap") {
+		ctrl := platform.NewController(selfExe, nil)
+		os.Exit(ctrl.RunIDEWrapper(os.Args[1:]))
+	}
+
 	// Fast CLI / Shim / IDE Wrapper / Sandbox Leak Probe dispatch before initializing desktop runtime
 	if len(os.Args) > 1 {
 		sub := os.Args[1]
 		rest := os.Args[2:]
 		switch sub {
 		case "__shim":
+			attachParentConsoleIfNeeded()
 			ctrl := platform.NewController(selfExe, nil)
 			os.Exit(ctrl.RunCLIShim(rest))
 		case "__wrap":
@@ -47,6 +61,7 @@ func main() {
 			}
 			os.Exit(core.RunLeakProbe())
 		case "on", "off", "status", "test", "uninstall", "gen-preset", "gen-token", "import-token", "gen-update-key", "sign-release", "--help", "-h", "help":
+			attachParentConsoleIfNeeded()
 			os.Exit(runCLI(selfExe, sub, rest))
 		case "--render-preview":
 			outDir := "."
@@ -90,6 +105,12 @@ func main() {
 
 	mygo.App.SetName("Furci")
 	mygo.App.SetVersion(core.Version)
+	if runtime.GOOS == "darwin" {
+		if !showOnLaunch {
+			mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
+		}
+		mygo.App.SetMenu(buildMacOSMenu(desktop))
+	}
 
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
@@ -100,7 +121,12 @@ func main() {
 	mygo.App.OnActivate(func(_ bool) {
 		desktop.ShowWindow()
 	})
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		if e != nil && !e.SessionEnding && !desktop.IsQuitting() && desktop.ShouldConfirmQuit() {
+			e.PreventDefault()
+			desktop.RequestQuit()
+			return
+		}
 		desktop.MarkQuitting()
 		ctrl.Shutdown()
 	})
@@ -110,6 +136,70 @@ func main() {
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func buildMacOSMenu(desktop *uiapp.DesktopUI) *mygo.Menu {
+	return mygo.NewMenu([]*mygo.MenuItem{
+		{
+			Label: "Furci",
+			Submenu: []*mygo.MenuItem{
+				{Role: mygo.RoleAbout},
+				mygo.Separator(),
+				{Role: mygo.RoleHide},
+				{Role: mygo.RoleHideOthers},
+				{Role: mygo.RoleUnhide},
+				mygo.Separator(),
+				{
+					Label:       "退出 Furci",
+					Accelerator: "CmdOrCtrl+Q",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						desktop.RequestQuit()
+					},
+				},
+			},
+		},
+		{
+			Label: "编辑",
+			Submenu: []*mygo.MenuItem{
+				{Role: mygo.RoleUndo},
+				{Role: mygo.RoleRedo},
+				mygo.Separator(),
+				{Role: mygo.RoleCut},
+				{Role: mygo.RoleCopy},
+				{Role: mygo.RolePaste},
+				{Role: mygo.RoleSelectAll},
+			},
+		},
+		{
+			Label: "显示",
+			Submenu: []*mygo.MenuItem{
+				{
+					Label:       "刷新状态",
+					Accelerator: "CmdOrCtrl+R",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						desktop.TriggerRefresh()
+					},
+				},
+			},
+		},
+		{
+			Label: "窗口",
+			Role:  mygo.RoleWindowMenu,
+			Submenu: []*mygo.MenuItem{
+				{
+					Label:       "关闭窗口",
+					Accelerator: "CmdOrCtrl+W",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						desktop.HandleCloseShortcut()
+					},
+				},
+				{Role: mygo.RoleMinimize},
+				{Role: mygo.RoleZoom},
+				mygo.Separator(),
+				{Role: mygo.RoleFront},
+			},
+		},
+	})
 }
 
 func runCLI(selfExe, sub string, args []string) int {

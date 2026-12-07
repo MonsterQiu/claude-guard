@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,9 +38,12 @@ const darwinSeatbeltProfile = `(version 1)
 `
 
 const (
-	darwinLaunchAgentLabel = "com.furci.desktop"
-	systemProxyPrefs       = "/Library/Preferences/SystemConfiguration/preferences.plist"
-	darwinTunCacheTTL      = 2 * time.Second
+	darwinLaunchAgentLabel  = "com.furci.desktop"
+	darwinCanonicalAppExe   = "/Applications/Furci.app/Contents/MacOS/Furci"
+	systemProxyPrefs        = "/Library/Preferences/SystemConfiguration/preferences.plist"
+	darwinTunCacheTTL       = 2 * time.Second
+	darwinRouteFlushDelay   = 80 * time.Millisecond
+	darwinScutilPollBackoff = 3 * time.Second
 )
 
 type darwinAdapter struct {
@@ -179,31 +184,103 @@ func interfaceIPs(ifaceName string) []net.IP {
 	return ips
 }
 
-func (d *darwinAdapter) FindRealClaudeCLI(shimDir string) string {
-	shimReal, _ := filepath.EvalSymlinks(shimDir)
-	home, _ := os.UserHomeDir()
+func parseSemverParts(versionDir string) ([3]int, bool) {
+	v := strings.TrimPrefix(strings.TrimSpace(versionDir), "v")
+	if v == "" {
+		return [3]int{}, false
+	}
+	if cut, _, found := strings.Cut(v, "-"); found {
+		v = cut
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) == 0 {
+		return [3]int{}, false
+	}
+	var out [3]int
+	for i := 0; i < len(parts) && i < 3; i++ {
+		n, err := strconv.Atoi(parts[i])
+		if err != nil {
+			return [3]int{}, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
 
+// sortedVersionedClaudePaths returns glob matches ordered newest version first (descending semver).
+func sortedVersionedClaudePaths(globPattern string, versionSegmentFromEnd int) []string {
+	matches, err := filepath.Glob(globPattern)
+	if err != nil || len(matches) == 0 {
+		return nil
+	}
+	extractVer := func(p string) string {
+		cur := p
+		for i := 0; i < versionSegmentFromEnd; i++ {
+			cur = filepath.Dir(cur)
+		}
+		return filepath.Base(cur)
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		vi, oki := parseSemverParts(extractVer(matches[i]))
+		vj, okj := parseSemverParts(extractVer(matches[j]))
+		if oki && okj {
+			for k := 0; k < 3; k++ {
+				if vi[k] != vj[k] {
+					return vi[k] > vj[k]
+				}
+			}
+		} else if oki != okj {
+			return oki
+		}
+		return matches[i] > matches[j]
+	})
+	return matches
+}
+
+func darwinClaudeCLICandidates(pathEnv, home, shimDir string) []string {
+	shimReal, _ := filepath.EvalSymlinks(shimDir)
 	var candidates []string
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+	for _, dir := range filepath.SplitList(pathEnv) {
 		if dir == "" {
 			continue
 		}
-		if r, err := filepath.EvalSymlinks(dir); err == nil && r == shimReal {
+		if r, err := filepath.EvalSymlinks(dir); err == nil && shimReal != "" && r == shimReal {
 			continue
 		}
-		if filepath.Clean(dir) == filepath.Clean(shimDir) {
+		if shimDir != "" && filepath.Clean(dir) == filepath.Clean(shimDir) {
 			continue
 		}
 		candidates = append(candidates, filepath.Join(dir, "claude"))
 	}
+	if home != "" {
+		candidates = append(candidates, filepath.Join(home, ".local", "bin", "claude"))
+	}
 	candidates = append(candidates,
-		filepath.Join(home, ".local", "bin", "claude"),
 		"/opt/homebrew/bin/claude",
 		"/usr/local/bin/claude",
-		filepath.Join(home, ".bun", "bin", "claude"),
-		filepath.Join(home, "Library", "pnpm", "claude"),
-		filepath.Join(home, ".volta", "bin", "claude"),
 	)
+	if home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".npm-global", "bin", "claude"),
+			filepath.Join(home, ".bun", "bin", "claude"),
+			filepath.Join(home, "Library", "pnpm", "claude"),
+			filepath.Join(home, ".volta", "bin", "claude"),
+			filepath.Join(home, ".asdf", "shims", "claude"),
+			filepath.Join(home, ".local", "share", "mise", "shims", "claude"),
+		)
+		// ~/.nvm/versions/node/<ver>/bin/claude -> version dir is 2 parents above claude
+		candidates = append(candidates, sortedVersionedClaudePaths(
+			filepath.Join(home, ".nvm", "versions", "node", "*", "bin", "claude"), 2)...)
+		// ~/.local/share/fnm/node-versions/<ver>/installation/bin/claude -> version dir is 3 parents above claude
+		candidates = append(candidates, sortedVersionedClaudePaths(
+			filepath.Join(home, ".local", "share", "fnm", "node-versions", "*", "installation", "bin", "claude"), 3)...)
+	}
+	return candidates
+}
+
+func (d *darwinAdapter) FindRealClaudeCLI(shimDir string) string {
+	home, _ := os.UserHomeDir()
+	candidates := darwinClaudeCLICandidates(os.Getenv("PATH"), home, shimDir)
 
 	shimClaude := filepath.Join(shimDir, "claude")
 	shimClaudeReal, _ := filepath.EvalSymlinks(shimClaude)
@@ -325,7 +402,7 @@ func (d *darwinAdapter) scanUnprotected() (unprotected, scanned bool) {
 			continue
 		}
 		cmdStr := strings.TrimSpace(line[len(fields[0]):])
-		if !strings.Contains(cmdStr, "/Claude.app/Contents/MacOS/Claude") {
+		if !isDarwinBundleExecutableMatch(cmdStr, "/Claude.app/Contents/MacOS/Claude") {
 			continue
 		}
 		if strings.Contains(cmdStr, "--type=") || strings.Contains(cmdStr, "crashpad") {
@@ -338,47 +415,128 @@ func (d *darwinAdapter) scanUnprotected() (unprotected, scanned bool) {
 	return false, true
 }
 
-func (d *darwinAdapter) TerminateClaudeDesktop() bool {
-	pids := d.claudeDesktopPIDs()
-	if len(pids) == 0 {
+func isDarwinClaudeAppExecutable(cmdStr string) bool {
+	const marker = "/Claude.app/Contents/"
+	if !strings.HasPrefix(cmdStr, "/") {
 		return false
 	}
-	for _, pid := range pids {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
+	idx := strings.Index(cmdStr, marker)
+	if idx < 0 {
+		return false
 	}
-	deadline := time.Now().Add(1500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if len(d.claudeDesktopPIDs()) == 0 {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+	prefix := cmdStr[:idx]
+	if strings.HasSuffix(prefix, " ") || strings.HasSuffix(prefix, "\t") ||
+		strings.Contains(prefix, " /") || strings.Contains(prefix, " -") ||
+		strings.ContainsAny(prefix, `"'`+";|") {
+		return false
 	}
-	d.mu.Lock()
-	d.unprotFor = ""
-	d.mu.Unlock()
-	return true
+	after := cmdStr[idx+len(marker):]
+	return strings.HasPrefix(after, "MacOS/") ||
+		strings.HasPrefix(after, "Frameworks/") ||
+		strings.HasPrefix(after, "Helpers/")
 }
 
-func (d *darwinAdapter) claudeDesktopPIDs() []int {
-	pattern := d.pidPattern
-	if pattern == "" {
-		pattern = `/Claude\.app/Contents/`
-	}
-	out, err := exec.Command("/usr/bin/pgrep", "-f", pattern).Output()
-	if err != nil {
-		return nil
+func parseDarwinClaudeDesktopPIDs(psOutput string, selfPID int, customPattern string) []int {
+	var customRe *regexp.Regexp
+	if customPattern != "" {
+		var err error
+		customRe, err = regexp.Compile(customPattern)
+		if err != nil {
+			return nil
+		}
 	}
 	var pids []int
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if pid, err := strconv.Atoi(strings.TrimSpace(line)); err == nil && pid > 1 && pid != os.Getpid() {
+	for _, rawLine := range strings.Split(psOutput, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil || pid <= 1 || pid == selfPID {
+			continue
+		}
+		cmdStr := strings.TrimSpace(line[len(fields[0]):])
+		if customRe != nil {
+			if customRe.MatchString(cmdStr) {
+				pids = append(pids, pid)
+			}
+			continue
+		}
+		if isDarwinClaudeAppExecutable(cmdStr) {
 			pids = append(pids, pid)
 		}
 	}
 	return pids
 }
 
-func (d *darwinAdapter) FreezeClaudeDesktop() bool {
+func (d *darwinAdapter) TerminateClaudeDesktop() bool {
 	pids := d.claudeDesktopPIDs()
+	if len(pids) == 0 {
+		return false
+	}
+	exited := d.terminatePIDsAndWait(pids)
+	if rem := d.claudeDesktopPIDs(); len(rem) > 0 {
+		exited = d.terminatePIDsAndWait(rem) && len(d.claudeDesktopPIDs()) == 0
+	}
+	return exited
+}
+
+func (d *darwinAdapter) TerminateMainClaudeDesktop(appPath string, proxyPort int, proxyURL string) bool {
+	if strings.TrimSpace(appPath) == "" {
+		appPath = d.FindClaudeDesktopApp()
+	}
+	st := d.inspectClaudeDesktopState(appPath, proxyPort, proxyURL)
+	targets := st.MainTreePIDs
+	if len(targets) == 0 {
+		targets = st.MainPIDs
+	}
+	if len(targets) == 0 {
+		return false
+	}
+	exited := d.terminatePIDsAndWait(targets)
+	post := d.inspectClaudeDesktopState(appPath, proxyPort, proxyURL)
+	return exited && !post.MainRunning
+}
+
+func (d *darwinAdapter) claudeDesktopPIDs() []int {
+	var raw string
+	if d.psOutputFn != nil {
+		out, err := d.psOutputFn()
+		if err != nil {
+			return nil
+		}
+		raw = out
+	} else {
+		out, err := exec.Command("/bin/ps", "-ax", "-o", "pid=,command=").Output()
+		if err != nil {
+			return nil
+		}
+		raw = string(out)
+	}
+	return parseDarwinClaudeDesktopPIDs(raw, os.Getpid(), d.pidPattern)
+}
+
+func (d *darwinAdapter) FreezeClaudeDesktop() bool {
+	var pids []int
+	if d.pidPattern != "" {
+		pids = d.claudeDesktopPIDs()
+	} else {
+		st := d.inspectClaudeDesktopState(d.FindClaudeDesktopApp(), 0, "")
+		if st.IsolatedRunning {
+			// Preserve isolated (--user-data-dir) profile instances running on independent relays:
+			// freeze ONLY the main Claude Desktop process tree.
+			pids = st.MainTreePIDs
+			if len(pids) == 0 {
+				pids = st.MainPIDs
+			}
+		} else {
+			pids = d.claudeDesktopPIDs()
+		}
+	}
 	if len(pids) == 0 {
 		return false
 	}
@@ -435,6 +593,10 @@ func (d *darwinAdapter) IDEWrapperPath() string {
 	return filepath.Join(core.BinDir(), "claude-ide-wrapper")
 }
 
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 	binDir := core.BinDir()
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -453,13 +615,13 @@ func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 	}
 
 	shimPath := filepath.Join(binDir, "claude")
-	shimScript := fmt.Sprintf("#!/bin/zsh\nexec %q __shim \"$@\"\n", coreBin)
+	shimScript := fmt.Sprintf("#!/bin/zsh\nexec %s __shim \"$@\"\n", shellSingleQuote(coreBin))
 	if err := os.WriteFile(shimPath, []byte(shimScript), 0o755); err != nil {
 		return err
 	}
 
 	ideWrapper := d.IDEWrapperPath()
-	wrapScript := fmt.Sprintf("#!/bin/zsh\nexec %q __wrap \"$@\"\n", coreBin)
+	wrapScript := fmt.Sprintf("#!/bin/zsh\nexec %s __wrap \"$@\"\n", shellSingleQuote(coreBin))
 	if err := os.WriteFile(ideWrapper, []byte(wrapScript), 0o755); err != nil {
 		return err
 	}
@@ -495,6 +657,45 @@ func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 	return nil
 }
 
+// stripFurciRCBlock removes only bounded `# >>> furci >>>` .. `# <<< furci <<<` blocks.
+// If a start marker is unclosed (missing matching end marker), the file is left untouched
+// so UninstallCLIShim can never truncate the rest of a user's shell rc file.
+func stripFurciRCBlock(content string) (string, bool) {
+	const startMarker = "# >>> furci >>>"
+	const endMarker = "# <<< furci <<<"
+	if !strings.Contains(content, startMarker) || !strings.Contains(content, endMarker) {
+		return content, false
+	}
+	lines := strings.Split(content, "\n")
+	kept := make([]string, 0, len(lines))
+	changed := false
+	for i := 0; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == startMarker {
+			endIdx := -1
+			for j := i + 1; j < len(lines); j++ {
+				tj := strings.TrimSpace(lines[j])
+				if tj == endMarker {
+					endIdx = j
+					break
+				}
+				if tj == startMarker {
+					break
+				}
+			}
+			if endIdx >= 0 {
+				changed = true
+				i = endIdx
+				continue
+			}
+		}
+		kept = append(kept, lines[i])
+	}
+	if !changed {
+		return content, false
+	}
+	return strings.Join(kept, "\n"), true
+}
+
 func (d *darwinAdapter) UninstallCLIShim() error {
 	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return nil
@@ -503,8 +704,6 @@ func (d *darwinAdapter) UninstallCLIShim() error {
 	if err != nil {
 		return nil
 	}
-	const startMarker = "# >>> furci >>>"
-	const endMarker = "# <<< furci <<<"
 
 	for _, rc := range []string{
 		filepath.Join(home, ".zshrc"),
@@ -512,26 +711,12 @@ func (d *darwinAdapter) UninstallCLIShim() error {
 		filepath.Join(home, ".bash_profile"),
 	} {
 		data, err := os.ReadFile(rc)
-		if err != nil || !strings.Contains(string(data), startMarker) {
+		if err != nil {
 			continue
 		}
-		var kept []string
-		skip := false
-		for _, line := range strings.Split(string(data), "\n") {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == startMarker {
-				skip = true
-				continue
-			}
-			if trimmed == endMarker {
-				skip = false
-				continue
-			}
-			if !skip {
-				kept = append(kept, line)
-			}
+		if updated, changed := stripFurciRCBlock(string(data)); changed {
+			_ = os.WriteFile(rc, []byte(updated), 0o644)
 		}
-		_ = os.WriteFile(rc, []byte(strings.Join(kept, "\n")), 0o644)
 	}
 	return nil
 }
@@ -542,6 +727,56 @@ func launchAgentPlistPath() string {
 		return ""
 	}
 	return filepath.Join(home, "Library", "LaunchAgents", darwinLaunchAgentLabel+".plist")
+}
+
+func isEphemeralDarwinExePath(exePath string) bool {
+	return strings.Contains(exePath, "/AppTranslocation/") || strings.HasPrefix(exePath, "/Volumes/")
+}
+
+func resolveDarwinAutoStartExe(selfExe, canonicalAppExe string) (string, error) {
+	exe := strings.TrimSpace(selfExe)
+	if exe == "" {
+		return "", fmt.Errorf("无法定位 Furci 可执行文件路径")
+	}
+	if isEphemeralDarwinExePath(exe) {
+		if canonicalAppExe != "" {
+			if info, err := os.Stat(canonicalAppExe); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+				return canonicalAppExe, nil
+			}
+		}
+		return "", fmt.Errorf("当前应用运行于临时只读路径 (%s)，请先将 Furci.app 移入「应用程序」文件夹后再开启开机自启", exe)
+	}
+	return exe, nil
+}
+
+func renderDarwinLaunchAgentPlist(label, exePath string) (string, error) {
+	var escLabel, escExe bytes.Buffer
+	if err := xml.EscapeText(&escLabel, []byte(label)); err != nil {
+		return "", err
+	}
+	if err := xml.EscapeText(&escExe, []byte(exePath)); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>%s</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>--tray-only</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>AbandonProcessGroup</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>
+`, escLabel.String(), escExe.String()), nil
 }
 
 func (d *darwinAdapter) SetAutoStart(enable bool, selfExe string) error {
@@ -559,27 +794,17 @@ func (d *darwinAdapter) SetAutoStart(enable bool, selfExe string) error {
 	if selfExe == "" {
 		selfExe, _ = os.Executable()
 	}
+	exePath, err := resolveDarwinAutoStartExe(selfExe, darwinCanonicalAppExe)
+	if err != nil {
+		return err
+	}
+	plist, err := renderDarwinLaunchAgentPlist(darwinLaunchAgentLabel, exePath)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 		return err
 	}
-	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>%s</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>%s</string>
-    <string>--tray-only</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>ProcessType</key>
-  <string>Interactive</string>
-</dict>
-</plist>
-`, darwinLaunchAgentLabel, selfExe)
 	return os.WriteFile(plistPath, []byte(plist), 0o644)
 }
 
@@ -599,6 +824,35 @@ func (d *darwinAdapter) ExecProtectedClaudeCLI(realClaude string, args []string,
 	return d.ExecProtectedClaudeCLIWithProto(realClaude, args, proxyPort, resolveLoopbackCLIProto(proxyPort), effectiveTZ, localeAlign, keepAliveProcess)
 }
 
+func isStdinTTY() bool {
+	_, err := unix.IoctlGetTermios(int(os.Stdin.Fd()), unix.TIOCGETA)
+	return err == nil
+}
+
+func shouldForwardDarwinChildSignal(sig os.Signal, stdinIsTTY bool) bool {
+	// Only suppress forwarding SIGINT when stdin is a real TTY, where the kernel TTY
+	// driver already delivers SIGINT to the entire foreground process group.
+	// In non-TTY / IDE piped stdio mode, forward SIGINT explicitly to the child.
+	if sig == syscall.SIGINT && stdinIsTTY {
+		return false
+	}
+	return true
+}
+
+func darwinWaitExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal())
+		}
+		return exitErr.ExitCode()
+	}
+	return 1
+}
+
 func (d *darwinAdapter) ExecProtectedClaudeCLIWithProto(realClaude string, args []string, proxyPort int, proto core.ProxyProtocol, effectiveTZ string, localeAlign bool, keepAliveProcess bool) int {
 	env := buildProtectedEnvWithProto(proxyPort, proto, effectiveTZ, localeAlign)
 	if !keepAliveProcess {
@@ -609,6 +863,11 @@ func (d *darwinAdapter) ExecProtectedClaudeCLIWithProto(realClaude string, args 
 		}
 		return 0
 	}
+
+	// Register signal handling BEFORE cmd.Start() so early SIGINT/SIGTERM cannot race.
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGWINCH)
+	defer signal.Stop(sigCh)
 
 	cmdArgs := append([]string{"-p", darwinSeatbeltProfile, realClaude}, args...)
 	cmd := exec.Command("/usr/bin/sandbox-exec", cmdArgs...)
@@ -621,13 +880,18 @@ func (d *darwinAdapter) ExecProtectedClaudeCLIWithProto(realClaude string, args 
 		return 1
 	}
 
-	sigCh := make(chan os.Signal, 4)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGWINCH)
+	stdinTTY := isStdinTTY()
 	done := make(chan struct{})
+	var sigWG sync.WaitGroup
+	sigWG.Add(1)
 	go func() {
+		defer sigWG.Done()
 		for {
 			select {
 			case sig := <-sigCh:
+				if !shouldForwardDarwinChildSignal(sig, stdinTTY) {
+					continue
+				}
 				if cmd.Process != nil {
 					_ = cmd.Process.Signal(sig)
 				}
@@ -640,13 +904,8 @@ func (d *darwinAdapter) ExecProtectedClaudeCLIWithProto(realClaude string, args 
 	err := cmd.Wait()
 	signal.Stop(sigCh)
 	close(done)
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return exitErr.ExitCode()
-		}
-		return 1
-	}
-	return 0
+	sigWG.Wait()
+	return darwinWaitExitCode(err)
 }
 
 func execPassthrough(realClaude string, args []string) int {
@@ -681,7 +940,7 @@ func (d *darwinAdapter) inspectClaudeDesktopState(appPath string, proxyPort int,
 		}
 		raw = out
 	} else {
-		out, err := exec.Command("/bin/ps", "-ax", "-o", "pid=,command=").Output()
+		out, err := exec.Command("/bin/ps", "-ax", "-o", "pid=,ppid=,command=").Output()
 		if err != nil {
 			return ClaudeDesktopRunState{}
 		}
@@ -694,37 +953,65 @@ func (d *darwinAdapter) InspectClaudeDesktop(appPath string, proxyPort int, prox
 	return d.inspectClaudeDesktopState(appPath, proxyPort, proxyURL)
 }
 
-func (d *darwinAdapter) terminatePIDsAndWait(pids []int) {
+func (d *darwinAdapter) terminatePIDsAndWait(pids []int) bool {
 	if len(pids) == 0 {
-		return
+		return true
 	}
 	if d.killPIDsFn != nil {
 		d.killPIDsFn(pids)
 		d.mu.Lock()
 		d.unprotFor = ""
 		d.mu.Unlock()
-		return
+		return true
 	}
-	for _, pid := range pids {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
-	}
-	deadline := time.Now().Add(1500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		alive := false
-		for _, pid := range pids {
-			if syscall.Kill(pid, 0) == nil {
-				alive = true
-				break
+	selfPID := os.Getpid()
+	alivePIDs := func(targets []int) []int {
+		var alive []int
+		for _, pid := range targets {
+			if pid <= 1 || pid == selfPID {
+				continue
+			}
+			err := syscall.Kill(pid, 0)
+			if err == nil || errors.Is(err, syscall.EPERM) {
+				alive = append(alive, pid)
 			}
 		}
-		if !alive {
+		return alive
+	}
+	remaining := make([]int, 0, len(pids))
+	for _, pid := range pids {
+		if pid > 1 && pid != selfPID {
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+			remaining = append(remaining, pid)
+		}
+	}
+	termDeadline := time.Now().Add(2500 * time.Millisecond)
+	for len(remaining) > 0 && time.Now().Before(termDeadline) {
+		remaining = alivePIDs(remaining)
+		if len(remaining) == 0 {
 			break
 		}
 		time.Sleep(60 * time.Millisecond)
 	}
+	remaining = alivePIDs(remaining)
+	if len(remaining) > 0 {
+		for _, pid := range remaining {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+		killDeadline := time.Now().Add(1000 * time.Millisecond)
+		for len(remaining) > 0 && time.Now().Before(killDeadline) {
+			remaining = alivePIDs(remaining)
+			if len(remaining) == 0 {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		remaining = alivePIDs(remaining)
+	}
 	d.mu.Lock()
 	d.unprotFor = ""
 	d.mu.Unlock()
+	return len(remaining) == 0
 }
 
 func (d *darwinAdapter) runOpen(args []string) ([]byte, error) {
@@ -760,8 +1047,15 @@ func (d *darwinAdapter) launchClaudeDesktop(appPath string, proxyPort int, proxy
 	}
 
 	if state.MainRunning && (!state.SameProxy || forceRestart) {
-		d.terminatePIDsAndWait(state.MainPIDs)
+		targets := state.MainTreePIDs
+		if len(targets) == 0 {
+			targets = state.MainPIDs
+		}
+		d.terminatePIDsAndWait(targets)
 		state = d.inspectClaudeDesktopState(appPath, proxyPort, proxyURL)
+		if state.MainRunning {
+			return fmt.Errorf("无法关闭旧版或未受保护的 Claude 桌面客户端进程，已取消启动以防真实 IP 暴露")
+		}
 	}
 
 	openArgs := darwinOpenClaudeArgs(appPath, proxyURL, "", effectiveTZ, localeAlign, state.IsolatedRunning)
@@ -772,24 +1066,22 @@ func (d *darwinAdapter) launchClaudeDesktop(appPath string, proxyPort int, proxy
 		return fmt.Errorf("启动 Claude 失败: %w", err)
 	}
 
-	isRunning := d.IsClaudeDesktopRunning
+	isRunning := func() bool {
+		return d.inspectClaudeDesktopState(appPath, proxyPort, proxyURL).MainRunning
+	}
 	if d.runningCheckFn != nil {
 		isRunning = d.runningCheckFn
-	} else if filepath.Base(filepath.Clean(appPath)) != "Claude.app" {
-		isRunning = func() bool {
-			return d.inspectClaudeDesktopState(appPath, proxyPort, proxyURL).MainRunning
-		}
 	}
 
 	waitBudget := d.launchWaitBudget
 	if waitBudget <= 0 {
-		waitBudget = 1200 * time.Millisecond
+		waitBudget = 2500 * time.Millisecond
 	}
-	pollStep := 40 * time.Millisecond
+	pollStep := 80 * time.Millisecond
 	settleTarget := 200 * time.Millisecond
-	if waitBudget < 200*time.Millisecond {
+	if waitBudget < 300*time.Millisecond {
 		pollStep = max(waitBudget/10, 5*time.Millisecond)
-		settleTarget = waitBudget / 3
+		settleTarget = max(waitBudget/3, 15*time.Millisecond)
 	}
 
 	deadline := time.Now().Add(waitBudget)
@@ -801,19 +1093,13 @@ func (d *darwinAdapter) launchClaudeDesktop(appPath string, proxyPort int, proxy
 		}
 		time.Sleep(pollStep)
 	}
-	if !started {
+	if !started && !isRunning() {
 		return fmt.Errorf("Claude 桌面客户端未能启动，请检查系统安全设置或客户端是否完整")
 	}
 
-	if rem := time.Until(deadline); rem > 0 {
-		settle := settleTarget
-		if rem < settle {
-			settle = rem
-		}
-		time.Sleep(settle)
-		if !isRunning() {
-			return fmt.Errorf("Claude 桌面客户端启动后立即退出，请检查客户端版本或系统安全设置")
-		}
+	time.Sleep(settleTarget)
+	if !isRunning() {
+		return fmt.Errorf("Claude 桌面客户端启动后立即退出，请检查客户端版本或系统安全设置")
 	}
 	return nil
 }
@@ -826,6 +1112,7 @@ func (d *darwinAdapter) WatchNetworkChanges(ctx context.Context, ch chan<- struc
 		}
 	}
 	go watchFileStamp(ctx, systemProxyPrefs, 2*time.Second, sig)
+	go d.watchDynamicStoreProxies(ctx, sig)
 	d.watchRoutes(ctx, sig)
 }
 
@@ -853,34 +1140,180 @@ func watchFileStamp(ctx context.Context, path string, every time.Duration, signa
 	}
 }
 
-func (d *darwinAdapter) watchRoutes(ctx context.Context, signalFn func()) {
+// watchDynamicStoreProxies listens for macOS SCDynamicStore State:/Network/Global/Proxies
+// notifications via interactive `scutil` (`n.watch`, zero polling) so NetworkExtension VPN/proxy
+// toggles (e.g. Shadowrocket/Surge NEProxySettings) wake the watchdog immediately without
+// waiting for preferences.plist writes. Falls back to 3s `scutil --proxy` diff if scutil exits.
+func (d *darwinAdapter) watchDynamicStoreProxies(ctx context.Context, signalFn func()) {
+	fastFails := 0
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		cmd := exec.CommandContext(ctx, "/sbin/route", "-n", "monitor")
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
+		startedAt := time.Now()
+		ok := d.runScutilProxyWatch(ctx, signalFn)
+		if ctx.Err() != nil {
 			return
 		}
-		if err := cmd.Start(); err != nil {
-			return
-		}
-		scanner := bufio.NewScanner(stdout)
-		var block []string
-		flush := func() {
-			if len(block) == 0 {
+		if !ok || time.Since(startedAt) < 2*time.Second {
+			fastFails++
+			if fastFails >= 2 {
+				d.watchScutilProxyPoll(ctx, darwinScutilPollBackoff, signalFn)
 				return
 			}
-			event := strings.Join(block, "\n")
-			block = block[:0]
-			if isRelevantDarwinRouteEvent(event) {
+		} else {
+			fastFails = 0
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (d *darwinAdapter) runScutilProxyWatch(ctx context.Context, signalFn func()) bool {
+	cmd := exec.CommandContext(ctx, "/usr/sbin/scutil")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return false
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return false
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return false
+	}
+	// Write watch commands BEFORE spawning the ctx.Done() closer goroutine so stdin
+	// is never written and closed concurrently.
+	if _, err := io.WriteString(stdin, "n.add State:/Network/Global/Proxies\nn.watch\n"); err != nil {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+		return false
+	}
+	done := make(chan struct{})
+	closerDone := make(chan struct{})
+	go func() {
+		defer close(closerDone)
+		select {
+		case <-ctx.Done():
+		case <-done:
+		}
+		_ = stdin.Close()
+	}()
+	scanner := bufio.NewScanner(stdout)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.Contains(line, "changedKey") || strings.Contains(line, "State:/Network/Global/Proxies") {
+			d.invalidateTunCache()
+			signalFn()
+		}
+	}
+	close(done)
+	<-closerDone
+	_ = cmd.Wait()
+	return true
+}
+
+func (d *darwinAdapter) watchScutilProxyPoll(ctx context.Context, every time.Duration, signalFn func()) {
+	snapshot := func() string {
+		out, err := exec.CommandContext(ctx, "/usr/sbin/scutil", "--proxy").Output()
+		if err != nil {
+			return ""
+		}
+		return string(out)
+	}
+	last := snapshot()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if cur := snapshot(); cur != "" && cur != last {
+				last = cur
 				d.invalidateTunCache()
 				signalFn()
 			}
 		}
+	}
+}
+
+// consumeDarwinRouteStream frames macOS `/sbin/route -n monitor` message blocks without
+// off-by-one stalls: blocks flush immediately once `sockaddrs:` (and its immediate address
+// payload line, when `<...>` is non-empty) arrives, or after flushDelay for messages without
+// `sockaddrs:` (e.g. RTM_IFINFO).
+func consumeDarwinRouteStream(ctx context.Context, r io.Reader, flushDelay time.Duration, onRelevant func(event string)) {
+	if flushDelay <= 0 {
+		flushDelay = darwinRouteFlushDelay
+	}
+	lineCh := make(chan string, 64)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		defer close(lineCh)
+		scanner := bufio.NewScanner(r)
 		for scanner.Scan() {
-			line := scanner.Text()
+			select {
+			case lineCh <- scanner.Text():
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	var block []string
+	expectSockaddrValues := false
+	timer := time.NewTimer(flushDelay)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
+	stopTimer := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
+	armTimer := func() {
+		stopTimer()
+		timer.Reset(flushDelay)
+	}
+	flush := func() {
+		stopTimer()
+		expectSockaddrValues = false
+		if len(block) == 0 {
+			return
+		}
+		event := strings.Join(block, "\n")
+		block = block[:0]
+		if isRelevantDarwinRouteEvent(event) && onRelevant != nil {
+			onRelevant(event)
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			flush()
+		case line, ok := <-lineCh:
+			if !ok {
+				flush()
+				<-readerDone
+				return
+			}
 			trimmed := strings.TrimSpace(line)
 			if trimmed == "" {
 				flush()
@@ -890,9 +1323,67 @@ func (d *darwinAdapter) watchRoutes(ctx context.Context, signalFn func()) {
 				flush()
 			}
 			block = append(block, line)
+			if expectSockaddrValues {
+				flush()
+				continue
+			}
+			if strings.HasPrefix(trimmed, "sockaddrs:") {
+				if !strings.Contains(trimmed, "<") || strings.Contains(trimmed, "<>") {
+					flush()
+				} else {
+					expectSockaddrValues = true
+					armTimer()
+				}
+				continue
+			}
+			armTimer()
 		}
-		flush()
+	}
+}
+
+func (d *darwinAdapter) watchRoutes(ctx context.Context, signalFn func()) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			return
+		}
+		cmd := exec.CommandContext(ctx, "/sbin/route", "-n", "monitor")
+		cmd.Stdout = pw
+		if err := cmd.Start(); err != nil {
+			_ = pw.Close()
+			_ = pr.Close()
+			return
+		}
+		// Close parent's write end immediately so EOF propagates to pr when child exits.
+		_ = pw.Close()
+
+		// Run the stream consumer on an explicit os.Pipe read end; wait for child exit
+		// first, then close pr and join scanDone so there is no StdoutPipe Read/Wait race
+		// and no leaked scanner goroutine.
+		scanDone := make(chan struct{})
+		go func() {
+			defer close(scanDone)
+			consumeDarwinRouteStream(context.Background(), pr, darwinRouteFlushDelay, func(_ string) {
+				if ctx.Err() != nil {
+					return
+				}
+				d.invalidateTunCache()
+				signalFn()
+			})
+		}()
+
 		_ = cmd.Wait()
+		select {
+		case <-scanDone:
+		case <-time.After(150 * time.Millisecond):
+			_ = pr.Close()
+			<-scanDone
+		}
+		_ = pr.Close()
+
 		select {
 		case <-ctx.Done():
 			return

@@ -4,6 +4,8 @@ package platform
 
 import (
 	"context"
+	"debug/pe"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -24,15 +27,20 @@ import (
 )
 
 const (
-	winAutoStartValueName = "Furci"
-	winTunCacheTTL        = 2 * time.Second
+	winAutoStartValueName    = "Furci"
+	winStartupApprovedRunKey = `Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`
+	winTunCacheTTL           = 2 * time.Second
+	winPowerShellTimeout     = 4 * time.Second
+	winClaudeCIMQuery        = `Get-CimInstance Win32_Process -Filter "Name='Claude.exe'" | ForEach-Object { "$($_.ProcessId)` + "`t" + `$($_.ParentProcessId)` + "`t" + `$($_.CommandLine)" }`
 )
 
 type windowsAdapter struct {
-	mu          sync.Mutex
-	wfpEngine   uintptr
-	protectedAt time.Time
-	lastPort    int
+	mu            sync.Mutex
+	wfpEngine     uintptr
+	wfpPathsSig   string
+	wfpRescanStop chan struct{}
+	protectedAt   time.Time
+	lastPort      int
 
 	// The verdict of IsClaudeDesktopUnprotected for the Claude.exe
 	// processes it last saw: reading their command lines starts PowerShell,
@@ -43,6 +51,7 @@ type windowsAdapter struct {
 
 	// The elevated helper holding the WFP filters for an unelevated guard
 	// (elevate_windows.go), and the event that tells it to stop.
+	elevateMu  sync.Mutex
 	helper     windows.Handle
 	helperStop windows.Handle
 
@@ -229,40 +238,153 @@ func looksLikeTun(name, desc string) bool {
 
 func (w *windowsAdapter) FindRealClaudeCLI(shimDir string) string {
 	shimClean := strings.ToLower(filepath.Clean(shimDir))
+	shimEval := ""
+	if resolved, err := filepath.EvalSymlinks(shimDir); err == nil && resolved != "" {
+		shimEval = strings.ToLower(filepath.Clean(resolved))
+	}
 	home, _ := os.UserHomeDir()
 	appData := os.Getenv("APPDATA")
 	localAppData := os.Getenv("LOCALAPPDATA")
 
+	// Collect FileInfo handles for our own shims and running executable so 8.3 short
+	// paths, NTFS junctions, symlinks, or hardlinks can never cause a recursive fork bomb.
+	var selfInfos []os.FileInfo
+	for _, selfPath := range []string{
+		filepath.Join(shimDir, "claude.exe"),
+		filepath.Join(core.BinDir(), "claude.exe"),
+		filepath.Join(core.BinDir(), "furci.exe"),
+	} {
+		if fi, err := os.Stat(selfPath); err == nil && !fi.IsDir() {
+			selfInfos = append(selfInfos, fi)
+		}
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		if fi, err := os.Stat(exe); err == nil && !fi.IsDir() {
+			selfInfos = append(selfInfos, fi)
+		}
+	}
+
 	var candidates []string
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if dir == "" || strings.ToLower(filepath.Clean(dir)) == shimClean {
+		if dir == "" {
 			continue
+		}
+		cleanDir := strings.ToLower(filepath.Clean(dir))
+		if cleanDir == shimClean || (shimEval != "" && cleanDir == shimEval) {
+			continue
+		}
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil && resolved != "" {
+			evalDir := strings.ToLower(filepath.Clean(resolved))
+			if evalDir == shimClean || (shimEval != "" && evalDir == shimEval) {
+				continue
+			}
 		}
 		candidates = append(candidates,
 			filepath.Join(dir, "claude.exe"),
 			filepath.Join(dir, "claude.cmd"),
 		)
 	}
-	candidates = append(candidates,
-		filepath.Join(home, ".local", "bin", "claude.exe"),
-		filepath.Join(localAppData, "Programs", "claude", "claude.exe"),
-		filepath.Join(appData, "npm", "claude.cmd"),
-	)
+	if home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".local", "bin", "claude.exe"),
+			filepath.Join(home, ".claude", "local", "claude.exe"),
+		)
+	}
+	if localAppData != "" {
+		candidates = append(candidates,
+			filepath.Join(localAppData, "Programs", "claude", "claude.exe"),
+		)
+	}
+	if appData != "" {
+		candidates = append(candidates,
+			filepath.Join(appData, "npm", "claude.cmd"),
+		)
+	}
+	if localAppData != "" {
+		candidates = append(candidates,
+			filepath.Join(localAppData, "pnpm", "claude.cmd"),
+		)
+	}
+	if home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".bun", "bin", "claude.exe"),
+			filepath.Join(home, "scoop", "shims", "claude.exe"),
+		)
+	}
 
 	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			return c
+		st, err := os.Stat(c)
+		if err != nil || st.IsDir() {
+			continue
 		}
+		isSelf := false
+		for _, sf := range selfInfos {
+			if os.SameFile(st, sf) {
+				isSelf = true
+				break
+			}
+		}
+		if isSelf {
+			continue
+		}
+		return c
 	}
 	return ""
 }
 
+func discoverMSIXClaudeDesktopExePaths() []string {
+	k, err := registry.OpenKey(
+		registry.CURRENT_USER,
+		`Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages`,
+		registry.ENUMERATE_SUB_KEYS,
+	)
+	if err != nil {
+		return nil
+	}
+	defer k.Close()
+
+	names, err := k.ReadSubKeyNames(-1)
+	if err != nil || len(names) == 0 {
+		return nil
+	}
+	var out []string
+	for _, name := range names {
+		if !strings.HasPrefix(strings.ToLower(name), "claude_") {
+			continue
+		}
+		sk, err := registry.OpenKey(k, name, registry.QUERY_VALUE)
+		if err != nil {
+			continue
+		}
+		root, _, err := sk.GetStringValue("PackageRootFolder")
+		_ = sk.Close()
+		root = strings.TrimSpace(root)
+		if err != nil || root == "" {
+			continue
+		}
+		out = append(out,
+			filepath.Join(root, "app", "Claude.exe"),
+			filepath.Join(root, "Claude.exe"),
+		)
+	}
+	return out
+}
+
 func (w *windowsAdapter) discoverClaudeDesktopExePaths() []string {
-	return collectAnthropicClaudeDesktopCandidates(
+	return collectAnthropicClaudeDesktopCandidatesWithMSIX(
 		os.Getenv("LOCALAPPDATA"),
 		os.Getenv("ProgramFiles"),
 		w.findRunningClaudeDesktopExePaths(),
+		discoverMSIXClaudeDesktopExePaths(),
 	)
+}
+
+func runHiddenPowerShell(timeout time.Duration, script string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd.Output()
 }
 
 func (w *windowsAdapter) FindClaudeDesktopApp() string {
@@ -296,22 +418,17 @@ func (w *windowsAdapter) IsClaudeDesktopUnprotected() bool {
 		return cached
 	}
 
-	out, err := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-		`Get-CimInstance Win32_Process -Filter "Name='Claude.exe'" | Select-Object -ExpandProperty CommandLine`).Output()
+	verifiedSet := make(map[int]bool, len(pids))
+	for _, pid := range pids {
+		verifiedSet[int(pid)] = true
+	}
+
+	out, err := runHiddenPowerShell(winPowerShellTimeout, winClaudeCIMQuery)
 	if err != nil {
 		return protAt.IsZero() // not cached: it follows protectedAt
 	}
-	unprotected := false
-	for _, line := range strings.Split(string(out), "\n") {
-		cmdLine := strings.TrimSpace(line)
-		if cmdLine == "" || strings.Contains(cmdLine, "--type=") || strings.Contains(cmdLine, "crashpad") {
-			continue
-		}
-		if !strings.Contains(cmdLine, "--proxy-server=") {
-			unprotected = true
-			break
-		}
-	}
+	st := parseWindowsClaudeRunState(string(out), os.Getpid(), verifiedSet, 0, "")
+	unprotected := st.Unprotected
 	w.mu.Lock()
 	w.unprotFor, w.unprotIs = key, unprotected
 	w.mu.Unlock()
@@ -327,13 +444,39 @@ func (w *windowsAdapter) TerminateClaudeDesktop() bool {
 	for _, pid := range pids {
 		intPIDs = append(intPIDs, int(pid))
 	}
-	w.terminatePIDsAndWait(intPIDs)
-	return true
+	return w.terminatePIDsAndWait(intPIDs)
 }
 
-func (w *windowsAdapter) terminatePIDsAndWait(pids []int) {
+// TerminateMainClaudeDesktop stops only the main Claude Desktop process tree,
+// preserving any running isolated (--user-data-dir) profile instances, and returns
+// true only when all targeted main processes have actually exited.
+func (w *windowsAdapter) TerminateMainClaudeDesktop(appPath string, proxyPort int, proxyURL string) bool {
+	state := w.InspectClaudeDesktop(appPath, proxyPort, proxyURL)
+	if !state.MainRunning {
+		return false
+	}
+	var targetPIDs []int
+	if !state.IsolatedRunning {
+		for _, pid := range w.findClaudeDesktopPIDs() {
+			targetPIDs = append(targetPIDs, int(pid))
+		}
+	} else {
+		targetPIDs = state.MainTreePIDs
+		if len(targetPIDs) == 0 {
+			targetPIDs = state.MainPIDs
+		}
+	}
+	if len(targetPIDs) == 0 {
+		return false
+	}
+	exited := w.terminatePIDsAndWait(targetPIDs)
+	post := w.InspectClaudeDesktop(appPath, proxyPort, proxyURL)
+	return exited && !post.MainRunning
+}
+
+func (w *windowsAdapter) terminatePIDsAndWait(pids []int) bool {
 	if len(pids) == 0 {
-		return
+		return true
 	}
 	targets := make(map[uint32]bool, len(pids))
 	for _, pid := range pids {
@@ -348,16 +491,17 @@ func (w *windowsAdapter) terminatePIDsAndWait(pids []int) {
 			_ = windows.CloseHandle(h)
 		}
 	}
+	alive := false
 	deadline := time.Now().Add(1500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		alive := false
+	for {
+		alive = false
 		for _, cur := range w.findClaudeDesktopPIDs() {
 			if targets[cur] {
 				alive = true
 				break
 			}
 		}
-		if !alive {
+		if !alive || !time.Now().Before(deadline) {
 			break
 		}
 		time.Sleep(60 * time.Millisecond)
@@ -365,6 +509,7 @@ func (w *windowsAdapter) terminatePIDsAndWait(pids []int) {
 	w.mu.Lock()
 	w.unprotFor = ""
 	w.mu.Unlock()
+	return !alive
 }
 
 func (w *windowsAdapter) InspectClaudeDesktop(_ string, proxyPort int, proxyURL string) ClaudeDesktopRunState {
@@ -377,8 +522,7 @@ func (w *windowsAdapter) InspectClaudeDesktop(_ string, proxyPort int, proxyURL 
 		verifiedSet[int(pid)] = true
 	}
 
-	psCmd := "Get-CimInstance Win32_Process -Filter \"Name='Claude.exe'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }"
-	out, err := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psCmd).Output()
+	out, err := runHiddenPowerShell(winPowerShellTimeout, winClaudeCIMQuery)
 	if err == nil && strings.TrimSpace(string(out)) != "" {
 		st := parseWindowsClaudeRunState(string(out), os.Getpid(), verifiedSet, proxyPort, proxyURL)
 		if st.MainRunning || st.IsolatedRunning {
@@ -497,23 +641,44 @@ func isAnthropicDesktopProcess(pid uint32) bool {
 }
 
 var (
-	modNtdll             = windows.NewLazySystemDLL("ntdll.dll")
-	procNtSuspendProcess = modNtdll.NewProc("NtSuspendProcess")
-	procNtResumeProcess  = modNtdll.NewProc("NtResumeProcess")
-	modUser32            = windows.NewLazySystemDLL("user32.dll")
-	procSendMessageTO    = modUser32.NewProc("SendMessageTimeoutW")
-	modFwpuclnt          = windows.NewLazySystemDLL("fwpuclnt.dll")
-	procFwpmEngineOpen0  = modFwpuclnt.NewProc("FwpmEngineOpen0")
-	procFwpmEngineClose0 = modFwpuclnt.NewProc("FwpmEngineClose0")
-	procFwpmFilterAdd0   = modFwpuclnt.NewProc("FwpmFilterAdd0")
-	procFwpmGetAppId0    = modFwpuclnt.NewProc("FwpmGetAppIdFromFileName0")
-	procFwpmFreeMemory0  = modFwpuclnt.NewProc("FwpmFreeMemory0")
+	modNtdll                     = windows.NewLazySystemDLL("ntdll.dll")
+	procNtSuspendProcess         = modNtdll.NewProc("NtSuspendProcess")
+	procNtResumeProcess          = modNtdll.NewProc("NtResumeProcess")
+	modUser32                    = windows.NewLazySystemDLL("user32.dll")
+	procSendMessageTO            = modUser32.NewProc("SendMessageTimeoutW")
+	procEnumWindows              = modUser32.NewProc("EnumWindows")
+	procGetWindowThreadProcessId = modUser32.NewProc("GetWindowThreadProcessId")
+	procIsWindowVisible          = modUser32.NewProc("IsWindowVisible")
+	procIsIconic                 = modUser32.NewProc("IsIconic")
+	procShowWindow               = modUser32.NewProc("ShowWindow")
+	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
+	modFwpuclnt                  = windows.NewLazySystemDLL("fwpuclnt.dll")
+	procFwpmEngineOpen0          = modFwpuclnt.NewProc("FwpmEngineOpen0")
+	procFwpmEngineClose0         = modFwpuclnt.NewProc("FwpmEngineClose0")
+	procFwpmSubLayerAdd0         = modFwpuclnt.NewProc("FwpmSubLayerAdd0")
+	procFwpmFilterAdd0           = modFwpuclnt.NewProc("FwpmFilterAdd0")
+	procFwpmGetAppId0            = modFwpuclnt.NewProc("FwpmGetAppIdFromFileName0")
+	procFwpmFreeMemory0          = modFwpuclnt.NewProc("FwpmFreeMemory0")
 )
 
 const processSuspendResume = 0x0800
 
 func (w *windowsAdapter) FreezeClaudeDesktop() bool {
-	pids := w.findClaudeDesktopPIDs()
+	state := w.InspectClaudeDesktop("", 0, "")
+	var pids []uint32
+	if state.IsolatedRunning {
+		targets := state.MainTreePIDs
+		if len(targets) == 0 {
+			targets = state.MainPIDs
+		}
+		for _, pid := range targets {
+			if pid > 1 {
+				pids = append(pids, uint32(pid))
+			}
+		}
+	} else {
+		pids = w.findClaudeDesktopPIDs()
+	}
 	if len(pids) == 0 {
 		return false
 	}
@@ -609,6 +774,15 @@ type fwpmAction0 struct {
 	filterType windows.GUID
 }
 
+type fwpmSubLayer0 struct {
+	subLayerKey  windows.GUID
+	displayData  fwpmDisplayData0
+	flags        uint32
+	providerKey  *windows.GUID
+	providerData fwpByteBlob
+	weight       uint16
+}
+
 type fwpmFilter0 struct {
 	filterKey           windows.GUID
 	displayData         fwpmDisplayData0
@@ -653,10 +827,15 @@ func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool 
 	merged := append([]string{}, claudePaths...)
 	merged = append(merged, w.discoverClaudePaths()...)
 	exePaths := validWFPExePaths(merged)
+
+	prev, hasPrev := LoadWFPDesiredState()
+	versionChanged := hasPrev && prev.BinaryVersion != "" && prev.BinaryVersion != core.Version
+
 	_ = SaveWFPDesiredState(WFPDesiredState{
 		Enabled:       true,
 		ClaudePaths:   exePaths,
 		UninstallTask: false,
+		BinaryVersion: core.Version,
 	})
 	signalWFPDesiredEvent()
 
@@ -664,6 +843,8 @@ func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool 
 	w.closeWfpLocked()
 	if engine, ok := openDynamicWFP(exePaths); ok {
 		w.wfpEngine = engine
+		w.wfpPathsSig = strings.Join(exePaths, "|")
+		w.startInProcessWFPRescanLocked(exePaths)
 		selfExe := w.selfExe
 		w.mu.Unlock()
 		// When already elevated and AutoStart / KernelAutoTask is enabled, ensure
@@ -684,16 +865,80 @@ func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool 
 	if alive {
 		return true
 	}
+	// If an older __wfp-daemon was running before auto-update, wait until it actually
+	// closes its kernel handles and exits (not merely resets WFPActiveEventName), then
+	// retry Task Scheduler startup so IgnoreNew never drops the restart.
+	if versionChanged {
+		if w.IsKernelAutoTaskInstalled() {
+			return restartWFPDaemonWithRetry()
+		}
+		waitForWFPDaemonExited(1000 * time.Millisecond)
+		return false
+	}
 	// Unelevated, check whether the logon __wfp-daemon picked up wfp_desired.json
 	// and holds the dynamic WFP filters on our behalf.
-	return waitForWFPDaemonActive(250 * time.Millisecond)
+	if waitForWFPDaemonActive(250 * time.Millisecond) {
+		return true
+	}
+	if w.IsKernelAutoTaskInstalled() {
+		return restartWFPDaemonWithRetry()
+	}
+	return false
 }
 
-// openDynamicWFP opens a dynamic WFP session and adds the anti-leak filters
-// for each Claude executable; they last as long as the returned engine
-// handle, which needs administrator rights to open.
+func (w *windowsAdapter) startInProcessWFPRescanLocked(basePaths []string) {
+	stopCh := make(chan struct{})
+	w.wfpRescanStop = stopCh
+	seed := append([]string(nil), basePaths...)
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				candidates := append(append([]string(nil), seed...), w.discoverClaudePaths()...)
+				exePaths := validWFPExePaths(candidates)
+				if len(exePaths) == 0 {
+					continue
+				}
+				sig := strings.Join(exePaths, "|")
+				w.mu.Lock()
+				if w.wfpRescanStop != stopCh || w.wfpEngine == 0 {
+					w.mu.Unlock()
+					return
+				}
+				if sig == w.wfpPathsSig {
+					w.mu.Unlock()
+					continue
+				}
+				prevEngine := w.wfpEngine
+				w.wfpEngine = 0
+				procFwpmEngineClose0.Call(prevEngine)
+				if eng, ok := openDynamicWFP(exePaths); ok {
+					w.wfpEngine = eng
+					w.wfpPathsSig = sig
+				} else if eng, ok := openDynamicWFP(seed); ok {
+					w.wfpEngine = eng
+					w.wfpPathsSig = strings.Join(seed, "|")
+				}
+				w.mu.Unlock()
+			}
+		}
+	}()
+}
+
+// openDynamicWFP opens a dynamic WFP session, registers a fresh per-session dedicated
+// high-priority sublayer (avoiding FWP_E_LIFETIME_MISMATCH across concurrent sessions),
+// and adds the IPv4 + IPv6 anti-leak filters for each Claude executable.
 func openDynamicWFP(claudePaths []string) (uintptr, bool) {
 	if len(claudePaths) == 0 {
+		return 0, false
+	}
+	subLayerKey, err := windows.GenerateGUID()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[furci/wfp] GenerateGUID failed: %v\n", err)
 		return 0, false
 	}
 	namePtr, _ := windows.UTF16PtrFromString("Furci Dynamic Anti-Leak")
@@ -704,7 +949,25 @@ func openDynamicWFP(claudePaths []string) (uintptr, bool) {
 
 	var engine uintptr
 	r1, _, _ := procFwpmEngineOpen0.Call(0, rpcCAuthnWinnt, 0, uintptr(unsafe.Pointer(&sess)), uintptr(unsafe.Pointer(&engine)))
+	runtime.KeepAlive(namePtr)
 	if r1 != 0 || engine == 0 {
+		return 0, false
+	}
+
+	subNamePtr, _ := windows.UTF16PtrFromString("Furci Anti-Leak Sublayer")
+	subDescPtr, _ := windows.UTF16PtrFromString("Dedicated per-session Furci sublayer blocking non-loopback egress")
+	subLayer := fwpmSubLayer0{
+		subLayerKey: subLayerKey,
+		displayData: fwpmDisplayData0{name: subNamePtr, description: subDescPtr},
+		flags:       0,
+		weight:      0xFFFF,
+	}
+	rSub, _, _ := procFwpmSubLayerAdd0.Call(engine, uintptr(unsafe.Pointer(&subLayer)), 0)
+	runtime.KeepAlive(subNamePtr)
+	runtime.KeepAlive(subDescPtr)
+	if rSub != 0 {
+		fmt.Fprintf(os.Stderr, "[furci/wfp] FwpmSubLayerAdd0 failed: 0x%x\n", rSub)
+		procFwpmEngineClose0.Call(engine)
 		return 0, false
 	}
 
@@ -713,7 +976,7 @@ func openDynamicWFP(claudePaths []string) (uintptr, bool) {
 		if strings.HasSuffix(strings.ToLower(p), ".cmd") {
 			continue
 		}
-		if addDynamicAppFilters(engine, p) {
+		if addDynamicAppFilters(engine, subLayerKey, p) {
 			addedAny = true
 		}
 	}
@@ -724,7 +987,7 @@ func openDynamicWFP(claudePaths []string) (uintptr, bool) {
 	return engine, true
 }
 
-func addDynamicAppFilters(engine uintptr, exePath string) bool {
+func addDynamicAppFilters(engine uintptr, subLayerKey windows.GUID, exePath string) bool {
 	pathPtr, err := windows.UTF16PtrFromString(exePath)
 	if err != nil {
 		return false
@@ -769,6 +1032,7 @@ func addDynamicAppFilters(engine uintptr, exePath string) bool {
 	v4Permit := fwpmFilter0{
 		displayData:         fwpmDisplayData0{name: ruleName, description: ruleName},
 		layerKey:            guidLayerALEConnectV4,
+		subLayerKey:         subLayerKey,
 		weight:              fwpValue0{valType: fwpDataUint8, value: wfpWeightLoopbackPermit},
 		numFilterConditions: 2,
 		filterCondition:     &v4PermitConds[0],
@@ -779,6 +1043,7 @@ func addDynamicAppFilters(engine uintptr, exePath string) bool {
 		v4Block := fwpmFilter0{
 			displayData:         fwpmDisplayData0{name: ruleName, description: ruleName},
 			layerKey:            guidLayerALEConnectV4,
+			subLayerKey:         subLayerKey,
 			weight:              fwpValue0{valType: fwpDataUint8, value: wfpWeightCatchAllBlock},
 			numFilterConditions: 1,
 			filterCondition:     &condApp,
@@ -806,34 +1071,47 @@ func addDynamicAppFilters(engine uintptr, exePath string) bool {
 	v6Permit := fwpmFilter0{
 		displayData:         fwpmDisplayData0{name: ruleName, description: ruleName},
 		layerKey:            guidLayerALEConnectV6,
+		subLayerKey:         subLayerKey,
 		weight:              fwpValue0{valType: fwpDataUint8, value: wfpWeightLoopbackPermit},
 		numFilterConditions: 2,
 		filterCondition:     &v6PermitConds[0],
 		action:              fwpmAction0{actionType: fwpActionPermit},
 	}
+	v6OK := false
 	if addFilter("v6-loopback-permit", &v6Permit) {
 		v6Block := fwpmFilter0{
 			displayData:         fwpmDisplayData0{name: ruleName, description: ruleName},
 			layerKey:            guidLayerALEConnectV6,
+			subLayerKey:         subLayerKey,
 			weight:              fwpValue0{valType: fwpDataUint8, value: wfpWeightCatchAllBlock},
 			numFilterConditions: 1,
 			filterCondition:     &condApp,
 			action:              fwpmAction0{actionType: fwpActionBlock},
 		}
-		_ = addFilter("v6-catchall-block", &v6Block)
+		v6OK = addFilter("v6-catchall-block", &v6Block)
 	}
 	runtime.KeepAlive(&v6Loopback)
 	runtime.KeepAlive(&v6PermitConds)
 	runtime.KeepAlive(&condApp)
 	runtime.KeepAlive(ruleName)
 
-	return v4OK
+	return v4OK && v6OK
 }
 
 func (w *windowsAdapter) DisableKernelFirewall() {
-	if prev, ok := LoadWFPDesiredState(); ok && !prev.UninstallTask {
-		prev.Enabled = core.LoadConfig().Enabled
-		_ = SaveWFPDesiredState(prev)
+	if prev, ok := LoadWFPDesiredState(); ok {
+		if !prev.UninstallTask {
+			prev.Enabled = false
+			if prev.BinaryVersion == "" {
+				prev.BinaryVersion = core.Version
+			}
+			_ = SaveWFPDesiredState(prev)
+		}
+	} else {
+		_ = SaveWFPDesiredState(WFPDesiredState{
+			Enabled:       false,
+			BinaryVersion: core.Version,
+		})
 	}
 	signalWFPDesiredEvent()
 
@@ -842,12 +1120,15 @@ func (w *windowsAdapter) DisableKernelFirewall() {
 	w.stopHelperLocked()
 	w.mu.Unlock()
 
-	if !core.LoadConfig().Enabled {
-		waitForWFPDaemonInactive(200 * time.Millisecond)
-	}
+	waitForWFPDaemonInactive(300 * time.Millisecond)
 }
 
 func (w *windowsAdapter) closeWfpLocked() {
+	if w.wfpRescanStop != nil {
+		close(w.wfpRescanStop)
+		w.wfpRescanStop = nil
+	}
+	w.wfpPathsSig = ""
 	if w.wfpEngine != 0 {
 		procFwpmEngineClose0.Call(w.wfpEngine)
 		w.wfpEngine = 0
@@ -855,7 +1136,7 @@ func (w *windowsAdapter) closeWfpLocked() {
 }
 
 func (w *windowsAdapter) IDEWrapperPath() string {
-	return filepath.Join(core.BinDir(), "claude-ide-wrapper.cmd")
+	return filepath.Join(core.BinDir(), "claude-ide-wrapper.exe")
 }
 
 func (w *windowsAdapter) InstallCLIShim(selfExe string) error {
@@ -863,19 +1144,48 @@ func (w *windowsAdapter) InstallCLIShim(selfExe string) error {
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return err
 	}
-	coreExe := filepath.Join(binDir, "furci-core.exe")
-	if selfExe != "" && !strings.EqualFold(filepath.Clean(selfExe), filepath.Clean(coreExe)) {
-		_ = copyWinFile(selfExe, coreExe)
+	cleanupStaleOldBinaries(binDir)
+
+	claudeExe := filepath.Join(binDir, "claude.exe")
+	furciExe := filepath.Join(binDir, "furci.exe")
+	wrapExe := w.IDEWrapperPath()
+
+	if selfExe != "" {
+		if err := installWinBinary(selfExe, claudeExe, true); err != nil {
+			return err
+		}
+		if err := installWinHardlinkOrCopy(claudeExe, furciExe, true); err != nil {
+			return err
+		}
+		// Install claude-ide-wrapper.exe as an independent copy (never hardlinked to
+		// Furci.exe) so manual zip replacement of Furci.exe is not blocked while an IDE
+		// holds claude-ide-wrapper.exe open.
+		if err := installWinBinary(selfExe, wrapExe, false); err != nil {
+			return err
+		}
 	}
-	shimCmd := filepath.Join(binDir, "claude.cmd")
-	content := "@echo off\r\n\"%~dp0furci-core.exe\" __shim %*\r\n"
-	if err := os.WriteFile(shimCmd, []byte(content), 0o644); err != nil {
-		return err
+
+	// Extensionless POSIX shim so Git Bash / MSYS2 resolves ~/.furci/bin/claude
+	// ahead of any npm POSIX `claude` script without .cmd argument mangling.
+	posixShim := filepath.Join(binDir, "claude")
+	const posixContent = "#!/bin/sh\nexec \"$(dirname \"$0\")/claude.exe\" \"$@\"\n"
+	if existing, err := os.ReadFile(posixShim); err != nil || string(existing) != posixContent {
+		if err := os.WriteFile(posixShim, []byte(posixContent), 0o755); err != nil {
+			return err
+		}
 	}
-	wrapCmd := w.IDEWrapperPath()
-	wrapContent := "@echo off\r\n\"%~dp0furci-core.exe\" __wrap %*\r\n"
-	if err := os.WriteFile(wrapCmd, []byte(wrapContent), 0o644); err != nil {
-		return err
+
+	// Remove stale claude.cmd so native claude.exe wins everywhere, and clean up
+	// legacy furci-core.exe if unlocked.
+	_ = os.Remove(filepath.Join(binDir, "claude.cmd"))
+	_ = os.Remove(filepath.Join(binDir, "furci-core.exe"))
+
+	// If a legacy claude-ide-wrapper.cmd already exists (from pre-v1.5.1 installs),
+	// keep it as a thin delegating fallback to claude-ide-wrapper.exe until IDEs reload.
+	legacyWrapCmd := filepath.Join(binDir, "claude-ide-wrapper.cmd")
+	if st, err := os.Stat(legacyWrapCmd); err == nil && !st.IsDir() {
+		const fallbackContent = "@echo off\r\n\"%~dp0claude-ide-wrapper.exe\" %*\r\n"
+		_ = os.WriteFile(legacyWrapCmd, []byte(fallbackContent), 0o644)
 	}
 
 	if os.Getenv("FURCI_SKIP_RC") == "1" {
@@ -888,7 +1198,11 @@ func (w *windowsAdapter) InstallCLIShim(selfExe string) error {
 	}
 	defer k.Close()
 
-	curPath, _, _ := k.GetStringValue("Path")
+	curPath, _, err := k.GetStringValue("Path")
+	if err != nil && !errors.Is(err, registry.ErrNotExist) {
+		// Never clobber an unreadable/unparseable user PATH value.
+		return nil
+	}
 	if !containsWinPath(curPath, binDir) {
 		newPath := binDir
 		if curPath != "" {
@@ -943,6 +1257,10 @@ func (w *windowsAdapter) SetAutoStart(enable bool, selfExe string) error {
 
 	if !enable {
 		_ = k.DeleteValue(winAutoStartValueName)
+		if ak, aErr := registry.OpenKey(registry.CURRENT_USER, winStartupApprovedRunKey, registry.SET_VALUE); aErr == nil {
+			_ = ak.DeleteValue(winAutoStartValueName)
+			_ = ak.Close()
+		}
 		if !core.LoadConfig().KernelAutoTask && w.IsKernelAutoTaskInstalled() {
 			_ = w.SetKernelAutoTask(false)
 		}
@@ -952,7 +1270,18 @@ func (w *windowsAdapter) SetAutoStart(enable bool, selfExe string) error {
 		selfExe, _ = os.Executable()
 	}
 	val := fmt.Sprintf(`"%s" --tray-only`, selfExe)
-	return k.SetStringValue(winAutoStartValueName, val)
+	if err := k.SetStringValue(winAutoStartValueName, val); err != nil {
+		return err
+	}
+	// Clear any Task Manager / Settings "StartupApproved" disabled override so
+	// re-enabling auto-start actually takes effect at next logon.
+	if ak, aErr := registry.OpenKey(registry.CURRENT_USER, winStartupApprovedRunKey, registry.QUERY_VALUE|registry.SET_VALUE); aErr == nil {
+		if dErr := ak.DeleteValue(winAutoStartValueName); dErr != nil && !errors.Is(dErr, registry.ErrNotExist) {
+			_ = ak.SetBinaryValue(winAutoStartValueName, []byte{0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+		}
+		_ = ak.Close()
+	}
+	return nil
 }
 
 func (w *windowsAdapter) IsAutoStartEnabled() bool {
@@ -965,7 +1294,17 @@ func (w *windowsAdapter) IsAutoStartEnabled() bool {
 	}
 	defer k.Close()
 	v, _, err := k.GetStringValue(winAutoStartValueName)
-	return err == nil && strings.TrimSpace(v) != ""
+	if err != nil || strings.TrimSpace(v) == "" {
+		return false
+	}
+	if ak, aErr := registry.OpenKey(registry.CURRENT_USER, winStartupApprovedRunKey, registry.QUERY_VALUE); aErr == nil {
+		raw, _, rErr := ak.GetBinaryValue(winAutoStartValueName)
+		_ = ak.Close()
+		if rErr == nil && isStartupApprovedDisabled(raw) {
+			return false
+		}
+	}
+	return true
 }
 
 func containsWinPath(pathEnv, target string) bool {
@@ -1006,6 +1345,41 @@ func (w *windowsAdapter) ExecProtectedClaudeCLIWithProto(realClaude string, args
 	return 0
 }
 
+// ExecProtectedClaudeIDEWithProto launches the IDE-wrapped Claude binary with
+// HideWindow=true so VS Code/Cursor/Windsurf/Antigravity never flash a black console window.
+func (w *windowsAdapter) ExecProtectedClaudeIDEWithProto(realClaude string, args []string, proxyPort int, proto core.ProxyProtocol, effectiveTZ string, localeAlign bool, _ bool) int {
+	cmd := exec.Command(realClaude, args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.Env = buildWinProtectedEnvWithProto(proxyPort, proto, effectiveTZ, localeAlign)
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return exitErr.ExitCode()
+		}
+		return 1
+	}
+	return 0
+}
+
+// ExecPassthroughClaudeIDE runs the IDE-wrapped Claude binary without proxy injection
+// when protection is disabled, keeping HideWindow=true so IDEs never flash a console.
+func (w *windowsAdapter) ExecPassthroughClaudeIDE(realClaude string, args []string) int {
+	cmd := exec.Command(realClaude, args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return exitErr.ExitCode()
+		}
+		return 1
+	}
+	return 0
+}
+
 func execPassthrough(realClaude string, args []string) int {
 	cmd := exec.Command(realClaude, args...)
 	cmd.Stdin = os.Stdin
@@ -1028,23 +1402,115 @@ func (w *windowsAdapter) RestartClaudeDesktopSafe(appPath string, proxyPort int,
 	return w.launchClaudeDesktop(appPath, proxyPort, proxyURL, effectiveTZ, localeAlign, true)
 }
 
-func (w *windowsAdapter) launchClaudeDesktop(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool, forceRestart bool) error {
-	state := w.InspectClaudeDesktop(appPath, proxyPort, proxyURL)
-	if state.MainRunning && (!state.SameProxy || forceRestart) {
-		if !state.IsolatedRunning {
-			w.TerminateClaudeDesktop()
-		} else {
-			pids := state.MainTreePIDs
-			if len(pids) == 0 {
-				pids = state.MainPIDs
+var (
+	focusEnumMu   sync.Mutex
+	focusEnumOnce sync.Once
+	focusEnumCB   uintptr
+	focusPIDSet   map[uint32]bool
+	focusFoundHW  uintptr
+)
+
+func focusWindowsForPIDs(pids []int) bool {
+	if len(pids) == 0 {
+		return false
+	}
+	focusEnumOnce.Do(func() {
+		focusEnumCB = windows.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+			var pid uint32
+			procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+			if !focusPIDSet[pid] {
+				return 1
 			}
-			w.terminatePIDsAndWait(pids)
+			vis, _, _ := procIsWindowVisible.Call(hwnd)
+			if vis == 0 {
+				return 1
+			}
+			focusFoundHW = hwnd
+			return 0
+		})
+	})
+
+	pidSet := make(map[uint32]bool, len(pids))
+	for _, p := range pids {
+		if p > 1 {
+			pidSet[uint32(p)] = true
+		}
+	}
+	focusEnumMu.Lock()
+	focusPIDSet = pidSet
+	focusFoundHW = 0
+	procEnumWindows.Call(focusEnumCB, 0)
+	hwnd := focusFoundHW
+	focusPIDSet = nil
+	focusEnumMu.Unlock()
+
+	if hwnd == 0 {
+		return false
+	}
+	const swRestore = 9
+	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
+		procShowWindow.Call(hwnd, swRestore)
+	}
+	procSetForegroundWindow.Call(hwnd)
+	return true
+}
+
+func startAndCheckEarlyExit(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+	select {
+	case err := <-waitCh:
+		if err != nil {
+			return fmt.Errorf("启动 Claude 桌面客户端失败: %w", err)
+		}
+	case <-time.After(400 * time.Millisecond):
+		// Process is alive; background goroutine will reap its handle on exit.
+	}
+	return nil
+}
+
+func (w *windowsAdapter) launchClaudeDesktop(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool, forceRestart bool) error {
+	appPath = strings.TrimSpace(appPath)
+	if appPath == "" {
+		return fmt.Errorf("未找到 Claude 桌面客户端路径")
+	}
+
+	state := w.InspectClaudeDesktop(appPath, proxyPort, proxyURL)
+	if state.MainRunning && state.SameProxy && !forceRestart {
+		pids := state.MainPIDs
+		if len(pids) == 0 {
+			pids = state.MainTreePIDs
+		}
+		focusWindowsForPIDs(pids)
+		return nil
+	}
+	if state.MainRunning && (!state.SameProxy || forceRestart) {
+		var targetPIDs []int
+		if !state.IsolatedRunning {
+			for _, pid := range w.findClaudeDesktopPIDs() {
+				targetPIDs = append(targetPIDs, int(pid))
+			}
+		} else {
+			targetPIDs = state.MainTreePIDs
+			if len(targetPIDs) == 0 {
+				targetPIDs = state.MainPIDs
+			}
+		}
+		exited := w.terminatePIDsAndWait(targetPIDs)
+		post := w.InspectClaudeDesktop(appPath, proxyPort, proxyURL)
+		if !exited || post.MainRunning {
+			return fmt.Errorf("无法结束旧的 Claude 桌面进程（可能以管理员权限运行），已取消启动以避免未受保护实例残留")
 		}
 	}
 
 	cmd := exec.Command(appPath, claudeDesktopChromiumArgs(proxyURL, "")...)
 	cmd.Env = buildWinProtectedEnvForURL(proxyPort, proxyURL, effectiveTZ, localeAlign)
-	if err := cmd.Start(); err != nil {
+	if err := startAndCheckEarlyExit(cmd); err != nil {
 		return err
 	}
 	w.mu.Lock()
@@ -1256,16 +1722,7 @@ func buildWinProtectedEnvForURL(proxyPort int, proxyURL string, effectiveTZ stri
 		proxyURL = core.ProxyURL(proxyPort, resolveLoopbackCLIProto(proxyPort))
 	}
 	if proxyURL != "" {
-		env = append(env,
-			"HTTP_PROXY="+proxyURL,
-			"HTTPS_PROXY="+proxyURL,
-			"ALL_PROXY="+proxyURL,
-			"http_proxy="+proxyURL,
-			"https_proxy="+proxyURL,
-			"all_proxy="+proxyURL,
-			"NO_PROXY=localhost,127.0.0.1,::1",
-			"no_proxy=localhost,127.0.0.1,::1",
-		)
+		env = append(env, buildWinProxyEnvEntries(proxyURL)...)
 	}
 	if effectiveTZ != "" {
 		env = append(env, "TZ="+effectiveTZ)
@@ -1276,23 +1733,156 @@ func buildWinProtectedEnvForURL(proxyPort int, proxyURL string, effectiveTZ stri
 	return env
 }
 
-func copyWinFile(src, dst string) error {
+func cleanupStaleOldBinaries(binDir string) {
+	entries, err := os.ReadDir(binDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.HasPrefix(name, ".") && (strings.Contains(name, ".old-") || strings.HasPrefix(name, ".furci-bin-") || strings.Contains(name, ".link-")) {
+			_ = os.Remove(filepath.Join(binDir, name))
+		}
+	}
+}
+
+func peSubsystemMatchesTarget(path string, target uint16, srcSigned bool) bool {
+	info, err := inspectPEFile(path)
+	if err != nil {
+		return false
+	}
+	if info.Subsystem == target {
+		return true
+	}
+	return srcSigned && info.Signed
+}
+
+func replaceWinBinaryAtomically(tmpPath, dst string) error {
+	if err := os.Rename(tmpPath, dst); err == nil {
+		return nil
+	} else {
+		// On Windows, replacing a currently running .exe fails with access/sharing
+		// error, whereas moving the running .exe aside in the same directory succeeds.
+		dir := filepath.Dir(dst)
+		oldPath := filepath.Join(dir, fmt.Sprintf(".%s.old-%d-%d", filepath.Base(dst), os.Getpid(), time.Now().UnixNano()))
+		if rErr := os.Rename(dst, oldPath); rErr == nil {
+			if err2 := os.Rename(tmpPath, dst); err2 == nil {
+				_ = os.Remove(oldPath)
+				return nil
+			}
+			_ = os.Rename(oldPath, dst)
+		}
+		return err
+	}
+}
+
+func installWinBinary(src, dst string, asConsole bool) error {
+	if src == "" || dst == "" {
+		return nil
+	}
+	if strings.EqualFold(filepath.Clean(src), filepath.Clean(dst)) {
+		return nil
+	}
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+
+	targetSubsys := uint16(pe.IMAGE_SUBSYSTEM_WINDOWS_GUI)
+	if asConsole {
+		targetSubsys = pe.IMAGE_SUBSYSTEM_WINDOWS_CUI
+	}
+	srcPE, srcPEErr := inspectPEFile(src)
+
+	if dstInfo, err := os.Stat(dst); err == nil && !dstInfo.IsDir() {
+		if dstInfo.Size() == srcInfo.Size() && dstInfo.ModTime().Equal(srcInfo.ModTime()) {
+			if srcPEErr != nil || peSubsystemMatchesTarget(dst, targetSubsys, srcPE.Signed) {
+				return nil
+			}
+		}
+	}
+
+	binDir := filepath.Dir(dst)
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
 
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	tmp, err := os.CreateTemp(binDir, ".furci-bin-*.tmp")
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	_ = out.Close()
-	return os.Rename(tmp, dst)
+	if srcPEErr == nil && !srcPE.Signed && srcPE.Subsystem != targetSubsys &&
+		(srcPE.Subsystem == pe.IMAGE_SUBSYSTEM_WINDOWS_GUI || srcPE.Subsystem == pe.IMAGE_SUBSYSTEM_WINDOWS_CUI) {
+		var patch [6]byte
+		patch[4] = byte(targetSubsys)
+		patch[5] = byte(targetSubsys >> 8)
+		if _, err := tmp.WriteAt(patch[:], srcPE.CheckSumOffset); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Chmod(0o755); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chtimes(tmpPath, srcInfo.ModTime(), srcInfo.ModTime())
+	if err := replaceWinBinaryAtomically(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func installWinHardlinkOrCopy(src, dst string, asConsole bool) error {
+	if src == "" || dst == "" {
+		return nil
+	}
+	if strings.EqualFold(filepath.Clean(src), filepath.Clean(dst)) {
+		return nil
+	}
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	targetSubsys := uint16(pe.IMAGE_SUBSYSTEM_WINDOWS_GUI)
+	if asConsole {
+		targetSubsys = pe.IMAGE_SUBSYSTEM_WINDOWS_CUI
+	}
+	srcPE, srcPEErr := inspectPEFile(src)
+	if srcPEErr == nil && !srcPE.Signed && srcPE.Subsystem != targetSubsys {
+		return installWinBinary(src, dst, asConsole)
+	}
+	if dstInfo, err := os.Stat(dst); err == nil && os.SameFile(srcInfo, dstInfo) {
+		return nil
+	}
+
+	binDir := filepath.Dir(dst)
+	tmpLink := filepath.Join(binDir, fmt.Sprintf(".%s.link-%d-%d", filepath.Base(dst), os.Getpid(), time.Now().UnixNano()))
+	if err := os.Link(src, tmpLink); err == nil {
+		if rErr := replaceWinBinaryAtomically(tmpLink, dst); rErr == nil {
+			return nil
+		}
+		_ = os.Remove(tmpLink)
+	}
+	return installWinBinary(src, dst, asConsole)
 }

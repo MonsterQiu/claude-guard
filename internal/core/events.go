@@ -76,8 +76,5 @@ func saveEventsLocked(events []GuardEvent) {
 			sb.WriteByte('\n')
 		}
 	}
-	tmp := EventsPath() + ".tmp"
-	if os.WriteFile(tmp, []byte(sb.String()), 0o600) == nil {
-		_ = os.Rename(tmp, EventsPath())
-	}
+	_ = WriteFileAtomic(EventsPath(), []byte(sb.String()), 0o600)
 }

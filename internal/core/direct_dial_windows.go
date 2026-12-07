@@ -249,19 +249,7 @@ func isWindowsVirtualOrTunAdapter(friendly, desc string, ifType uint32) bool {
 	if ifType == winIfTypeLoopback || ifType == winIfTypeTunnel || ifType == winIfTypePropVirtual {
 		return true
 	}
-	combined := strings.ToLower(friendly + " " + desc)
-	for _, kw := range []string{
-		"wintun", "sing-tun", "mihomo", "clash", "flclash", "hiddify",
-		"v2ray", "nekoray", "nekobox", "shadowrocket", "surge",
-		"wireguard", "tailscale", "cloudflare warp", "warp",
-		"tap-windows", "openvpn", "zerotier", "hyper-v",
-		"virtualbox", "vmware", "npcap", "loopback", "meta", " tun", "tun ",
-	} {
-		if strings.Contains(combined, kw) {
-			return true
-		}
-	}
-	return false
+	return isWindowsVirtualOrTunAdapterName(friendly, desc)
 }
 
 func queryWindowsIPv4Routes() ([]mibIPForwardRow, error) {

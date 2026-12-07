@@ -150,18 +150,24 @@ func (r *DirectDNSResolver) ResolveHost(ctx context.Context, host string) ([]net
 			return nil, ctx.Err()
 		}
 		ips, ttl, err := queryDoHRecord(ctx, client, ep, h, 1) // A record first
-		if err != nil || len(ips) == 0 {
-			// Try AAAA if A failed or returned empty
+		if err != nil {
+			// Transport/HTTP/DNS error on this endpoint: fail over to the next DoH endpoint immediately
+			// rather than burning another 3s timeout querying AAAA on the same broken endpoint.
+			lastErr = err
+			continue
+		}
+		if len(ips) == 0 {
+			// Valid NODATA response for A: try AAAA on this working endpoint.
 			ips6, ttl6, err6 := queryDoHRecord(ctx, client, ep, h, 28)
-			if err6 == nil && len(ips6) > 0 {
-				ips, ttl, err = ips6, ttl6, nil
-			} else if err != nil {
-				lastErr = err
-				continue
-			} else {
+			if err6 != nil {
 				lastErr = err6
 				continue
 			}
+			if len(ips6) == 0 {
+				lastErr = fmt.Errorf("DoH %s 未返回 A/AAAA 记录", ep)
+				continue
+			}
+			ips, ttl = ips6, ttl6
 		}
 
 		filtered := make([]net.IP, 0, len(ips))
@@ -447,4 +453,64 @@ func encodeWindowsIPv4UnicastIF(ifIndex uint32) uint32 {
 	var b [4]byte
 	binary.BigEndian.PutUint32(b[:], ifIndex)
 	return binary.LittleEndian.Uint32(b[:])
+}
+
+// isWindowsVirtualOrTunAdapterName identifies virtual, VPN, or proxy TUN adapters on Windows
+// by friendly name + description. Uses alphanumeric tokenization for "meta" and "tun"/"tun<N>"
+// so legitimate vendor NICs whose names happen to contain "meta" (e.g. Metalink) are not excluded.
+func isWindowsVirtualOrTunAdapterName(friendly, desc string) bool {
+	combined := strings.ToLower(strings.TrimSpace(friendly + " " + desc))
+	if combined == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"wintun", "sing-box", "singbox", "sing-tun", "mihomo", "clash", "flclash", "hiddify",
+		"v2ray", "nekoray", "nekobox", "shadowrocket", "surge", "stash",
+		"wireguard", "tailscale", "cloudflare warp", "cloudflarewarp", "warp",
+		"tap-windows", "openvpn", "zerotier", "hyper-v", "vethernet",
+		"virtualbox", "vmware", "npcap", "loopback", "utun",
+	} {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+	for _, tok := range splitAlphaNumTokensCore(combined) {
+		if tok == "meta" || tok == "tun" || (strings.HasPrefix(tok, "tun") && isAllDigitsCore(tok[len("tun"):])) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitAlphaNumTokensCore(s string) []string {
+	var out []string
+	start := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAN := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if isAN {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			out = append(out, s[start:i])
+			start = -1
+		}
+	}
+	if start >= 0 {
+		out = append(out, s[start:])
+	}
+	return out
+}
+
+func isAllDigitsCore(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

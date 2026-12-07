@@ -113,21 +113,35 @@ func ValidateWindowsClaudeExePaths(paths []string) []string {
 
 // isAnthropicDesktopImagePath reports whether a Windows full executable path belongs
 // to an Anthropic Claude Desktop installation (stub, Squirrel app-*, Velopack current,
-// Program Files, or WindowsApps MSIX package).
+// Program Files, or WindowsApps MSIX package), excluding CLI installs such as
+// %LOCALAPPDATA%\Programs\claude\claude.exe.
 func isAnthropicDesktopImagePath(fullPath string) bool {
 	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(fullPath), "/", `\`))
 	if !strings.HasSuffix(norm, `\claude.exe`) {
 		return false
 	}
 	return strings.Contains(norm, `\anthropicclaude\`) ||
-		strings.Contains(norm, `\claude\claude.exe`) ||
-		(strings.Contains(norm, `\windowsapps\`) && strings.Contains(norm, `claude`))
+		strings.Contains(norm, `\program files\claude\claude.exe`) ||
+		strings.Contains(norm, `\program files (x86)\claude\claude.exe`) ||
+		(strings.Contains(norm, `\windowsapps\`) && strings.Contains(norm, `claude`)) ||
+		strings.Contains(norm, `\packages\claude_`)
 }
 
 func parseVersionParts(dirName string) []int {
-	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(dirName)), "app-")
+	s := strings.ToLower(strings.TrimSpace(dirName))
+	if strings.HasPrefix(s, "app-") {
+		s = strings.TrimPrefix(s, "app-")
+	} else if strings.HasPrefix(s, "claude_") {
+		s = strings.TrimPrefix(s, "claude_")
+		if idx := strings.IndexByte(s, '_'); idx >= 0 {
+			s = s[:idx]
+		}
+	}
 	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
 		s = s[:idx]
+	}
+	if s == "" {
+		return nil
 	}
 	segs := strings.Split(s, ".")
 	out := make([]int, 0, len(segs))
@@ -141,9 +155,21 @@ func parseVersionParts(dirName string) []int {
 	return out
 }
 
+func extractCandidateVersionParts(p string) []int {
+	dir := filepath.Base(filepath.Dir(p))
+	if parts := parseVersionParts(dir); len(parts) > 0 {
+		return parts
+	}
+	parent := filepath.Base(filepath.Dir(filepath.Dir(p)))
+	if parts := parseVersionParts(parent); len(parts) > 0 {
+		return parts
+	}
+	return nil
+}
+
 func compareAppExeDesc(a, b string) bool {
-	pa := parseVersionParts(filepath.Base(filepath.Dir(a)))
-	pb := parseVersionParts(filepath.Base(filepath.Dir(b)))
+	pa := extractCandidateVersionParts(a)
+	pb := extractCandidateVersionParts(b)
 	if len(pa) > 0 && len(pb) > 0 {
 		maxLen := len(pa)
 		if len(pb) > maxLen {
@@ -165,29 +191,87 @@ func compareAppExeDesc(a, b string) bool {
 	return strings.ToLower(a) > strings.ToLower(b)
 }
 
+func statDesktopCandidate(c string) bool {
+	if st, err := os.Stat(c); err == nil && !st.IsDir() {
+		return true
+	}
+	// WindowsApps execution aliases are IO_REPARSE_TAG_APPEXECLINK reparse points.
+	norm := strings.ToLower(strings.ReplaceAll(c, "/", `\`))
+	if strings.Contains(norm, `\microsoft\windowsapps\`) {
+		if st, err := os.Lstat(c); err == nil && !st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
 // collectAnthropicClaudeDesktopCandidates discovers installed and running Anthropic
-// Claude Desktop executables across the Squirrel stub, Velopack current/, Squirrel
-// app-*/ versioned directories, Program Files, and running process image paths.
-// Results exist on disk and are deduplicated case-insensitively with primary launch
-// candidates first.
+// Claude Desktop executables across Velopack current/, Squirrel app-*/ versioned
+// directories (preferred ahead of the Squirrel stub), Program Files, MSIX / Store
+// WindowsApps locations, and running process image paths.
 func collectAnthropicClaudeDesktopCandidates(localAppData, progFiles string, runningPaths []string) []string {
+	return collectAnthropicClaudeDesktopCandidatesWithMSIX(localAppData, progFiles, runningPaths, nil)
+}
+
+// collectAnthropicClaudeDesktopCandidatesWithMSIX extends desktop discovery with
+// MSIX package paths resolved from HKCU's AppModel repository registry.
+func collectAnthropicClaudeDesktopCandidatesWithMSIX(localAppData, progFiles string, runningPaths, msixPaths []string) []string {
 	var raw []string
 	if lad := strings.TrimSpace(localAppData); lad != "" {
 		base := filepath.Join(lad, "AnthropicClaude")
-		raw = append(raw,
-			filepath.Join(base, "Claude.exe"),
-			filepath.Join(base, "current", "Claude.exe"),
-		)
+		// Prefer real versioned binaries (Velopack current\Claude.exe and newest
+		// Squirrel app-*\Claude.exe) ahead of the Squirrel launcher stub so launching
+		// avoids the stub PID handoff race.
+		raw = append(raw, filepath.Join(base, "current", "Claude.exe"))
 		if matches, err := filepath.Glob(filepath.Join(base, "app-*", "Claude.exe")); err == nil && len(matches) > 0 {
 			sort.Slice(matches, func(i, j int) bool {
 				return compareAppExeDesc(matches[i], matches[j])
 			})
 			raw = append(raw, matches...)
 		}
+		raw = append(raw, filepath.Join(base, "Claude.exe"))
 	}
 	if pf := strings.TrimSpace(progFiles); pf != "" {
 		raw = append(raw, filepath.Join(pf, "Claude", "Claude.exe"))
 	}
+
+	// Real MSIX package root binaries (from HKCU AppModel registry or ProgramFiles\WindowsApps)
+	// come ahead of %LOCALAPPDATA%\Microsoft\WindowsApps execution aliases so WFP FwpmGetAppId
+	// and direct process launches resolve the actual package executable whenever available.
+	var msixReal []string
+	for _, mp := range msixPaths {
+		if mp = strings.TrimSpace(mp); mp != "" && isAnthropicDesktopImagePath(mp) {
+			msixReal = append(msixReal, mp)
+		}
+	}
+	if pf := strings.TrimSpace(progFiles); pf != "" {
+		for _, pattern := range []string{
+			filepath.Join(pf, "WindowsApps", "Claude_*", "app", "Claude.exe"),
+			filepath.Join(pf, "WindowsApps", "Claude_*", "Claude.exe"),
+		} {
+			if matches, err := filepath.Glob(pattern); err == nil && len(matches) > 0 {
+				msixReal = append(msixReal, matches...)
+			}
+		}
+	}
+	if len(msixReal) > 1 {
+		sort.SliceStable(msixReal, func(i, j int) bool {
+			return compareAppExeDesc(msixReal[i], msixReal[j])
+		})
+	}
+	raw = append(raw, msixReal...)
+
+	if lad := strings.TrimSpace(localAppData); lad != "" {
+		winApps := filepath.Join(lad, "Microsoft", "WindowsApps")
+		if matches, err := filepath.Glob(filepath.Join(winApps, "Claude_*", "Claude.exe")); err == nil && len(matches) > 0 {
+			sort.Slice(matches, func(i, j int) bool {
+				return compareAppExeDesc(matches[i], matches[j])
+			})
+			raw = append(raw, matches...)
+		}
+		raw = append(raw, filepath.Join(winApps, "Claude.exe"))
+	}
+
 	for _, rp := range runningPaths {
 		if rp = strings.TrimSpace(rp); rp != "" && isAnthropicDesktopImagePath(rp) {
 			raw = append(raw, rp)
@@ -197,8 +281,7 @@ func collectAnthropicClaudeDesktopCandidates(localAppData, progFiles string, run
 	var out []string
 	seen := make(map[string]bool, len(raw))
 	for _, c := range raw {
-		st, err := os.Stat(c)
-		if err != nil || st.IsDir() {
+		if !statDesktopCandidate(c) {
 			continue
 		}
 		key := strings.ToLower(filepath.Clean(c))
@@ -328,7 +411,65 @@ type WFPDesiredState struct {
 	Enabled         bool     `json:"enabled"`
 	ClaudePaths     []string `json:"claudePaths,omitempty"`
 	UninstallTask   bool     `json:"uninstallTask,omitempty"`
+	BinaryVersion   string   `json:"binaryVersion,omitempty"`
 	UpdatedAtUnixMs int64    `json:"updatedAtUnixMs"`
+}
+
+// wfpDaemonAction captures the control-loop decision for RunWFPDaemon in a pure,
+// cross-platform testable way.
+type wfpDaemonAction int
+
+const (
+	wfpDaemonDrop wfpDaemonAction = iota
+	wfpDaemonEnforce
+	wfpDaemonExitUninstall
+	wfpDaemonExitVersionMismatch
+)
+
+func decideWFPDaemonAction(homeExists, sawHomeDir bool, desired WFPDesiredState, hasDesired bool, cfgEnabled bool, daemonVersion string) wfpDaemonAction {
+	if !homeExists && sawHomeDir {
+		return wfpDaemonExitUninstall
+	}
+	if hasDesired && desired.UninstallTask {
+		return wfpDaemonExitUninstall
+	}
+	if hasDesired && desired.BinaryVersion != "" && daemonVersion != "" && desired.BinaryVersion != daemonVersion {
+		return wfpDaemonExitVersionMismatch
+	}
+	wantEnabled := homeExists && cfgEnabled
+	if hasDesired {
+		wantEnabled = homeExists && desired.Enabled
+	}
+	if wantEnabled {
+		return wfpDaemonEnforce
+	}
+	return wfpDaemonDrop
+}
+
+// isStartupApprovedDisabled reports whether a Windows Explorer StartupApproved\Run
+// binary value marks the entry disabled (first byte odd, e.g. 0x03 or 0x07).
+func isStartupApprovedDisabled(raw []byte) bool {
+	return len(raw) > 0 && (raw[0]&1) == 1
+}
+
+// buildWinProxyEnvEntries emits lowercase proxy variables first and uppercase LAST
+// so Go's os/exec.dedupEnvCase(true, ...) on Windows retains standard uppercase
+// HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY keys.
+func buildWinProxyEnvEntries(proxyURL string) []string {
+	proxyURL = strings.TrimSpace(proxyURL)
+	if proxyURL == "" {
+		return nil
+	}
+	return []string{
+		"http_proxy=" + proxyURL,
+		"https_proxy=" + proxyURL,
+		"all_proxy=" + proxyURL,
+		"no_proxy=localhost,127.0.0.1,::1",
+		"HTTP_PROXY=" + proxyURL,
+		"HTTPS_PROXY=" + proxyURL,
+		"ALL_PROXY=" + proxyURL,
+		"NO_PROXY=localhost,127.0.0.1,::1",
+	}
 }
 
 // WFPDesiredStatePath returns ~/.furci/wfp_desired.json (respecting FURCI_HOME).
@@ -344,35 +485,13 @@ func SaveWFPDesiredState(st WFPDesiredState) error {
 		return nil
 	}
 	st.ClaudePaths = ValidateWindowsClaudeExePaths(st.ClaudePaths)
+	st.BinaryVersion = strings.TrimSpace(st.BinaryVersion)
 	st.UpdatedAtUnixMs = time.Now().UnixMilli()
 	data, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".wfp-desired-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, WFPDesiredStatePath()); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return core.WriteFileAtomic(WFPDesiredStatePath(), data, 0o600)
 }
 
 // LoadWFPDesiredState reads wfp_desired.json if present and valid.
@@ -413,6 +532,12 @@ func (c *wfpDesiredCache) Get() (WFPDesiredState, bool) {
 		return c.st, c.ok
 	}
 	st, ok := LoadWFPDesiredState()
-	c.st, c.ok, c.mod, c.size, c.valid = st, ok, info.ModTime(), info.Size(), true
-	return st, ok
+	if !ok {
+		c.valid = false
+		c.st = WFPDesiredState{}
+		c.ok = false
+		return WFPDesiredState{}, false
+	}
+	c.st, c.ok, c.mod, c.size, c.valid = st, true, info.ModTime(), info.Size(), true
+	return st, true
 }

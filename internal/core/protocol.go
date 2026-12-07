@@ -27,11 +27,12 @@ const (
 func (p ProxyProtocol) SupportsHTTP() bool { return p != ProtoSOCKS5 }
 
 const (
-	proxyProtoCacheTTL    = 15 * time.Second
-	proxyProtoNegCacheTTL = 2 * time.Second
-	proxyProbeDialTimeout = 200 * time.Millisecond
-	proxyProbeIOTimeout   = 400 * time.Millisecond
-	optimistic200Wait     = 30 * time.Millisecond
+	proxyProtoCacheTTL        = 15 * time.Second
+	proxyProtoNegCacheTTL     = 2 * time.Second
+	proxyProtoCacheMaxEntries = 128
+	proxyProbeDialTimeout     = 200 * time.Millisecond
+	proxyProbeIOTimeout       = 400 * time.Millisecond
+	optimistic200Wait         = 30 * time.Millisecond
 )
 
 type cachedProxyProfile struct {
@@ -93,8 +94,34 @@ func probeProxyEndpointCached(ctx context.Context, host string, port int, shared
 	}
 
 	prof := probeProxyEndpointUncached(ctx, host, port, sharedClosedTarget)
+	now := time.Now()
 	proxyProtoCacheMu.Lock()
-	proxyProtoCache[key] = cachedProxyProfile{profile: prof, cachedAt: time.Now()}
+	if _, exists := proxyProtoCache[key]; !exists && len(proxyProtoCache) >= proxyProtoCacheMaxEntries {
+		for k, v := range proxyProtoCache {
+			ttl := proxyProtoCacheTTL
+			if v.profile.Proto == ProtoUnknown {
+				ttl = proxyProtoNegCacheTTL
+			}
+			if now.Sub(v.cachedAt) >= ttl {
+				delete(proxyProtoCache, k)
+			}
+		}
+		for len(proxyProtoCache) >= proxyProtoCacheMaxEntries {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, v := range proxyProtoCache {
+				if oldestKey == "" || v.cachedAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = v.cachedAt
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(proxyProtoCache, oldestKey)
+		}
+	}
+	proxyProtoCache[key] = cachedProxyProfile{profile: prof, cachedAt: now}
 	proxyProtoCacheMu.Unlock()
 	return prof
 }

@@ -125,11 +125,7 @@ func SaveConfig(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	tmp := ConfigPath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, ConfigPath())
+	return WriteFileAtomic(ConfigPath(), data, 0o600)
 }
 
 // ConfigCache returns the persisted config, re-reading the file only when its
@@ -170,10 +166,7 @@ func SaveRelayState(st RelayState) {
 	if err != nil {
 		return
 	}
-	tmp := RelayStatePath() + ".tmp"
-	if os.WriteFile(tmp, data, 0o600) == nil {
-		_ = os.Rename(tmp, RelayStatePath())
-	}
+	_ = WriteFileAtomic(RelayStatePath(), data, 0o600)
 }
 
 func LoadRelayState() (RelayState, bool) {
@@ -205,7 +198,7 @@ func MarkClaudeFrozen(reason string) {
 	if st, err := os.Stat(HomeDir()); err != nil || !st.IsDir() {
 		return
 	}
-	_ = os.WriteFile(FrozenStatePath(), []byte(reason), 0o600)
+	_ = WriteFileAtomic(FrozenStatePath(), []byte(reason), 0o600)
 }
 
 // ClearClaudeFrozen records that Claude Desktop runs again.

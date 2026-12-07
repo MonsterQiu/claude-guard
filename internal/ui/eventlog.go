@@ -41,10 +41,7 @@ func appendEventLog(when time.Time, tn tone, text string) {
 func trimEventLog(path string) {
 	lines := readLines(path)
 	lines = lines[len(lines)/2:]
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err == nil {
-		_ = os.Rename(tmp, path)
-	}
+	_ = core.WriteFileAtomic(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
 }
 
 // loadEventLog returns the newest maxEvents events, oldest first.

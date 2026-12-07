@@ -65,6 +65,137 @@ func TestSyncIDEWrapperSettingsPreservesJSONAndJSONC(t *testing.T) {
 	}
 }
 
+func TestIDEWrapperSettingsBOMCRLFCommentsNewIDEsAndLegacyCmdMigration(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("FURCI_SKIP_RC", "1")
+	t.Setenv("FURCI_TEST_IDE_ROOT", tmp)
+
+	codeDir := filepath.Join(tmp, "Code", "User")
+	insidersDir := filepath.Join(tmp, "Code - Insiders", "User")
+	antiDir := filepath.Join(tmp, "Antigravity", "User")
+	cursorDir := filepath.Join(tmp, "Cursor", "User")
+	for _, dir := range []string{codeDir, insidersDir, antiDir, cursorDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. UTF-8 BOM + CRLF strict JSON in VS Code
+	bomJSON := append([]byte{0xEF, 0xBB, 0xBF}, []byte("{\r\n  \"editor.tabSize\": 2\r\n}\r\n")...)
+	if err := os.WriteFile(filepath.Join(codeDir, "settings.json"), bomJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Leading comments containing '{' AND commented-out wrapper in Code - Insiders
+	commentedJSONC := "// header with { brace\r\n/* block { brace }\r\n   \"claudeCode.claudeProcessWrapper\": \"C:\\\\Users\\\\demo\\\\.furci\\\\bin\\\\claude-ide-wrapper.exe\"\r\n*/\r\n{\r\n  // \"claudeCode.claudeProcessWrapper\": \"C:\\\\Users\\\\demo\\\\.furci\\\\bin\\\\claude-ide-wrapper.exe\",\r\n  \"workbench.colorTheme\": \"Dark+\",\r\n}\r\n"
+	if err := os.WriteFile(filepath.Join(insidersDir, "settings.json"), []byte(commentedJSONC), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Antigravity with legacy Windows .cmd wrapper
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyCmd := filepath.Join(binDir, "claude-ide-wrapper.cmd")
+	newExe := filepath.Join(binDir, "claude-ide-wrapper.exe")
+	escapedLegacyCmd := strings.ReplaceAll(legacyCmd, `\`, `\\`)
+	antiSettings := "{\r\n  // Keep Antigravity comment\r\n  \"claudeCode.claudeProcessWrapper\": \"" + escapedLegacyCmd + "\",\r\n}\r\n"
+	if err := os.WriteFile(filepath.Join(antiDir, "settings.json"), []byte(antiSettings), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Cursor with ONLY a commented-out wrapper (must NOT be falsely detected as protected)
+	escapedNewExe := strings.ReplaceAll(newExe, `\`, `\\`)
+	cursorOnlyComment := "{\n  // \"claudeCode.claudeProcessWrapper\": \"" + escapedNewExe + "\"\n  \"editor.fontSize\": 13\n}\n"
+	if err := os.WriteFile(filepath.Join(cursorDir, "settings.json"), []byte(cursorOnlyComment), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// DetectProtectedIDEs must recognize ONLY Antigravity (via legacy .cmd), NOT commented-out Insiders/Cursor.
+	detectedBefore := DetectProtectedIDEs(newExe)
+	if len(detectedBefore) != 1 || detectedBefore[0] != "Antigravity" {
+		t.Fatalf("expected only [Antigravity] detected before sync (ignoring comments), got %v", detectedBefore)
+	}
+
+	// P1 #2: UpgradeLegacyIDEWrapperSettings must NOT rewrite to a nonexistent .exe!
+	if upgradedMissing := UpgradeLegacyIDEWrapperSettings(newExe); len(upgradedMissing) != 0 {
+		t.Fatalf("expected 0 upgrades when target .exe does not exist on disk, got %v", upgradedMissing)
+	}
+	antiStillLegacy, _ := os.ReadFile(filepath.Join(antiDir, "settings.json"))
+	if !strings.Contains(string(antiStillLegacy), `claude-ide-wrapper.cmd`) {
+		t.Fatalf("Antigravity legacy .cmd should stay untouched when .exe is missing: %s", string(antiStillLegacy))
+	}
+
+	// Once claude-ide-wrapper.exe actually exists on disk, UpgradeLegacyIDEWrapperSettings migrates cleanly.
+	if err := os.WriteFile(newExe, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	upgraded := UpgradeLegacyIDEWrapperSettings(newExe)
+	if len(upgraded) != 1 || upgraded[0] != "Antigravity" {
+		t.Fatalf("expected [Antigravity] upgraded from .cmd to .exe, got %v", upgraded)
+	}
+	antiRaw, _ := os.ReadFile(filepath.Join(antiDir, "settings.json"))
+	if !strings.Contains(string(antiRaw), `claude-ide-wrapper.exe`) || strings.Contains(string(antiRaw), `claude-ide-wrapper.cmd`) {
+		t.Fatalf("Antigravity legacy .cmd was not migrated cleanly: %s", string(antiRaw))
+	}
+	if !strings.Contains(string(antiRaw), "// Keep Antigravity comment") || !strings.Contains(string(antiRaw), "\r\n") {
+		t.Fatalf("Antigravity migration lost comment or CRLF: %q", string(antiRaw))
+	}
+
+	// P2 #6: Malformed / comment-only settings.json (no root '{') must return an error and NOT be reported as active.
+	windsurfDir := filepath.Join(tmp, "Windsurf", "User")
+	if err := os.MkdirAll(windsurfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	malformedSettings := filepath.Join(windsurfDir, "settings.json")
+	if err := os.WriteFile(malformedSettings, []byte("// comment-only file without json object\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := upsertIDEWrapperKey(malformedSettings, newExe); err == nil {
+		t.Fatal("expected upsertIDEWrapperKey to return error on comment-only settings.json without root '{'")
+	}
+
+	// Full sync across all 5 dirs: only the 4 valid IDEs must be reported active (NOT malformed Windsurf).
+	active := SyncIDEWrapperSettings(true, newExe)
+	if len(active) != 4 {
+		t.Fatalf("expected 4 active IDEs (excluding malformed Windsurf), got %v", active)
+	}
+	detectedAfter := DetectProtectedIDEs(newExe)
+	if len(detectedAfter) != 4 {
+		t.Fatalf("expected 4 detected IDEs after sync, got %v", detectedAfter)
+	}
+
+	// VS Code BOM stripped & CRLF preserved
+	codeRaw, _ := os.ReadFile(filepath.Join(codeDir, "settings.json"))
+	if strings.HasPrefix(string(codeRaw), "\xef\xbb\xbf") {
+		t.Fatalf("expected UTF-8 BOM stripped in VS Code settings.json")
+	}
+	if !strings.Contains(string(codeRaw), "\r\n") {
+		t.Fatalf("expected CRLF preserved in VS Code settings.json: %q", string(codeRaw))
+	}
+
+	// Code - Insiders: wrapper must be inserted AFTER the real root '{', not inside leading comment '{'!
+	insidersRaw, _ := os.ReadFile(filepath.Join(insidersDir, "settings.json"))
+	insidersStr := string(insidersRaw)
+	if !strings.Contains(insidersStr, "// header with { brace\r\n") {
+		t.Fatalf("leading comment with '{' was corrupted: %q", insidersStr)
+	}
+	if !strings.Contains(insidersStr, "\r\n{\r\n  \"claudeCode.claudeProcessWrapper\":") {
+		t.Fatalf("wrapper was not inserted after real root '{' with CRLF: %q", insidersStr)
+	}
+
+	// Removing wrapper must keep commented-out lines intact in Code - Insiders and Cursor
+	SyncIDEWrapperSettings(false, newExe)
+	if got := DetectProtectedIDEs(newExe); len(got) != 0 {
+		t.Fatalf("expected 0 detected IDEs after disable, got %v", got)
+	}
+	cursorClean, _ := os.ReadFile(filepath.Join(cursorDir, "settings.json"))
+	if !strings.Contains(string(cursorClean), `// "claudeCode.claudeProcessWrapper"`) {
+		t.Fatalf("removeIDEWrapperKey unexpectedly deleted user comment: %q", string(cursorClean))
+	}
+}
+
 type stubAdapter struct{}
 
 func (stubAdapter) ElevationAvailable() bool                     { return false }

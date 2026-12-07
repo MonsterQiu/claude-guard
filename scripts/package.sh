@@ -16,10 +16,14 @@ cd "$ROOT_DIR"
 
 SYSO=""
 DMG_STAGE=""
+WINRES_DIR=""
 cleanup() {
   rm -f "${SYSO:-}"
   if [[ -n "${DMG_STAGE:-}" && -d "$DMG_STAGE" ]]; then
     rm -rf "$DMG_STAGE"
+  fi
+  if [[ -n "${WINRES_DIR:-}" && -d "$WINRES_DIR" ]]; then
+    rm -rf "$WINRES_DIR"
   fi
 }
 trap cleanup EXIT
@@ -84,6 +88,10 @@ for sz in 16 32 128 256 512; do
   dist/render-icon --render-icon "$ICONSET_DIR/icon_${sz}x${sz}.png" $sz
   dist/render-icon --render-icon "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" $(( sz * 2 ))
 done
+WINRES_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cg-winres.XXXXXX")"
+for sz in 16 32 48 64 256; do
+  dist/render-icon --render-icon "$WINRES_DIR/icon-${sz}.png" $sz
+done
 rm -f dist/render-icon
 /usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSET_DIR"
@@ -127,22 +135,68 @@ else
   /usr/bin/codesign --force --deep -s - "$APP_BUNDLE"
 fi
 
-print "==> [3/5] 交叉编译 Windows 64 位桌面版 (.exe，内嵌图标、版本信息与 DPI 清单)..."
+print "==> [3/5] 交叉编译 Windows 64 位桌面版 (.exe，内嵌多尺寸加粗图标、版本信息与 DPI 清单)..."
 SYSO="cmd/furci/rsrc_windows_amd64.syso"
-go run github.com/tc-hib/go-winres@v0.3.3 simply \
-  --arch amd64 --manifest gui --icon "$ICON_PNG" \
-  --product-name "Furci" --file-description "Furci 防直连保护" \
+cat > "$WINRES_DIR/winres.json" <<EOF
+{
+  "RT_GROUP_ICON": {
+    "#1": {
+      "0000": [
+        "icon-256.png",
+        "icon-64.png",
+        "icon-48.png",
+        "icon-32.png",
+        "icon-16.png"
+      ]
+    }
+  },
+  "RT_MANIFEST": {
+    "#1": {
+      "0409": {
+        "minimum-os": "win7",
+        "execution-level": "as invoker",
+        "dpi-awareness": "per monitor v2",
+        "use-common-controls-v6": true
+      }
+    }
+  },
+  "RT_VERSION": {
+    "#1": {
+      "0000": {
+        "fixed": {
+          "file_version": "0.0.0.0",
+          "product_version": "0.0.0.0"
+        },
+        "info": {
+          "0409": {
+            "FileDescription": "Furci 防直连保护",
+            "FileVersion": "${VERSION}",
+            "OriginalFilename": "Furci.exe",
+            "ProductName": "Furci",
+            "ProductVersion": "${VERSION}"
+          }
+        }
+      }
+    }
+  }
+}
+EOF
+go run github.com/tc-hib/go-winres@v0.3.3 make \
+  --in "$WINRES_DIR/winres.json" \
+  --arch amd64 \
   --product-version "$VERSION" --file-version "$VERSION" \
-  --original-filename "Furci-windows-amd64.exe" \
   --out cmd/furci/rsrc
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS -H=windowsgui" -o dist/Furci-windows-amd64.exe ./cmd/furci
+rm -f dist/Furci-windows-amd64.exe
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS -H=windowsgui" -o dist/Furci.exe ./cmd/furci
 rm -f "$SYSO"
 SYSO=""
+rm -rf "$WINRES_DIR"
+WINRES_DIR=""
 
 print "==> [4/5] 生成 macOS 拖拽镜像 (.dmg) 与双端压缩包 (.zip)..."
 rm -f dist/Furci-macOS-Universal.dmg dist/Furci-macOS-Universal.zip dist/Furci-Windows-x64.zip
 (cd dist && /usr/bin/ditto -c -k --keepParent "Furci.app" "Furci-macOS-Universal.zip")
-(cd dist && /usr/bin/zip -q -j "Furci-Windows-x64.zip" "Furci-windows-amd64.exe")
+(cd dist && /usr/bin/zip -q -j "Furci-Windows-x64.zip" "Furci.exe")
 
 if [[ -n "${CODESIGN_IDENTITY:-}" && -n "${NOTARY_PROFILE:-}" ]]; then
   print "==> 公证 macOS 应用（可能需要几分钟）..."
@@ -173,4 +227,4 @@ ls -lh \
   dist/Furci-macOS-Universal.zip \
   dist/Furci-Windows-x64.zip \
   "$APP_BUNDLE/Contents/MacOS/Furci" \
-  dist/Furci-windows-amd64.exe
+  dist/Furci.exe
