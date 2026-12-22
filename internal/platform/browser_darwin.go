@@ -24,11 +24,12 @@ func browserPath(k knownBrowser) string {
 	return installedAt(k.app, "/Applications", filepath.Join(home, "Applications"))
 }
 
+var managedPreferences = "/Library/Managed Preferences"
+
 // proxyByPolicy reports whether a policy sets the browser's proxy, as on a computer that a company
 // manages. In both formats of these files the names of the settings are readable text.
 func proxyByPolicy(k knownBrowser) bool {
-	const managed = "/Library/Managed Preferences"
-	for _, dir := range []string{managed, filepath.Join(managed, os.Getenv("USER"))} {
+	for _, dir := range []string{managedPreferences, filepath.Join(managedPreferences, os.Getenv("USER"))} {
 		data, err := os.ReadFile(filepath.Join(dir, k.bundleID+".plist"))
 		if err == nil && bytes.Contains(data, []byte("Proxy")) {
 			return true

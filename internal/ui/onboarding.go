@@ -167,6 +167,8 @@ func (d *DesktopUI) onboardingLocalTrack(c *ui.Context, p palette) {
 				d.triggerOnboardingLocalEnable()
 			}
 		})
+		ui.Text(c, "开启后，登录 Claude 请点右上角「登录 / 网页版」").FontSize(textSmall).TextColor(p.secondary).
+			MaxLines(2).Padding(0, 0, 0, 28)
 	})
 }
 

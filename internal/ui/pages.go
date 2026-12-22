@@ -1209,6 +1209,8 @@ func (d *DesktopUI) updateSummary() string {
 	}
 }
 
+const guideURL = "https://github.com/MonsterQiu/claude-guard/blob/main/docs/GUIDE.md"
+
 func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 	section(c, p, "软件更新", nil, func() {
 		descRow(c, p, "当前版本 v"+core.Version, d.updateSummary(), func() {
@@ -1241,6 +1243,14 @@ func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 	})
 
 	section(c, p, "关于", nil, func() {
+		descRow(c, p, "使用说明", "设置、登录和常见问题，带截图", func() {
+			if button(c, p, buttonPlain, nil, "打开", false).Clicked() {
+				if err := mygo.Shell.OpenExternal(guideURL); err != nil {
+					d.report(toneBad, "打不开浏览器，请自己访问 "+guideURL)
+				}
+			}
+		})
+		rowSeparator(c, p)
 		kvRow(c, p, "平台", runtime.GOOS+" / "+runtime.GOARCH, false)
 		rowSeparator(c, p)
 		kvRow(c, p, "配置目录", core.HomeDir(), true)

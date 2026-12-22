@@ -1247,7 +1247,7 @@ func (d *DesktopUI) View(c *ui.Context) {
 
 	if choice := ui.AlertDialog(c, &d.confirmUninstall,
 		"还原并清除保护配置？",
-		"将关闭保护、移除终端与编辑器包装器、取消开机自启并清空本地设置。",
+		"将关闭保护、移除终端与编辑器包装器、取消开机自启并清空本地设置。分身和「登录 / 网页版」里的登录状态也会删除，无法恢复。",
 		"取消", "还原",
 	); choice == 1 {
 		d.triggerUninstall()

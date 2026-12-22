@@ -936,6 +936,10 @@ func renderPreviewFiles(outDir string) int {
 	snapNew.RoutePathSummary = ""
 	snapNew.TotalTrafficBytes, snapNew.TodayTrafficBytes = 0, 0
 
+	snapNewLocal := snapOff
+	snapNewLocal.UpstreamConfigured = false
+	snapNewLocal.UpstreamSummary = ""
+
 	snapNoBrowser := snapOn
 	snapNoBrowser.BrowserName = ""
 
@@ -1071,7 +1075,9 @@ func renderPreviewFiles(outDir string) int {
 		{"overview", uiapp.Preview{Snap: snapSoon, Page: "overview", Feedback: okMsg, Tone: 1, Events: events}},
 		{"overview_dark", uiapp.Preview{Snap: snapOn, Page: "overview", Feedback: okMsg, Tone: 1, Events: events, Dark: true}},
 		{"overview_blocked", uiapp.Preview{Snap: snapBlocked, Page: "overview", Feedback: "已阻止启动：未检测到运行中的代理软件", Tone: 3, Events: events}},
+		{"overview_local", uiapp.Preview{Snap: snapLocal, Page: "overview", Events: events}},
 		{"overview_onboarding", uiapp.Preview{Snap: snapNew, Page: "overview"}},
+		{"overview_onboarding_local", uiapp.Preview{Snap: snapNewLocal, Page: "overview"}},
 		{"overview_onboarding_tested", uiapp.Preview{Snap: snapNew, Page: "overview", OnboardingLine: "cg1://example", UpstreamTest: &testOK}},
 		{"overview_onboarding_fail_dark", uiapp.Preview{Snap: snapNew, Page: "overview", OnboardingLine: "cg1://example", UpstreamTest: &testFail, Dark: true}},
 		{"overview_update", uiapp.Preview{Snap: snapUpdateAvail, Page: "overview", Events: events}},
