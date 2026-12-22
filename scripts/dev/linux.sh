@@ -7,6 +7,7 @@
 #                                          that a new Adapter method cannot leave the stub behind)
 #   scripts/dev/linux.sh test              go test the core, platform and UI packages
 #   scripts/dev/linux.sh preview [dir]     render every page to PNG (default dist/preview)
+#   scripts/dev/linux.sh guide             render the screenshots of docs/GUIDE.md anew (needs ImageMagick)
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -31,8 +32,17 @@ preview)
 	"$tmp/furci" --render-preview "$out"
 	echo "previews in $out"
 	;;
+guide)
+	go build -overlay "$tmp/overlay.json" -o "$tmp/furci" ./cmd/furci
+	mkdir "$tmp/preview"
+	"$tmp/furci" --render-preview "$tmp/preview"
+	# They have the names of the previews. To add one, touch docs/images/<preview>.png first.
+	for image in docs/images/*.png; do
+		convert "$tmp/preview/${image##*/}" -dither None -colors 256 -strip "PNG8:$image"
+	done
+	;;
 *)
-	sed -n '2,9p' "$0"
+	sed -n '2,10p' "$0"
 	exit 2
 	;;
 esac

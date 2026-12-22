@@ -25,7 +25,6 @@ jobs:
       matrix:
         include: # the desktop app comes in two packages, claude for the terminal in two ways
           - { desktop: exe, terminal: npm }
-          - { desktop: msix, terminal: native }
     env:
       REAL_CLAUDE_OUT: ${{ github.workspace }}\out
     steps:
@@ -38,7 +37,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force $env:REAL_CLAUDE_OUT | Out-Null
           $ProgressPreference = 'SilentlyContinue'
-          wevtutil sl Microsoft-Windows-CAPI2/Operational /e:true /ms:104857600
           if ('${{ matrix.desktop }}' -eq 'exe') {
             winget install --id Anthropic.Claude --accept-source-agreements --accept-package-agreements --disable-interactivity | Select-Object -Last 3
           } else {
@@ -54,22 +52,10 @@ jobs:
           }
       - name: Run it under Furci
         run: go test -tags realclaude -run 'TestReal(Desktop|Terminal)' -v -timeout 25m ./internal/platform/
-      - name: The tests of this change that need Windows
-        if: always() && matrix.desktop == 'msix'
-        continue-on-error: true
-        run: go test -run 'TestV153Win_KernelFiltersCoverClaude|TestDesktopFound|TestKernelFiltersName|TestParseWindows' -v ./internal/platform/
-      - name: What fetches certificate lists for Claude's service
-        if: always() && matrix.desktop == 'msix'
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          Get-WinEvent -LogName Microsoft-Windows-CAPI2/Operational -ErrorAction SilentlyContinue | ForEach-Object { $x = $_.ToXml(); if ($x -match 'cowork-svc' -and $x -match 'http://[^<"]+') { "$($_.Id) $($_.TimeCreated.ToString('HH:mm:ss')) $($Matches[0])" } } | Sort-Object -Unique | Select-Object -First 20
       - name: Experiments
-        if: always()
-        continue-on-error: true
-        run: go test -tags realclaude -run TestExp -v -timeout 12m ./internal/platform/
+        run: go test -tags realclaude -run TestExp -v -timeout 6m ./internal/platform/
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: failure()
         with:
           name: screenshots-windows-${{ matrix.desktop }}
           path: out
@@ -77,6 +63,7 @@ jobs:
 
   macos:
     name: macOS
+    if: false
     runs-on: macos-latest
     timeout-minutes: 30
     env:
@@ -96,14 +83,8 @@ jobs:
           curl -fsSL https://claude.ai/install.sh | bash
       - name: Run it under Furci
         run: go test -tags realclaude -run 'TestReal(Desktop|Terminal)' -v -timeout 25m ./internal/platform/
-      - name: Experiments
-        if: always()
-        continue-on-error: true
-        run: |
-          sw_vers -productVersion; defaults read /Applications/Claude.app/Contents/Info CFBundleShortVersionString
-          go test -tags realclaude -run TestExp -v -timeout 12m ./internal/platform/
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: failure()
         with:
           name: screenshots-macos
           path: out

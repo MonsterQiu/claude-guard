@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -504,6 +505,19 @@ func strictExit(claude, general core.ExitInfo) core.ExitInfo {
 		return general
 	}
 	return claude
+}
+
+// splitRouteProblem says what to change in the proxy client if it sends Claude's site over one node and
+// everything else over another, and just one of the two is in a restricted region. Otherwise it is "".
+func splitRouteProblem(site string, claude, general core.ExitInfo) string {
+	switch {
+	case !claude.Reachable || !general.Reachable || claude.Restricted == general.Restricted:
+		return ""
+	case claude.Restricted:
+		return fmt.Sprintf("%s 走的是%s节点，其他网站走的是%s。请在代理软件的规则里，把 claude.ai、claude.com 和 anthropic.com 分到同一个合规节点", site, claude.CountryName, general.CountryName)
+	}
+	// Claude uses other sites, too.
+	return fmt.Sprintf("Claude 的网站走的是%s，但其他网站走的是%s，而 Claude 也会用到其他网站。请在代理软件里，把默认节点也换到支持的地区", claude.CountryName, general.CountryName)
 }
 
 func (c *Controller) probeGeneralCountry(ctx context.Context, port int) core.ExitInfo {
@@ -1746,6 +1760,7 @@ func (c *Controller) UninstallAll() error {
 	SyncIDEWrapperSettings(false, c.adapter.IDEWrapperPath())
 	_ = c.adapter.UninstallCLIShim()
 	core.ClearVerifiedExit()
+	c.removeBrowser()
 	return os.RemoveAll(core.HomeDir())
 }
 
@@ -2469,6 +2484,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		ClaudeAppInstalled:      appPath != "",
 		ClaudeAppRunning:        appRunning,
 		ClaudeAppFrozen:         frozen,
+		BrowserName:             c.browserName(),
 		ElevationAvailable:      cfg.Enabled && c.adapter.ElevationAvailable(),
 		LastEventSummary:        lastEvSummary,
 		EventCount:              len(events),
@@ -2953,63 +2969,9 @@ func (c *Controller) openClaudeDesktop(ctx context.Context, allowRestart bool, r
 	}
 
 	cfg := core.LoadConfig()
-	localProxy := c.detectLocalProxy(cfg, true)
-	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
-		if _, ext := c.hasExternalLiveRelay(cfg); !ext {
-			if _, err := c.ensureRelayRunning(cfg); err != nil {
-				return OpenClaudeOutcome{}, err
-			}
-		}
-	} else if cfg.ChannelMode == core.ChannelLocal && localProxy.Open {
-		if _, ext := c.hasExternalLiveRelay(cfg); !ext {
-			if _, err := c.ensureRelayRunning(cfg); err != nil {
-				return OpenClaudeOutcome{}, err
-			}
-		}
-	}
-
-	port, portOpen := c.resolveActiveChannelPortWithLocal(cfg, localProxy)
-	if !portOpen {
-		core.ClearVerifiedExit()
-		core.AppendEvent("block", "阻止桌面端裸连启动", "未检测到可用代理或专属 IP 通道")
-		if cfg.ChannelMode == core.ChannelUpstream {
-			return OpenClaudeOutcome{}, fmt.Errorf("请先配置可用的专属静态 IP 后再启动 Claude")
-		}
-		return OpenClaudeOutcome{}, fmt.Errorf("未检测到运行中的代理软件，已阻止启动 Claude 防止真实 IP 直连暴露")
-	}
-
-	var exitInfo core.ExitInfo
-	reused := false
-	if reuseFreshExit && !c.isFrozen() {
-		if cached, ok := c.loadFreshExit(cfg, port, localProxy, 30*time.Second); ok {
-			exitInfo = cached
-			reused = true
-		}
-	}
-	if !reused {
-		probeCtx, cancel := context.WithTimeout(ctx, fullExitProbeTimeout(port))
-		exitInfo = c.probeExit(probeCtx, port)
-		cancel()
-		if core.IsGuardRelayPort(port) {
-			exitInfo.Protocol = core.ProtoHTTP
-		}
-		if exitInfo.Reachable && !exitInfo.Restricted && cfg.ChannelMode == core.ChannelLocal {
-			_ = c.applyClaudeSplitRoutingCheck(ctx, cfg, port, &exitInfo, false)
-		}
-	}
-
-	if !exitInfo.Reachable {
-		core.ClearVerifiedExit()
-		core.AppendEvent("block", "阻止桌面端启动", exitInfo.Message)
-		return OpenClaudeOutcome{}, fmt.Errorf("%s，已阻止启动 Claude", exitInfo.Message)
-	}
-	if cfg.BlockRestrictedRegions && exitInfo.Restricted {
-		core.ClearVerifiedExit()
-		core.AppendEvent("block", "地域红线拦截桌面端", fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.DisplayIP()))
-		return OpenClaudeOutcome{}, fmt.Errorf("当前节点位于受限高危地区 [%s · %s]，请切换至美/日/新等支持地区后再启动", exitInfo.CountryName, exitInfo.DisplayIP())
-	}
-	if !exitInfo.Restricted {
-		_ = core.SaveVerifiedExit(cfg, port, exitInfo)
+	port, exitInfo, err := c.verifyExit(ctx, cfg, openingClaude, reuseFreshExit)
+	if err != nil {
+		return OpenClaudeOutcome{}, err
 	}
 
 	proxyURL := core.ProxyURL(port, exitInfo.Protocol)
@@ -3017,11 +2979,7 @@ func (c *Controller) openClaudeDesktop(ctx context.Context, allowRestart bool, r
 	state := c.adapter.InspectClaudeDesktop(appPath, port, proxyURL)
 
 	if !state.MainRunning {
-		if c.isFrozen() {
-			c.adapter.ThawClaudeDesktop()
-			c.clearFrozen()
-		}
-		c.clearGatewaySoftBlock()
+		c.resumeOnGoodExit()
 		if err := c.adapter.LaunchClaudeDesktopSafe(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign); err != nil {
 			return OpenClaudeOutcome{}, err
 		}
@@ -3040,11 +2998,7 @@ func (c *Controller) openClaudeDesktop(ctx context.Context, allowRestart bool, r
 	}
 
 	if reason == RestartNone {
-		if c.isFrozen() {
-			c.adapter.ThawClaudeDesktop()
-			c.clearFrozen()
-		}
-		c.clearGatewaySoftBlock()
+		c.resumeOnGoodExit()
 		if err := c.adapter.LaunchClaudeDesktopSafe(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign); err != nil {
 			return OpenClaudeOutcome{}, err
 		}
@@ -3062,16 +3016,97 @@ func (c *Controller) openClaudeDesktop(ctx context.Context, allowRestart bool, r
 		}, nil
 	}
 
-	if c.isFrozen() {
-		c.adapter.ThawClaudeDesktop()
-		c.clearFrozen()
-	}
-	c.clearGatewaySoftBlock()
+	c.resumeOnGoodExit()
 	if err := c.adapter.RestartClaudeDesktopSafe(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign); err != nil {
 		return OpenClaudeOutcome{}, err
 	}
 	c.recordDesktopLaunch(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign)
 	return OpenClaudeOutcome{Action: "restarted", RestartReason: reason}, nil
+}
+
+// opening is what the exit is verified for, as the messages about it name it.
+type opening struct{ name, short string }
+
+var (
+	openingClaude  = opening{"启动 Claude", "桌面端"}
+	openingBrowser = opening{"打开浏览器", "浏览器"}
+)
+
+// verifyExit starts the gateway if need be and makes sure that Claude may go online through it: it
+// returns the port to use and the exit, or why what was to be opened must not be.
+func (c *Controller) verifyExit(ctx context.Context, cfg core.Config, what opening, reuseFreshExit bool) (int, core.ExitInfo, error) {
+	localProxy := c.detectLocalProxy(cfg, true)
+	if (cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid()) || (cfg.ChannelMode == core.ChannelLocal && localProxy.Open) {
+		if _, ext := c.hasExternalLiveRelay(cfg); !ext {
+			if _, err := c.ensureRelayRunning(cfg); err != nil {
+				return 0, core.ExitInfo{}, err
+			}
+		}
+	}
+
+	port, portOpen := c.resolveActiveChannelPortWithLocal(cfg, localProxy)
+	if !portOpen {
+		core.ClearVerifiedExit()
+		core.AppendEvent("block", "阻止"+what.short+"裸连启动", "未检测到可用代理或专属 IP 通道")
+		if cfg.ChannelMode == core.ChannelUpstream {
+			return 0, core.ExitInfo{}, fmt.Errorf("请先配置可用的专属静态 IP 后再%s", what.name)
+		}
+		return 0, core.ExitInfo{}, fmt.Errorf("未检测到运行中的代理软件，已阻止%s，防止真实 IP 直连暴露", what.name)
+	}
+
+	var exitInfo, general core.ExitInfo // general is that of any site, exitInfo the one that counts
+	reused := false
+	if reuseFreshExit && !c.isFrozen() {
+		if cached, ok := c.loadFreshExit(cfg, port, localProxy, 30*time.Second); ok {
+			exitInfo = cached
+			reused = true
+		}
+	}
+	if !reused {
+		probeCtx, cancel := context.WithTimeout(ctx, fullExitProbeTimeout(port))
+		exitInfo = c.probeExit(probeCtx, port)
+		cancel()
+		if core.IsGuardRelayPort(port) {
+			exitInfo.Protocol = core.ProtoHTTP
+		}
+		general = exitInfo
+		if exitInfo.Reachable && !exitInfo.Restricted && cfg.ChannelMode == core.ChannelLocal {
+			_ = c.applyClaudeSplitRoutingCheck(ctx, cfg, port, &exitInfo, false)
+		}
+	}
+
+	if !exitInfo.Reachable {
+		core.ClearVerifiedExit()
+		core.AppendEvent("block", "阻止"+what.short+"启动", exitInfo.Message)
+		return 0, core.ExitInfo{}, fmt.Errorf("%s，已阻止%s", exitInfo.Message, what.name)
+	}
+	if cfg.BlockRestrictedRegions && exitInfo.Restricted {
+		core.ClearVerifiedExit()
+		core.AppendEvent("block", "地域红线拦截"+what.short, fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.DisplayIP()))
+		if cfg.ChannelMode == core.ChannelLocal {
+			claude := exitInfo
+			if general.Restricted {
+				claude = waitForExit(c.probeSite(ctx, port, claudeMainSite))
+			}
+			if why := splitRouteProblem(claudeMainSite, claude, general); why != "" {
+				return 0, core.ExitInfo{}, errors.New(why)
+			}
+		}
+		return 0, core.ExitInfo{}, fmt.Errorf("当前节点位于受限高危地区 [%s · %s]，请切换至美/日/新等支持地区后再%s", exitInfo.CountryName, exitInfo.DisplayIP(), what.name)
+	}
+	if !exitInfo.Restricted {
+		_ = core.SaveVerifiedExit(cfg, port, exitInfo)
+	}
+	return port, exitInfo, nil
+}
+
+// resumeOnGoodExit lets Claude go on if it was stopped, as the exit has just been verified.
+func (c *Controller) resumeOnGoodExit() {
+	if c.isFrozen() {
+		c.adapter.ThawClaudeDesktop()
+		c.clearFrozen()
+	}
+	c.clearGatewaySoftBlock()
 }
 
 func (c *Controller) isSelfExecutable(targetBin string) bool {
@@ -3165,9 +3200,10 @@ func (c *Controller) probeTerminalExit(ctx context.Context, cfg core.Config, por
 	const site = "anthropic.com" // has its API
 	answer := c.probeSite(ctx, port, site)
 	general := cliProbeExitFn(ctx, port)
-	exit := strictExit(waitForExit(answer), general)
-	if exit.Restricted && general.Reachable && !general.Restricted {
-		exit.Message = fmt.Sprintf("%s 走的是%s节点，其他网站走的是%s。请在代理软件的规则里，把 claude.ai、claude.com 和 anthropic.com 分到同一个合规节点", site, exit.CountryName, general.CountryName)
+	claude := waitForExit(answer)
+	exit := strictExit(claude, general)
+	if why := splitRouteProblem(site, claude, general); why != "" {
+		exit.Message = why
 	}
 	return exit
 }

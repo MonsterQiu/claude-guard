@@ -35,7 +35,8 @@ func isClaudeProgram(path string) bool {
 }
 
 // watchMachine records the packets that leave this machine, each with the process it comes from, and
-// the processes that start. The function it returns ends that and reads it.
+// the processes that start. The function it returns ends that and reads it. The connections of
+// Claude's updater do not show up among the sockets that lsof lists.
 func watchMachine(t *testing.T) func() *realLog {
 	t.Helper()
 	dir := t.TempDir()

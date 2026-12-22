@@ -1258,9 +1258,14 @@ func CleanupStaleUpdateFiles(exePath string) {
 }
 
 // postExitBundleSwapScript mirrors mygo's installAfterExit helper: waits for the running PID to exit,
-// atomically swaps the macOS .app bundle with rollback on failure, cleans up the staging directory,
-// and opens the app again (with opener, /usr/bin/open) when RequestUpdateRelaunch asked for it by
-// creating work/relaunch. The app reopens even when the swap failed, as the old version.
+// atomically swaps the macOS .app bundle with rollback on failure, and opens the app again (with
+// opener, /usr/bin/open) when RequestUpdateRelaunch asked for it by creating work/relaunch. The app
+// reopens even when the swap failed, as the old version.
+//
+// The old version stays in the work directory, marked by work/swapped, for the new one to delete
+// (CleanupStaleBundleSwaps). From macOS 13 on only programs of the same developer may change or
+// delete a notarized app, and the user is told when another one tries: rm would be one. Renaming
+// the bundle as a whole is no such change.
 const postExitBundleSwapScript = `pid=$1 target=$2 new=$3 work=$4 opener=$5
 trap '' HUP TERM
 while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
@@ -1269,7 +1274,7 @@ if mv "$target" "$work/old"; then
 fi
 relaunch=
 if [ -e "$work/relaunch" ]; then relaunch=1; fi
-rm -rf "$work"
+if [ -e "$work/old" ]; then : > "$work/swapped"; else rm -rf "$work"; fi
 if [ -n "$relaunch" ]; then exec "$opener" "$target"; fi
 `
 
@@ -1316,9 +1321,10 @@ func RequestUpdateRelaunch() bool {
 	return true
 }
 
-// CleanupStaleBundleSwaps removes the work directories of macOS updates whose helper never ran
-// (the session ended first, say) next to the app bundle that exePath runs from, once they are
-// older than a few minutes and so belong to no swap in progress.
+// CleanupStaleBundleSwaps removes the work directories of macOS updates next to the app bundle that
+// exePath runs from: those whose swap is done, with the version it replaced, and those whose helper
+// never ran (the session ended first, say), once they are older than a few minutes and so belong
+// to no swap in progress.
 func CleanupStaleBundleSwaps(exePath string, now time.Time) {
 	resolved := exePath
 	if real, err := filepath.EvalSymlinks(exePath); err == nil {
@@ -1330,7 +1336,12 @@ func CleanupStaleBundleSwaps(exePath string, now time.Time) {
 	}
 	matches, _ := filepath.Glob(filepath.Join(filepath.Dir(bundle), "."+filepath.Base(bundle)+".update-*"))
 	for _, m := range matches {
-		if st, err := os.Stat(m); err == nil && st.IsDir() && now.Sub(st.ModTime()) > 10*time.Minute {
+		st, err := os.Stat(m)
+		if err != nil || !st.IsDir() {
+			continue
+		}
+		_, swapErr := os.Stat(filepath.Join(m, "swapped"))
+		if swapErr == nil || now.Sub(st.ModTime()) > 10*time.Minute {
 			_ = os.RemoveAll(m)
 		}
 	}

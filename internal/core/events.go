@@ -8,11 +8,11 @@ import (
 	"time"
 )
 
-const maxGuardEvents = 30
+const maxGuardEvents = 200
 
 var eventsMu sync.Mutex
 
-// AppendEvent records a new protection event into ~/.furci/events.jsonl (capped at the latest 30 entries).
+// AppendEvent records a new protection event into ~/.furci/events.jsonl (capped at the latest maxGuardEvents).
 func AppendEvent(level, title, detail string) {
 	eventsMu.Lock()
 	defer eventsMu.Unlock()

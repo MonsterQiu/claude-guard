@@ -47,6 +47,7 @@ var knownPast = []struct {
 	{"Claude", "downloads.claude.ai", false},
 	// Installed as an MSIX package, Claude has Windows itself fetch its updates.
 	{`\svchost.exe`, "downloads.claude.ai", false},
+	// The service of that package asks DigiCert whether a certificate has been revoked.
 	{`\cowork-svc.exe`, ":80", false},
 }
 

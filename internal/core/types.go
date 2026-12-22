@@ -8,7 +8,7 @@ import (
 // Version is the dev-build fallback; release builds inject the version via
 // -ldflags "-X furci/internal/core.Version=…" (scripts/package.sh),
 // taken from the git tag or mygo.json.
-var Version = "1.5.3"
+var Version = "1.6.0"
 
 const (
 	TimezoneAuto   = "auto"
@@ -426,6 +426,7 @@ type StatusSnapshot struct {
 	ClaudeAppInstalled      bool     `json:"claudeAppInstalled"`
 	ClaudeAppRunning        bool     `json:"claudeAppRunning"`
 	ClaudeAppFrozen         bool     `json:"claudeAppFrozen"`
+	BrowserName             string   `json:"browserName"`                  // for the protected browser, "" without one
 	ElevationAvailable      bool     `json:"elevationAvailable,omitempty"` // kernel filters need administrator rights (Windows)
 	LastEventSummary        string   `json:"lastEventSummary,omitempty"`
 	EventCount              int      `json:"eventCount"`

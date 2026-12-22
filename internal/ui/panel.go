@@ -132,6 +132,7 @@ type DesktopUI struct {
 	confirmQuitWithClaude bool
 	confirmRestartUpdate  bool
 	cutOff                string // whom the quit or restart being confirmed cuts off, see cutOffByQuit
+	openedLink            string // the copied link that triggerOpenBrowser opened last
 	restartPromptTitle    string
 	restartPromptBody     string
 	restartPromptConfirm  string
@@ -902,7 +903,7 @@ func (d *DesktopUI) report(tn tone, text string) {
 	d.noticeSeq++
 	d.logEvent(tn, text)
 	if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
-		title := map[tone]string{toneGood: "Furci ✓", toneWarn: "Furci · 注意", toneBad: "Furci · 已拦截"}[tn]
+		title := map[tone]string{toneGood: "Furci ✓", toneWarn: "Furci · 注意", toneBad: "Furci · 注意"}[tn]
 		if title == "" {
 			title = "Furci"
 		}
@@ -973,6 +974,9 @@ func (d *DesktopUI) cutOffByQuit() string {
 		}
 		if editors > 0 {
 			who = append(who, fmt.Sprintf("编辑器里的 %d 个 Claude", editors))
+		}
+		if d.snap.Enabled && d.ctrl.BrowserRunning() {
+			who = append(who, "Claude 网页版")
 		}
 	}
 	return strings.Join(who, "、")
@@ -1126,6 +1130,9 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 		{Label: "安全打开 Claude", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.triggerOpenClaude()
 		}},
+		{Label: "登录 / 网页版", Click: func(*mygo.MenuItem, *mygo.Window) {
+			d.triggerOpenBrowser()
+		}},
 		profilesMenu(d.profiles, d.busy, d.triggerLaunchProfile),
 		{Label: "运行防漏自检", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.page = pageDiag
@@ -1240,7 +1247,7 @@ func (d *DesktopUI) View(c *ui.Context) {
 
 	if choice := ui.AlertDialog(c, &d.confirmUninstall,
 		"还原并清除保护配置？",
-		"将关闭保护、移除终端与编辑器包装器、取消开机自启并清空本地设置。",
+		"将关闭保护、移除终端与编辑器包装器、取消开机自启并清空本地设置。分身和「登录 / 网页版」里的登录状态也会删除，无法恢复。",
 		"取消", "还原",
 	); choice == 1 {
 		d.triggerUninstall()
@@ -1561,6 +1568,20 @@ func (d *DesktopUI) headerUpdateButton(c *ui.Context, p palette) {
 	}
 }
 
+// headerBrowserButton is only an icon while there is an update: a small window has no room for both.
+func (d *DesktopUI) headerBrowserButton(c *ui.Context, p palette) {
+	const label = "登录 / 网页版"
+	var b ui.Element
+	if update, _ := d.updateButtonLabel(); update != "" {
+		b = iconButton(c, p, GlobeSVG, label, false, d.busy).Tooltip(label + "\n" + browserTip)
+	} else {
+		b = button(c, p, buttonPlain, GlobeSVG, label, d.busy).Tooltip(browserTip)
+	}
+	if b.Clicked() {
+		d.triggerOpenBrowser()
+	}
+}
+
 func (d *DesktopUI) pageHeader(c *ui.Context, p palette) {
 	e := d.currentEntry()
 	h := ui.Row(c).MinHeight(68).Padding(20, 28, 12, 28).AlignItems(ui.Center).Gap(10)
@@ -1576,6 +1597,7 @@ func (d *DesktopUI) pageHeader(c *ui.Context, p palette) {
 				d.triggerRefresh()
 			}
 			if d.page == pageOverview {
+				d.headerBrowserButton(c, p)
 				if button(c, p, buttonPrimary, LaunchSVG, "打开 Claude", d.busy).Clicked() {
 					d.triggerOpenClaude()
 				}
@@ -2395,6 +2417,39 @@ func (d *DesktopUI) handleOpenClaudeResult(outcome platform.OpenClaudeOutcome, e
 	default:
 		d.report(toneGood, "已安全启动 Claude")
 	}
+}
+
+const browserTip = "在单独的浏览器窗口里打开 claude.ai，和 Claude 走同一个出口。先复制 Claude 的登录链接再点，会直接打开那个链接"
+
+// triggerOpenBrowser opens claude.ai in the protected browser, or the link to Claude that the user has
+// copied, as the one Claude Code shows to sign in. Each is opened once: the next click is for claude.ai.
+func (d *DesktopUI) triggerOpenBrowser() {
+	if d.busy {
+		return
+	}
+	link := core.ClaudeLink(mygo.Clipboard.ReadText())
+	if link == d.openedLink {
+		link = ""
+	}
+	d.busy = true
+	d.progress("正在核验出口并打开浏览器…")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		name, err := d.ctrl.OpenBrowser(ctx, link)
+		d.dispatchUI(func() {
+			d.busy = false
+			switch {
+			case err != nil:
+				d.report(toneBad, err.Error())
+			case link != "":
+				d.openedLink = link
+				d.report(toneGood, "已在单独的 "+name+" 窗口里打开你复制的链接")
+			default:
+				d.report(toneGood, "已在单独的 "+name+" 窗口里打开 claude.ai")
+			}
+		})
+	}()
 }
 
 func (d *DesktopUI) triggerUninstall() {

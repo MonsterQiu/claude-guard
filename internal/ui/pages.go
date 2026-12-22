@@ -834,7 +834,7 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 				if d.snap.LeakEnforcedByKernel {
 					badge(c, p, toneGood, "内核规则已生效 (WFP)")
 				} else {
-					badge(c, p, toneGood, "已启用")
+					badge(c, p, toneWarn, "未生效")
 				}
 			})
 		}
@@ -916,6 +916,21 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 			if toggleSwitch(c, p, &d.guardDeskOn, label, d.busy).
 				Tooltip(tip).Changed() {
 				d.triggerPolicyToggle("guardDesktop", d.guardDeskOn)
+			}
+		})
+	})
+
+	section(c, p, "登录与网页版", nil, func() {
+		if d.snap.BrowserName == "" {
+			descRow(c, p, "受保护的浏览器", "需要 Chrome 或 Edge，Safari 和火狐不支持", func() {
+				badge(c, p, toneNeutral, "未安装")
+			})
+			return
+		}
+		desc := "用单独的 " + d.snap.BrowserName + " 窗口登录 Claude 或使用网页版，和 Claude 走同一个出口"
+		descRow(c, p, "受保护的浏览器", desc, func() {
+			if button(c, p, buttonPlain, GlobeSVG, "打开", d.busy).Tooltip(browserTip).Clicked() {
+				d.triggerOpenBrowser()
 			}
 		})
 	})
@@ -1194,6 +1209,8 @@ func (d *DesktopUI) updateSummary() string {
 	}
 }
 
+const guideURL = "https://github.com/MonsterQiu/claude-guard/blob/main/docs/GUIDE.md"
+
 func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 	section(c, p, "软件更新", nil, func() {
 		descRow(c, p, "当前版本 v"+core.Version, d.updateSummary(), func() {
@@ -1226,6 +1243,14 @@ func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 	})
 
 	section(c, p, "关于", nil, func() {
+		descRow(c, p, "使用说明", "设置、登录和常见问题，带截图", func() {
+			if button(c, p, buttonPlain, nil, "打开", false).Clicked() {
+				if err := mygo.Shell.OpenExternal(guideURL); err != nil {
+					d.report(toneBad, "打不开浏览器，请自己访问 "+guideURL)
+				}
+			}
+		})
+		rowSeparator(c, p)
 		kvRow(c, p, "平台", runtime.GOOS+" / "+runtime.GOARCH, false)
 		rowSeparator(c, p)
 		kvRow(c, p, "配置目录", core.HomeDir(), true)
