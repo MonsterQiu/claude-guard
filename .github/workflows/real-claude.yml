@@ -64,11 +64,19 @@ jobs:
           name: windows-${{ matrix.package }}
           path: out
 
-  webrtc:
-    name: WebRTC on Windows
-    if: contains(github.event.head_commit.message, '[rtc]')
+  try:
+    name: Try things on Windows (${{ matrix.package }})
+    if: contains(github.event.head_commit.message, '[try]')
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: exe
+            run: TestExp|TestRealWebRTC
+          - package: msix
+            run: TestExpUpdater
     env:
       REAL_CLAUDE_OUT: ${{ github.workspace }}\out
     steps:
@@ -80,14 +88,35 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force $env:REAL_CLAUDE_OUT | Out-Null
-          winget install --id Anthropic.Claude --accept-source-agreements --accept-package-agreements --disable-interactivity | Select -Last 3
+          $ProgressPreference = 'SilentlyContinue'
+          if ('${{ matrix.package }}' -eq 'exe') {
+            winget install --id Anthropic.Claude --accept-source-agreements --accept-package-agreements --disable-interactivity | Select -Last 3
+          } else {
+            Invoke-WebRequest https://downloads.claude.ai/releases/win32/x64/19.39161.4/Claude-bdcc341237f0c18e7a65968e2f60a781969860d6.msix -OutFile $env:RUNNER_TEMP\Claude.msix
+            Add-AppxPackage $env:RUNNER_TEMP\Claude.msix
+          }
+          pktmon filter remove
+          pktmon filter add http -p 80
+          pktmon start --capture --comp nics --pkt-size 700 --file-name "$env:RUNNER_TEMP\pkt.etl"
       - name: Run it under Furci
         shell: pwsh
-        run: go test -tags realclaude -run TestRealWebRTC -v -timeout 15m ./internal/platform/
+        run: go test -tags realclaude -run '${{ matrix.run }}' -v -timeout 20m ./internal/platform/
+      - name: Collect
+        if: always()
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          pktmon stop
+          pktmon etl2pcap "$env:RUNNER_TEMP\pkt.etl" --out "$env:RUNNER_TEMP\port80.pcapng" | Select -Last 2
+          # Only where it went: the machine's own talk with its host is not for anyone else.
+          $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$env:RUNNER_TEMP\port80.pcapng"))
+          [regex]::Matches($text, '(?:GET|HEAD|POST) ([^ ?]+)[^\r\n]* HTTP/1\.1\r\n(?:[^\r\n]+\r\n){0,12}?Host: ([^\r\n]+)') | ForEach-Object { $_.Groups[2].Value + $_.Groups[1].Value } | Where-Object { $_ -notmatch '^(168\.63\.129\.16|169\.254\.169\.254)' } | Group-Object | Format-Table Count, Name -AutoSize | Out-String -Width 200
+          Get-ChildItem -Recurse -Filter main*.log $env:LOCALAPPDATA\Claude, $env:APPDATA\Claude, $env:LOCALAPPDATA\Packages\Claude_* -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName; Copy-Item $_.FullName (Join-Path $env:REAL_CLAUDE_OUT ("log-" + $_.Name)) }
+          Get-ChildItem $env:LOCALAPPDATA\AnthropicClaude\*.log -ErrorAction SilentlyContinue | Copy-Item -Destination $env:REAL_CLAUDE_OUT
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: webrtc
+          name: try-${{ matrix.package }}
           path: out
 
   macos:

@@ -83,6 +83,12 @@ func TestRealWebRTCWindows(t *testing.T) {
 			screenshot(t, name+"-3")
 		}
 		writeTables(t, name, start, stop(), rec, isClaudeProgram)
+		for range 60 { // an update under way
+			if out, _ := exec.Command("tasklist", "/FI", "IMAGENAME eq Update.exe").Output(); !strings.Contains(string(out), "Update.exe") {
+				break
+			}
+			time.Sleep(2 * time.Second)
+		}
 		w.TerminateClaudeDesktop()
 		_ = exec.Command("taskkill", "/F", "/IM", "msedge.exe").Run()
 	}
