@@ -32,9 +32,18 @@ var claudeEcosystemDomains = []string{
 	"recaptcha.net",
 	"gstatic.com",
 	"accounts.google.com",
+	"accounts.youtube.com", // a step on the way through Google's sign-in
 	"oauth2.googleapis.com",
 	"www.google.com",
 	"appleid.apple.com",
+	"appleid.cdn-apple.com", // the scripts of Apple's sign-in form
+	"idmsa.apple.com",
+	// SSO leads to the company's own sign-in page, which may be anywhere: here are Microsoft's and Okta's.
+	"login.microsoftonline.com",
+	"msauth.net",
+	"msftauth.net",
+	"okta.com",
+	"oktacdn.com",
 	"withpersona.com",
 	"intercom.io",
 	"intercomcdn.com",
@@ -53,6 +62,9 @@ var claudeEcosystemDomains = []string{
 	"cloudflare.com",
 	"www.cloudflare.com",
 }
+
+// claudeSites are the sites, with their subdomains, on which people sign in to Claude and use it.
+var claudeSites = []string{"claude.ai", "claude.com", "anthropic.com"}
 
 // claudeCoreHosts are the sites Claude cannot do without, and which are known to be up. Whether a
 // proxy or a node works for Claude is judged by them alone: any other site may be down, slow or
@@ -108,6 +120,30 @@ func IsClaudeEcosystemHost(host string) bool {
 		}
 	}
 	return false
+}
+
+// ClaudeLink returns the link that text consists of if it is an https one to a site of Claude's, as
+// the sign-in link of Claude Code or of an e-mail, and "" otherwise.
+func ClaudeLink(text string) string {
+	if len(text) > 8<<10 {
+		return "" // a document, not a link
+	}
+	link := strings.Join(strings.Fields(text), "") // a terminal breaks a long link into lines
+	// Browsers and Go do not read every malformed link alike, so it has to be a proper one.
+	if strings.ContainsFunc(link, func(r rune) bool { return r <= ' ' || r > '~' || strings.ContainsRune("\"<>\\^`{|}", r) }) {
+		return ""
+	}
+	u, err := url.Parse(link)
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return ""
+	}
+	host := strings.ToLower(u.Host)
+	for _, site := range claudeSites {
+		if host == site || strings.HasSuffix(host, "."+site) {
+			return link
+		}
+	}
+	return ""
 }
 
 // TrafficPath returns the path to ~/.furci/traffic.json.

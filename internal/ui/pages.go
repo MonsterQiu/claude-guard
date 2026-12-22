@@ -919,6 +919,21 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 			}
 		})
 	})
+
+	section(c, p, "登录与网页版", nil, func() {
+		if d.snap.BrowserName == "" {
+			descRow(c, p, "受保护的浏览器", "需要 Chrome 或 Edge，Safari 和火狐不支持", func() {
+				badge(c, p, toneNeutral, "未安装")
+			})
+			return
+		}
+		desc := "用单独的 " + d.snap.BrowserName + " 窗口登录 Claude 或使用网页版，和 Claude 走同一个出口"
+		descRow(c, p, "受保护的浏览器", desc, func() {
+			if button(c, p, buttonPlain, GlobeSVG, "打开", d.busy).Tooltip(browserTip).Clicked() {
+				d.triggerOpenBrowser()
+			}
+		})
+	})
 }
 
 // ── 诊断 Diagnostics ─────────────────────────────────────────────────────────

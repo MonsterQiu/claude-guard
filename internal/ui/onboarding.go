@@ -103,7 +103,7 @@ func (d *DesktopUI) onboardingCard(c *ui.Context, p palette) {
 			d.onboardingTestRow(c, p)
 		})
 
-		onboardingStep(c, p, 3, step, "开启防护", "保存节点并打开防直连保护，之后打开 Claude 即可使用", func() {
+		onboardingStep(c, p, 3, step, "开启防护", "保存节点并打开防直连保护。还没登录 Claude 的话，点右上角「登录 / 网页版」", func() {
 			if step < 2 {
 				return
 			}

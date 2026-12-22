@@ -895,6 +895,7 @@ func renderPreviewFiles(outDir string) int {
 		ClaudeAppPath:           "/Applications/Claude.app",
 		ClaudeAppInstalled:      true,
 		ClaudeAppRunning:        true,
+		BrowserName:             "Chrome",
 		KernelLockMode:          "macOS Seatbelt 内核级防直连 + 路由断连急停",
 		UpdatedAt:               "19:18:00",
 		ProxyAppName:            "Shadowrocket",
@@ -934,6 +935,9 @@ func renderPreviewFiles(outDir string) int {
 	snapNew.ProxyAppName = ""
 	snapNew.RoutePathSummary = ""
 	snapNew.TotalTrafficBytes, snapNew.TodayTrafficBytes = 0, 0
+
+	snapNoBrowser := snapOn
+	snapNoBrowser.BrowserName = ""
 
 	snapElevate := snapOn
 	snapElevate.Platform = "windows"
@@ -1087,6 +1091,7 @@ func renderPreviewFiles(outDir string) int {
 		{"profiles_dark", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, Dark: true, Events: events}},
 		{"guard", uiapp.Preview{Snap: snapOn, Page: "guard", Events: events}},
 		{"guard_windows_elevate", uiapp.Preview{Snap: snapElevate, Page: "guard", Events: events}},
+		{"guard_no_browser_dark", uiapp.Preview{Snap: snapNoBrowser, Page: "guard", Events: events, Dark: true}},
 		{"diagnostics", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Feedback: okMsg, Tone: 1, Test: test, Events: events, History: history}},
 		{"diagnostics_dark", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Test: test, Events: events, Dark: true}},
 		{"diagnostics_unverified", uiapp.Preview{Snap: snapLocal, Page: "diagnostics", Test: unverified, Events: events,
