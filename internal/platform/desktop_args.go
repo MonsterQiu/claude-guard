@@ -13,7 +13,10 @@ const (
 	// resolve all external hostnames remotely over the HTTP/SOCKS5 proxy without
 	// triggering Claude Desktop 18.19841.1+'s CLI switch blocklist.
 	desktopProxyBypassFlag = "--proxy-bypass-list=localhost;127.0.0.1;[::1]"
-	desktopWebRTCFlag      = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+	// desktopWebRTCFlag is meant to keep WebRTC from sending UDP past the proxy. Claude 19.39161 does
+	// not know it: asked for a WebRTC connection, its page learned the real address. On Windows the
+	// kernel filters stop that, on macOS nothing does.
+	desktopWebRTCFlag = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
 )
 
 // claudeDesktopChromiumArgs builds the Electron/Chromium CLI flags passed to
