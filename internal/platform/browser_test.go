@@ -169,6 +169,37 @@ func TestOpenBrowser(t *testing.T) {
 	}
 }
 
+// Where the proxy client has one node for Claude and another for the rest, the user hears which to
+// change, whether it is Claude or its site in the browser that they open.
+func TestRefusalNamesTheRouteToChange(t *testing.T) {
+	us, hk := exitIn("US", "203.0.113.1"), exitIn("HK", "192.0.2.9")
+	for _, tt := range []struct {
+		name            string
+		claude, general core.ExitInfo
+		want            string
+	}{
+		{"only the rest is restricted", us, hk, "Claude 的网站走的是美国，但其他网站走的是中国香港"},
+		{"only claude.ai is restricted", hk, us, "claude.ai 走的是中国香港节点，其他网站走的是美国。请在代理软件的规则里"},
+		{"both are restricted", hk, hk, "当前节点位于受限高危地区 [中国香港 · 192.0.2.9]"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, a := browserController(t, tt.general)
+			c.domainTraceFn = func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
+				return core.DomainTraceResult{Reachable: true, Country: tt.claude.CountryCode, RawIP: tt.claude.RawIP}
+			}
+			if _, err := c.OpenBrowser(t.Context(), ""); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("the browser: %v, want %q", err, tt.want)
+			}
+			if err := c.OpenClaudeDesktop(t.Context()); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("Claude: %v, want %q", err, tt.want)
+			}
+			if len(a.starts) != 0 || a.launches != 0 {
+				t.Error("it was opened")
+			}
+		})
+	}
+}
+
 // The profile keeps what the browser has stored there, and has the settings without a switch.
 func TestBrowserSettings(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "a", "chrome")

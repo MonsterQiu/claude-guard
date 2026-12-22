@@ -507,12 +507,16 @@ func strictExit(claude, general core.ExitInfo) core.ExitInfo {
 	return claude
 }
 
-// onlyClaudeAllowed says what to change if the user has seen to a fit node for Claude's sites, but
-// everything else goes out in a restricted region, and is "" otherwise. Claude uses other sites, too.
-func onlyClaudeAllowed(claude, general core.ExitInfo) string {
-	if !general.Restricted || !claude.Reachable || claude.Restricted {
+// splitRouteProblem says what to change in the proxy client if it sends Claude's site over one node and
+// everything else over another, and just one of the two is in a restricted region. Otherwise it is "".
+func splitRouteProblem(site string, claude, general core.ExitInfo) string {
+	switch {
+	case !claude.Reachable || !general.Reachable || claude.Restricted == general.Restricted:
 		return ""
+	case claude.Restricted:
+		return fmt.Sprintf("%s 走的是%s节点，其他网站走的是%s。请在代理软件的规则里，把 claude.ai、claude.com 和 anthropic.com 分到同一个合规节点", site, claude.CountryName, general.CountryName)
 	}
+	// Claude uses other sites, too.
 	return fmt.Sprintf("Claude 的网站走的是%s，但其他网站走的是%s，而 Claude 也会用到其他网站。请在代理软件里，把默认节点也换到支持的地区", claude.CountryName, general.CountryName)
 }
 
@@ -3050,7 +3054,7 @@ func (c *Controller) verifyExit(ctx context.Context, cfg core.Config, what openi
 		return 0, core.ExitInfo{}, fmt.Errorf("未检测到运行中的代理软件，已阻止%s，防止真实 IP 直连暴露", what.name)
 	}
 
-	var exitInfo core.ExitInfo
+	var exitInfo, general core.ExitInfo // general is that of any site, exitInfo the one that counts
 	reused := false
 	if reuseFreshExit && !c.isFrozen() {
 		if cached, ok := c.loadFreshExit(cfg, port, localProxy, 30*time.Second); ok {
@@ -3065,6 +3069,7 @@ func (c *Controller) verifyExit(ctx context.Context, cfg core.Config, what openi
 		if core.IsGuardRelayPort(port) {
 			exitInfo.Protocol = core.ProtoHTTP
 		}
+		general = exitInfo
 		if exitInfo.Reachable && !exitInfo.Restricted && cfg.ChannelMode == core.ChannelLocal {
 			_ = c.applyClaudeSplitRoutingCheck(ctx, cfg, port, &exitInfo, false)
 		}
@@ -3079,7 +3084,11 @@ func (c *Controller) verifyExit(ctx context.Context, cfg core.Config, what openi
 		core.ClearVerifiedExit()
 		core.AppendEvent("block", "地域红线拦截"+what.short, fmt.Sprintf("%s (%s)", exitInfo.CountryName, exitInfo.DisplayIP()))
 		if cfg.ChannelMode == core.ChannelLocal {
-			if why := onlyClaudeAllowed(waitForExit(c.probeSite(ctx, port, claudeMainSite)), exitInfo); why != "" {
+			claude := exitInfo
+			if general.Restricted {
+				claude = waitForExit(c.probeSite(ctx, port, claudeMainSite))
+			}
+			if why := splitRouteProblem(claudeMainSite, claude, general); why != "" {
 				return 0, core.ExitInfo{}, errors.New(why)
 			}
 		}
@@ -3193,10 +3202,8 @@ func (c *Controller) probeTerminalExit(ctx context.Context, cfg core.Config, por
 	general := cliProbeExitFn(ctx, port)
 	claude := waitForExit(answer)
 	exit := strictExit(claude, general)
-	if why := onlyClaudeAllowed(claude, general); why != "" {
+	if why := splitRouteProblem(site, claude, general); why != "" {
 		exit.Message = why
-	} else if exit.Restricted && general.Reachable && !general.Restricted {
-		exit.Message = fmt.Sprintf("%s 走的是%s节点，其他网站走的是%s。请在代理软件的规则里，把 claude.ai、claude.com 和 anthropic.com 分到同一个合规节点", site, exit.CountryName, general.CountryName)
 	}
 	return exit
 }
