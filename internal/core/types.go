@@ -476,4 +476,9 @@ type SelfTestResult struct {
 	ProxyDetail       string        `json:"proxyDetail"`
 	RouteDetail       string        `json:"routeDetail"`
 	Purity            *PurityResult `json:"purity,omitempty"`
+	// DesktopDetail is what to know of Claude Desktop where the kernel does not keep it from going
+	// online directly, as on macOS, and "" elsewhere. DesktopCovered: what it sends past the gateway
+	// goes through the system's proxy or a TUN.
+	DesktopDetail  string `json:"desktopDetail,omitempty"`
+	DesktopCovered bool   `json:"desktopCovered,omitempty"`
 }

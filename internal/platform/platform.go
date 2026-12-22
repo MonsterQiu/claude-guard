@@ -74,6 +74,13 @@ type autoStartSwitch interface {
 	AutoStartSwitchedOff() bool
 }
 
+// desktopGapAdapter is an adapter of a system whose kernel does not keep Claude Desktop from going
+// online past the gateway, as macOS. Claude does so to update itself, and then heeds nothing but the
+// system's proxy. DesktopGapCovered reports whether there is one, or a TUN.
+type desktopGapAdapter interface {
+	DesktopGapCovered() bool
+}
+
 type idePassthroughExecutor interface {
 	ExecPassthroughClaudeIDE(realClaude string, args []string) int
 }
@@ -2579,6 +2586,14 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 		ProxyPort:         port,
 		DirectDetail:      directDetail,
 		IPv6Detail:        ipv6Detail,
+	}
+	if gap, ok := c.adapter.(desktopGapAdapter); ok && c.adapter.FindClaudeDesktopApp() != "" {
+		res.DesktopCovered = gap.DesktopGapCovered()
+		if res.DesktopCovered {
+			res.DesktopDetail = "它检查更新时只认系统代理；现在系统代理或虚拟网卡开着，不会直连"
+		} else {
+			res.DesktopDetail = "它检查更新时只认系统代理，会用真实 IP 直连，macOS 拦不住。请在代理软件里打开「系统代理」或「虚拟网卡」"
+		}
 	}
 
 	if !portOpen {

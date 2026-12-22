@@ -345,6 +345,29 @@ func TestCheckItemsVerdicts(t *testing.T) {
 		}
 	}
 
+	// macOS: the kernel stops only the Claude in a terminal, and the report says so.
+	mac := &DesktopUI{snap: core.StatusSnapshot{Platform: "darwin"}, lastTest: &core.SelfTestResult{
+		DirectVerified: true, DirectLeakBlocked: true, IPv6Verified: true, IPv6LeakBlocked: true, ProxyPassOK: true, RouteConsistent: true,
+		DirectDetail: "ok", IPv6Detail: "ok", ProxyDetail: "ok", RouteDetail: "ok", DesktopDetail: "why",
+	}}
+	for covered, want := range map[bool]struct {
+		row    checkItem
+		tone   tone
+		report string
+	}{
+		false: {checkItem{name: "Claude 桌面端", result: "更新时会直连", detail: "why", tone: toneWarn}, toneWarn, "桌面端更新时会直连"},
+		true:  {checkItem{name: "Claude 桌面端", result: "更新也走代理", detail: "why", tone: toneGood}, toneGood, "自检通过，终端的直连已阻断"},
+	} {
+		mac.lastTest.DesktopCovered = covered
+		items := mac.checkItems()
+		if items[0].name != "IPv4 直连阻断（终端）" || items[1].name != "IPv6 直连阻断（终端）" || items[2] != want.row {
+			t.Errorf("covered: %v, the checks are %+v", covered, items[:3])
+		}
+		if tn, text := mac.selfTestReport(*mac.lastTest); tn != want.tone || !strings.Contains(text, want.report) {
+			t.Errorf("covered: %v, reported as %v %q", covered, tn, text)
+		}
+	}
+
 	// Unverified drills warn, never pass; a leak fails; an inconsistent route fails.
 	mixed := verdicts(&core.SelfTestResult{
 		DirectVerified: false, IPv6Verified: true, IPv6LeakBlocked: false,

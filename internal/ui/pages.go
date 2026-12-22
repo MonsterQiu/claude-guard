@@ -951,8 +951,12 @@ func (d *DesktopUI) checkItems() []checkItem {
 		return nil
 	}
 	var items []checkItem
+	of := "" // on macOS, the kernel's block covers just this
+	if d.snap.Platform == "darwin" {
+		of = "（终端）"
+	}
 
-	v4 := checkItem{name: "IPv4 直连阻断", detail: res.DirectDetail}
+	v4 := checkItem{name: "IPv4 直连阻断" + of, detail: res.DirectDetail}
 	switch {
 	case !res.DirectVerified:
 		v4.result, v4.tone = "未验证", toneWarn
@@ -969,7 +973,7 @@ func (d *DesktopUI) checkItems() []checkItem {
 	items = append(items, v4)
 
 	if res.IPv6Detail != "" {
-		v6 := checkItem{name: "IPv6 直连阻断", detail: res.IPv6Detail}
+		v6 := checkItem{name: "IPv6 直连阻断" + of, detail: res.IPv6Detail}
 		switch {
 		case !res.IPv6Verified:
 			v6.result, v6.tone = "未验证", toneWarn
@@ -984,6 +988,14 @@ func (d *DesktopUI) checkItems() []checkItem {
 			v6.result, v6.tone = "失败", toneBad
 		}
 		items = append(items, v6)
+	}
+
+	if res.DesktopDetail != "" {
+		app := checkItem{name: "Claude 桌面端", detail: res.DesktopDetail, result: "更新时会直连", tone: toneWarn}
+		if res.DesktopCovered {
+			app.result, app.tone = "更新也走代理", toneGood
+		}
+		items = append(items, app)
 	}
 
 	exit := checkItem{name: "代理出口", detail: res.ProxyDetail, result: "异常", tone: toneWarn}
