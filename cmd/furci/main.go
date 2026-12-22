@@ -87,6 +87,10 @@ func main() {
 		}
 	}
 
+	if len(os.Args) == 2 && platform.CalledAsBrowser(os.Args[1]) {
+		os.Exit(platform.NewController(selfExe, nil).OpenLink(os.Args[1]))
+	}
+
 	showOnLaunch := true
 	for _, arg := range os.Args[1:] {
 		if arg == "--tray-only" || arg == "--silent" {
@@ -470,6 +474,9 @@ func runCLI(selfExe, sub string, args []string) int {
 			fmt.Printf("[3/5] 代理出口核验: %s — %s\n", proxyLbl, res.ProxyDetail)
 			fmt.Printf("[4/5] 分流路由一致: %s — %s\n", routeLbl, res.RouteDetail)
 			fmt.Printf("[5/5] 节点纯净评级: %s — %s\n", purityLbl, purityDetail)
+			if res.DesktopDetail != "" {
+				fmt.Printf("Claude 桌面端: %s — %s\n", statusLabel(true, res.DesktopCovered), res.DesktopDetail)
+			}
 		}
 	case "uninstall":
 		if err := ctrl.UninstallAll(); err != nil {
@@ -896,7 +903,7 @@ func renderPreviewFiles(outDir string) int {
 		ClaudeAppInstalled:      true,
 		ClaudeAppRunning:        true,
 		BrowserName:             "Chrome",
-		KernelLockMode:          "macOS Seatbelt 内核级防直连 + 路由断连急停",
+		KernelLockMode:          "macOS Seatbelt 内核级防直连（终端 claude）+ 路由断连急停",
 		UpdatedAt:               "19:18:00",
 		ProxyAppName:            "Shadowrocket",
 		RoutePathSummary:        "经 Shadowrocket (:7890) 借道",
@@ -994,6 +1001,10 @@ func renderPreviewFiles(outDir string) int {
 		RouteDetail:       "claude.ai 路由出口与主节点一致",
 		Purity:            purityGood,
 	}
+	macTest := *test
+	macTest.DesktopDetail = "它检查更新时只认系统代理，会用真实 IP 直连，macOS 拦不住。请在代理软件里打开「系统代理」或「虚拟网卡」"
+	snapMac := snapLocal
+	snapMac.Platform = "darwin"
 	unverified := &core.SelfTestResult{
 		DirectVerified:  false,
 		IPv6Verified:    false,
@@ -1102,6 +1113,7 @@ func renderPreviewFiles(outDir string) int {
 		{"diagnostics_dark", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Test: test, Events: events, Dark: true}},
 		{"diagnostics_unverified", uiapp.Preview{Snap: snapLocal, Page: "diagnostics", Test: unverified, Events: events,
 			Feedback: "裸连阻断未验证 · " + unverified.DirectDetail, Tone: 2}},
+		{"diagnostics_mac", uiapp.Preview{Snap: snapMac, Page: "diagnostics", Test: &macTest, Events: events, History: history}},
 		{"diagnostics_events", uiapp.Preview{Snap: snapLocal, Page: "diagnostics", Events: events, GuardEvents: guardEvents}},
 		{"diagnostics_events_none_dark", uiapp.Preview{Snap: snapLocal, Page: "diagnostics", Events: events[:1], EventKind: 1, Dark: true}},
 		{"system", uiapp.Preview{Snap: snapOn, Page: "system"}},

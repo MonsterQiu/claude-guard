@@ -344,3 +344,26 @@ func (a *execTestAdapter) ExecProtectedClaudeCLI(_ string, _ []string, port int,
 	a.during(port)
 	return 0
 }
+
+type gapTestAdapter struct {
+	gatewayTestAdapter
+	covered bool
+}
+
+func (a *gapTestAdapter) DesktopGapCovered() bool { return a.covered }
+
+// Where the kernel does not hold Claude Desktop back, the self-test says so, and what helps.
+func TestV160_SelfTestOnDesktopGap(t *testing.T) {
+	setupHome(t, true)
+	c := testController()
+	t.Cleanup(c.Shutdown)
+	if res := c.RunSelfTest(t.Context()); res.DesktopDetail != "" {
+		t.Errorf("no gap here, but: %q", res.DesktopDetail)
+	}
+	for covered, want := range map[bool]string{false: "请在代理软件里打开「系统代理」", true: "不会直连"} {
+		c.adapter = &gapTestAdapter{covered: covered}
+		if res := c.RunSelfTest(t.Context()); res.DesktopCovered != covered || !strings.Contains(res.DesktopDetail, want) {
+			t.Errorf("covered: %v, reported %v %q", covered, res.DesktopCovered, res.DesktopDetail)
+		}
+	}
+}

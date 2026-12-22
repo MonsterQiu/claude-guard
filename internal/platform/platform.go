@@ -74,6 +74,13 @@ type autoStartSwitch interface {
 	AutoStartSwitchedOff() bool
 }
 
+// desktopGapAdapter is an adapter of a system whose kernel does not keep Claude Desktop from going
+// online past the gateway, as macOS. Claude does so to update itself, and then heeds nothing but the
+// system's proxy. DesktopGapCovered reports whether there is one, or a TUN.
+type desktopGapAdapter interface {
+	DesktopGapCovered() bool
+}
+
 type idePassthroughExecutor interface {
 	ExecPassthroughClaudeIDE(realClaude string, args []string) int
 }
@@ -81,6 +88,12 @@ type idePassthroughExecutor interface {
 type cliProtoExecutor interface {
 	ExecProtectedClaudeCLIWithProto(realClaude string, args []string, proxyPort int, proto core.ProxyProtocol, effectiveTZ string, localeAlign bool, keepAliveProcess bool) int
 }
+
+// localCheckTimeout is how long the watchdog waits for a port on this computer to answer. A closed one is
+// refused at once, so this only matters to a computer that is very busy, as while Claude starts: taking
+// it for a proxy client that is gone would stop Claude for a moment, and alarm the user. Windows, though,
+// goes on trying a closed port for two seconds.
+var localCheckTimeout = map[bool]time.Duration{true: 300 * time.Millisecond, false: 2 * time.Second}[runtime.GOOS == "windows"]
 
 // cliProbeExitFn is overridden in unit tests to verify CLI fast-cache hits and fallback probes offline.
 var cliProbeExitFn = core.ProbeExitViaProxy
@@ -799,7 +812,7 @@ func isEndpointTCPReachable(host string, port int, timeout time.Duration) bool {
 
 func (c *Controller) detectLocalProxy(cfg core.Config, forceRefresh bool) detectedLocalProxy {
 	if !cfg.AutoPort && cfg.CustomPort > 0 && !core.IsGuardRelayPort(cfg.CustomPort) {
-		open := core.IsLocalPortOpen(cfg.CustomPort, 300*time.Millisecond)
+		open := core.IsLocalPortOpen(cfg.CustomPort, localCheckTimeout)
 		return detectedLocalProxy{
 			Host:   "127.0.0.1",
 			Port:   cfg.CustomPort,
@@ -2580,6 +2593,14 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 		DirectDetail:      directDetail,
 		IPv6Detail:        ipv6Detail,
 	}
+	if gap, ok := c.adapter.(desktopGapAdapter); ok && c.adapter.FindClaudeDesktopApp() != "" {
+		res.DesktopCovered = gap.DesktopGapCovered()
+		if res.DesktopCovered {
+			res.DesktopDetail = "它检查更新时只认系统代理；现在系统代理或虚拟网卡开着，不会直连"
+		} else {
+			res.DesktopDetail = "它检查更新时只认系统代理，会用真实 IP 直连，macOS 拦不住。请在代理软件里打开「系统代理」或「虚拟网卡」"
+		}
+	}
 
 	if !portOpen {
 		core.ClearVerifiedExit()
@@ -3376,6 +3397,9 @@ func (c *Controller) runProtectedBinaryWithMode(targetBin string, args []string,
 		noteSession(kind)
 		defer os.Remove(sessionPath(os.Getpid()))
 	}
+	if !isIDEWrapper { // an editor opens the sign-in page itself
+		openLinksHere(port)
+	}
 	return c.execProtectedTarget(targetBin, args, port, exitInfo.Protocol, effectiveTZ, cfg.LocaleAlign, keepAliveRelay, isIDEWrapper)
 }
 
@@ -3855,10 +3879,10 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 				}
 			}
 		} else if cfg.ChannelMode == core.ChannelUpstream {
-			st.open = core.IsLocalPortOpen(st.port, 300*time.Millisecond)
+			st.open = core.IsLocalPortOpen(st.port, localCheckTimeout)
 		} else {
-			gwOpen := core.IsLocalPortOpen(st.port, 300*time.Millisecond)
-			localOpen := isEndpointTCPReachable(st.localHost, st.localPort, 300*time.Millisecond)
+			gwOpen := core.IsLocalPortOpen(st.port, localCheckTimeout)
+			localOpen := isEndpointTCPReachable(st.localHost, st.localPort, localCheckTimeout)
 			if !localOpen {
 				// Re-discover immediately in case the user switched local proxy apps/ports.
 				local := c.detectLocalProxy(cfg, true)

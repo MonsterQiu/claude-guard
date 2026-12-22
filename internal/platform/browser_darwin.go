@@ -4,6 +4,7 @@ package platform
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 var _ browserAdapter = (*darwinAdapter)(nil)
@@ -49,12 +52,24 @@ func (d *darwinAdapter) RunningBrowser(dataDir string) (int, string) {
 	if err != nil || pid <= 1 {
 		return 0, ""
 	}
-	out, err := exec.Command("/bin/ps", "-ww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
-	cmdline := strings.TrimSpace(string(out))
-	if err != nil || !strings.Contains(cmdline, "--user-data-dir="+dataDir) {
+	_, cmdline := commandLine(pid)
+	if !strings.Contains(cmdline, "--user-data-dir="+dataDir) {
 		return 0, "" // the lock was left behind, and another program has the number now
 	}
 	return pid, cmdline
+}
+
+// commandLine returns the program and the command line of a process of this user. Unlike ps, which is
+// privileged, it also works in the sandbox that Claude Code runs in, and OpenLink with it.
+func commandLine(pid int) (path, args string) {
+	raw, err := unix.SysctlRaw("kern.procargs2", pid)
+	if err != nil || len(raw) < 4 {
+		return "", ""
+	}
+	argc := int(binary.LittleEndian.Uint32(raw))
+	exe, rest, _ := bytes.Cut(raw[4:], []byte{0})
+	list := bytes.SplitN(bytes.TrimLeft(rest, "\x00"), []byte{0}, argc+1) // the environment follows
+	return string(exe), string(bytes.Join(list[:min(argc, len(list))], []byte(" ")))
 }
 
 func (d *darwinAdapter) StartBrowser(b Browser, args []string, effectiveTZ string) error {
@@ -92,4 +107,12 @@ func (d *darwinAdapter) QuitBrowser(pid int, force bool) bool {
 	}
 	_ = syscall.Kill(pid, syscall.SIGKILL)
 	return ended(2 * time.Second)
+}
+
+// openAsUsual opens a page as if Furci was not there.
+func openAsUsual(link string) int {
+	if err := exec.Command("/usr/bin/open", link).Run(); err != nil {
+		return 1
+	}
+	return 0
 }

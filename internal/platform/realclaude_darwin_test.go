@@ -104,18 +104,6 @@ func watchProcesses(enough <-chan struct{}, done chan<- []realProc) {
 	}
 }
 
-// commandLine returns the program and the arguments of a process of this user.
-func commandLine(pid int) (path, args string) {
-	raw, err := unix.SysctlRaw("kern.procargs2", pid)
-	if err != nil || len(raw) < 4 {
-		return "", ""
-	}
-	argc := int(binary.LittleEndian.Uint32(raw))
-	exe, rest, _ := bytes.Cut(raw[4:], []byte{0})
-	list := bytes.SplitN(bytes.TrimLeft(rest, "\x00"), []byte{0}, argc+1) // the environment follows
-	return string(exe), string(bytes.Join(list[:min(argc, len(list))], []byte(" ")))
-}
-
 // A packet is one of a capture from pktap, which tells the process that it belongs to and, if that
 // is a service of the system, the one it is for.
 type packet struct {
@@ -382,4 +370,11 @@ func TestRealTerminalDarwin(t *testing.T) {
 		link, _ := os.ReadFile(opened)
 		return string(link)
 	}, func(cmd *exec.Cmd) error { return cmd.Process.Signal(os.Interrupt) })
+}
+
+func TestRealSignInDarwin(t *testing.T) {
+	realMachine(t)
+	rec := startRecorder(t)
+	c := startFurci(t, rec, buildFurci(t, "Furci"))
+	trySignIn(t, rec, c, func(cmd *exec.Cmd) error { return cmd.Process.Signal(os.Interrupt) })
 }

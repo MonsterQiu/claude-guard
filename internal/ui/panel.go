@@ -2301,6 +2301,10 @@ func (d *DesktopUI) selfTestReport(res core.SelfTestResult) (tone, string) {
 			return toneWarn, "分流一致性未能核验 · " + res.RouteDetail
 		}
 		return toneWarn, "裸连已阻断 · " + res.ProxyDetail
+	case res.ProxyPassOK && res.DesktopDetail != "" && !res.DesktopCovered:
+		return toneWarn, "终端的直连已阻断，但 Claude 桌面端更新时会直连，办法见「诊断」页"
+	case res.ProxyPassOK && d.snap.Platform == "darwin":
+		return toneGood, "自检通过，终端的直连已阻断"
 	case res.ProxyPassOK:
 		return toneGood, "自检通过，直连已阻断"
 	default:

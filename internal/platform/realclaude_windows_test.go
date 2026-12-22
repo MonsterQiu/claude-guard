@@ -345,3 +345,12 @@ func TestRealTerminalWindows(t *testing.T) {
 		})
 	}
 }
+
+func TestRealSignInWindows(t *testing.T) {
+	realMachine(t)
+	rec := startRecorder(t)
+	c := startFurci(t, rec, buildFurci(t, "Furci.exe", "-ldflags", "-H=windowsgui"))
+	trySignIn(t, rec, c, func(cmd *exec.Cmd) error { // Furci's claude and the real one
+		return exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
+	})
+}
