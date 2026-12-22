@@ -376,5 +376,6 @@ func TestRealSignInDarwin(t *testing.T) {
 	realMachine(t)
 	rec := startRecorder(t)
 	c := startFurci(t, rec, buildFurci(t, "Furci"))
+	usedBefore(t, c.adapter.(browserAdapter).FindBrowser())
 	trySignIn(t, rec, c, func(cmd *exec.Cmd) error { return cmd.Process.Signal(os.Interrupt) })
 }

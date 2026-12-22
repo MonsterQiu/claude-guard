@@ -223,6 +223,9 @@ func (c *Controller) usableBrowser() (browserAdapter, Browser, error) {
 	return nil, Browser{}, errNoBrowser
 }
 
+// browserStartTime is how long to wait for the browser. On a slow disk it takes a while.
+var browserStartTime = 20 * time.Second
+
 // showInBrowser opens link in the window of the protected browser, which goes online through the
 // gateway on port.
 func showInBrowser(browsers browserAdapter, b Browser, port int, link, timezone string, localeAlign bool) error {
@@ -246,7 +249,7 @@ func showInBrowser(browsers browserAdapter, b Browser, port int, link, timezone 
 	if err := browsers.StartBrowser(b, append(args, link), timezone); err != nil {
 		return fmt.Errorf("无法启动 %s: %w", b.Name, err)
 	}
-	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(100 * time.Millisecond) { // on a slow disk it takes a while
+	for deadline := time.Now().Add(browserStartTime); ; time.Sleep(100 * time.Millisecond) {
 		if pid, _ := browsers.RunningBrowser(dataDir); pid > 0 {
 			return nil
 		}

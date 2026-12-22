@@ -75,6 +75,7 @@ func TestRealBrowser(t *testing.T) {
 			if b.Path == "" {
 				t.Fatal("it is not installed")
 			}
+			usedBefore(t, b)
 			setupHome(t, true)
 			home, err := filepath.EvalSymlinks(core.HomeDir()) // on Windows this may be a short name
 			if err != nil {

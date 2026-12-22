@@ -77,14 +77,23 @@ func (d *darwinAdapter) StartBrowser(b Browser, args []string, effectiveTZ strin
 	if effectiveTZ != "" {
 		open = append(open, "--env", "TZ="+effectiveTZ)
 	}
-	open = append(open, "--args")
-	if out, err := d.runOpen(append(open, args...)); err != nil {
-		if msg := strings.TrimSpace(string(out)); msg != "" {
-			return fmt.Errorf("%w (%s)", err, msg)
+	open = append(append(open, "--args"), args...)
+	ended := make(chan error, 1)
+	go func() {
+		out, err := d.runOpen(open)
+		if msg := strings.TrimSpace(string(out)); err != nil && msg != "" {
+			err = fmt.Errorf("%w (%s)", err, msg)
 		}
+		ended <- err
+	}()
+	select {
+	case err := <-ended:
 		return err
+	case <-time.After(browserStartTime):
+		// An app from the internet that was never opened: macOS asks the user about it, and open waits
+		// for the answer. With a yes, the page opens after all.
+		return errors.New("macOS 在问要不要打开它的话，点「打开」就行")
 	}
-	return nil
 }
 
 func (d *darwinAdapter) QuitBrowser(pid int, force bool) bool {
