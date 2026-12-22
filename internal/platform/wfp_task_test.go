@@ -468,6 +468,27 @@ func TestWFPDesktopDiscoveryMSIXAndSquirrelPriority(t *testing.T) {
 	}
 }
 
+// As of 19.39161 Claude's program is claude.exe, in lower case, and was not found. The kernel filters
+// then named the launcher beside its folder only, and not what goes online, until that had started.
+func TestDesktopFoundUnderEitherName(t *testing.T) {
+	root := t.TempDir()
+	lad, pf := filepath.Join(root, "Local"), filepath.Join(root, "ProgramFiles")
+	stub := filepath.Join(lad, "AnthropicClaude", "Claude.exe")
+	squirrel := filepath.Join(lad, "AnthropicClaude", "app-19.39161.4", "claude.exe")
+	msix := filepath.Join(pf, "WindowsApps", "Claude_19.39161.4.0_x64__pzs8sxrjxfjjc", "app", "claude.exe")
+	for _, f := range []string{stub, squirrel, msix} {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte("pe"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := collectAnthropicClaudeDesktopCandidates(lad, pf, nil), []string{squirrel, stub, msix}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("found %q, want %q", got, want)
+	}
+}
+
 func TestWFPDaemonActionLifecycleAndVersionUpdate(t *testing.T) {
 	// 1. Clean GUI quit writes desired.Enabled=false even while config.Enabled=true -> drop filters (no lockout!).
 	if got := decideWFPDaemonAction(true, true, WFPDesiredState{Enabled: false, BinaryVersion: "1.5.1"}, true, true, "1.5.1"); got != wfpDaemonDrop {
