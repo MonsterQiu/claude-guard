@@ -90,22 +90,32 @@ func watchMachine(t *testing.T) func() *realLog {
 			})
 		}
 
-		names := make(map[string]string) // by address
+		names := make(realNames)
 		for line := range strings.Lines(powershell(t, `Get-DnsClientCache | ForEach-Object { "$($_.Data) $($_.Entry)" }`)) {
-			addr, name, _ := strings.Cut(strings.TrimSpace(line), " ")
-			names[addr] = name
+			data, name, _ := strings.Cut(strings.TrimSpace(line), " ")
+			if addr, err := netip.ParseAddr(data); err == nil {
+				names.add(0, addr, name)
+			}
 		}
 		for _, e := range readEvents(t, dnsLog, "EventID=3006 or EventID=3008", start) {
 			if e.id == 3006 {
-				l.queries = append(l.queries, realQuery{at: e.at, pid: e.pid, program: queryProcessImagePath(uint32(e.pid)), name: e.data["QueryName"]})
+				q := realQuery{at: e.at, pid: e.pid, name: e.data["QueryName"]}
+				if p := l.process(e.pid, e.at); p != nil {
+					q.program = p.path
+				} else {
+					q.program = queryProcessImagePath(uint32(e.pid))
+				}
+				l.queries = append(l.queries, q)
 				continue
 			}
 			for r := range strings.SplitSeq(e.data["QueryResults"], ";") {
-				names[strings.TrimPrefix(strings.TrimSpace(r), "::ffff:")] = e.data["QueryName"]
+				if addr, err := netip.ParseAddr(strings.TrimSpace(r)); err == nil {
+					names.add(e.pid, addr, e.data["QueryName"])
+				}
 			}
 		}
 		for i := range l.conns {
-			l.conns[i].host = names[l.conns[i].addr.Addr().Unmap().String()]
+			l.conns[i].host = names.of(l.conns[i].pid, l.conns[i].addr.Addr())
 		}
 		return l
 	}

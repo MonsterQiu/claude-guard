@@ -33,17 +33,21 @@ import (
 var realOut = os.Getenv("REAL_CLAUDE_OUT")
 
 // knownPast are the connections past the gateway that Claude is known to make, by the end of the
-// program's name and the host. Any other fails the test, and so does one that the kernel filters
-// should have stopped.
+// program's name and the host, or the port for hosts without a known name. Any other fails the test,
+// and so does one that the kernel filters should have stopped.
 var knownPast = []struct {
 	program, host string
 	filtered      bool
 }{
-	// Claude Desktop's updater on Windows heeds neither Furci's argument nor the proxy variables.
+	// Claude Desktop's updater heeds neither Furci's argument nor the proxy variables.
 	{`\update.exe`, "api.anthropic.com", true},
 	{`\update.exe`, "downloads.claude.ai", true},
+	// On macOS that is a part of the app itself. It goes by the system's proxy, if one is set.
+	{"Claude", "api.anthropic.com", false},
+	{"Claude", "downloads.claude.ai", false},
 	// Installed as an MSIX package, Claude has Windows itself fetch its updates.
 	{`\svchost.exe`, "downloads.claude.ai", false},
+	{`\cowork-svc.exe`, ":80", false},
 }
 
 // realMachine skips the test on anyone's own computer, and hides from Claude that this one is a CI
@@ -187,6 +191,17 @@ type realLog struct {
 	queries []realQuery
 }
 
+// process returns the process that had pid at the given time, nil if it is older than the log.
+func (l *realLog) process(pid int, at time.Time) *realProc {
+	var p *realProc
+	for i := range l.procs {
+		if q := &l.procs[i]; q.pid == pid && !q.at.After(at.Add(time.Second)) && (p == nil || q.at.After(p.at)) {
+			p = q
+		}
+	}
+	return p
+}
+
 // from reports whether the process that had pid at the given time, or one of those that led to its
 // start, is a program that match says it looks for. What a browser does is not Claude's doing.
 func (l *realLog) from(pid int, program string, at time.Time, match func(path string) bool) bool {
@@ -197,12 +212,7 @@ func (l *realLog) from(pid int, program string, at time.Time, match func(path st
 		if match(program) {
 			return true
 		}
-		var p *realProc
-		for i := range l.procs {
-			if q := &l.procs[i]; q.pid == pid && !q.at.After(at.Add(time.Second)) && (p == nil || q.at.After(p.at)) {
-				p = q
-			}
-		}
+		p := l.process(pid, at)
 		if p == nil {
 			return false
 		}
@@ -215,6 +225,24 @@ func (l *realLog) from(pid int, program string, at time.Time, match func(path st
 		pid, program, at = p.parent, "", p.at
 	}
 	return false
+}
+
+// realNames are the names that addresses were looked up by. Claude's sites share addresses, so what
+// the process that connects has asked for itself comes first.
+type realNames map[realLookup]string
+
+type realLookup struct {
+	pid  int // 0 for any
+	addr netip.Addr
+}
+
+func (n realNames) add(pid int, addr netip.Addr, name string) {
+	name = strings.TrimSuffix(name, ".")
+	n[realLookup{pid, addr.Unmap()}], n[realLookup{0, addr.Unmap()}] = name, name
+}
+
+func (n realNames) of(pid int, addr netip.Addr) string {
+	return cmp.Or(n[realLookup{pid, addr.Unmap()}], n[realLookup{0, addr.Unmap()}])
 }
 
 var (
@@ -271,7 +299,7 @@ func judge(t *testing.T, start time.Time, l *realLog, rec *recorder, filters boo
 		}
 		known := false
 		for _, k := range knownPast {
-			known = known || strings.HasSuffix(c.program, k.program) && c.host == k.host && !(filters && k.filtered)
+			known = known || strings.HasSuffix(c.program, k.program) && (c.host == k.host || k.host == fmt.Sprintf(":%d", c.addr.Port())) && !(filters && k.filtered)
 		}
 		if known {
 			row += " (known)"
@@ -311,7 +339,7 @@ func checkDetector(t *testing.T, null string) {
 		})
 	}
 	if !seen("curl", "tcp", 443, "example.com") || !seen("nslookup", "udp", 53, "") {
-		t.Errorf("connections made on purpose were not seen among %d", len(l.conns)) // EXP Fatalf
+		t.Fatalf("connections made on purpose were not seen among %d", len(l.conns))
 	}
 }
 

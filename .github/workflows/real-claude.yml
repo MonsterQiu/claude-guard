@@ -19,7 +19,7 @@ jobs:
   windows:
     name: Windows (${{ matrix.desktop }}, ${{ matrix.terminal }})
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -38,6 +38,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force $env:REAL_CLAUDE_OUT | Out-Null
           $ProgressPreference = 'SilentlyContinue'
+          wevtutil sl Microsoft-Windows-CAPI2/Operational /e:true /ms:104857600
           if ('${{ matrix.desktop }}' -eq 'exe') {
             winget install --id Anthropic.Claude --accept-source-agreements --accept-package-agreements --disable-interactivity | Select-Object -Last 3
           } else {
@@ -52,20 +53,21 @@ jobs:
             Invoke-RestMethod https://claude.ai/install.ps1 | Invoke-Expression
           }
       - name: Run it under Furci
-        run: go test -tags realclaude -run TestReal -v -timeout 25m ./internal/platform/
-      - name: Experiments
-        if: always() && matrix.desktop == 'exe'
+        run: go test -tags realclaude -run 'TestReal(Desktop|Terminal)' -v -timeout 25m ./internal/platform/
+      - name: The tests of this change that need Windows
+        if: always() && matrix.desktop == 'msix'
         continue-on-error: true
-        run: go test -tags realclaude -run TestExp -v -timeout 12m ./internal/platform/
-      - name: What the app says about it
-        if: always()
+        run: go test -run 'TestV153Win_KernelFiltersCoverClaude|TestDesktopFound|TestKernelFiltersName|TestParseWindows' -v ./internal/platform/
+      - name: What fetches certificate lists for Claude's service
+        if: always() && matrix.desktop == 'msix'
         continue-on-error: true
         shell: pwsh
         run: |
-          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' | Format-List ProductName, CurrentBuild, UBR
-          Get-AppxPackage *Claude* | Format-List PackageFullName
-          Get-ChildItem $env:LOCALAPPDATA\AnthropicClaude\app-* -ErrorAction SilentlyContinue | Format-Table Name
-          Get-ChildItem -Recurse -Filter main.log $env:LOCALAPPDATA\Claude, $env:APPDATA\Claude, $env:LOCALAPPDATA\Packages\Claude_* -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName; Select-String -Path $_.FullName -Pattern 'updat|proxy|openExternal|Starting app' | ForEach-Object { $_.Line.Substring(0, [Math]::Min(220, $_.Line.Length)) } | Select-Object -Last 40 }
+          Get-WinEvent -LogName Microsoft-Windows-CAPI2/Operational -ErrorAction SilentlyContinue | ForEach-Object { $x = $_.ToXml(); if ($x -match 'cowork-svc' -and $x -match 'http://[^<"]+') { "$($_.Id) $($_.TimeCreated.ToString('HH:mm:ss')) $($Matches[0])" } } | Sort-Object -Unique | Select-Object -First 20
+      - name: Experiments
+        if: always()
+        continue-on-error: true
+        run: go test -tags realclaude -run TestExp -v -timeout 12m ./internal/platform/
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -76,7 +78,7 @@ jobs:
   macos:
     name: macOS
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
       REAL_CLAUDE_OUT: ${{ github.workspace }}/out
     steps:
@@ -87,35 +89,19 @@ jobs:
       - name: Install Claude
         run: |
           mkdir -p "$REAL_CLAUDE_OUT"
-          (brew install --cask claude && xattr -dr com.apple.quarantine /Applications/Claude.app) || echo "::warning::brew did not install it"
-          sw_vers; uname -m
-          # one version older, for the updater to have something to do
-          defaults read /Applications/Claude.app/Contents/Info CFBundleShortVersionString || true; rm -rf /Applications/Claude.app
-          curl -fsS -o "$RUNNER_TEMP/Claude.zip" https://downloads.claude.ai/releases/darwin/universal/19.39161.4/Claude-bdcc341237f0c18e7a65968e2f60a781969860d6.zip
+          releases=https://downloads.claude.ai/releases/darwin/universal
+          current=$(curl -fsS "$releases/.latest" | jq -r '"\(.version)/Claude-\(.hash)"')
+          curl -fsS -o "$RUNNER_TEMP/Claude.zip" "$releases/$current.zip"
           ditto -x -k "$RUNNER_TEMP/Claude.zip" /Applications
-          defaults read /Applications/Claude.app/Contents/Info CFBundleShortVersionString
-          npm i -g @anthropic-ai/claude-code
-          nohup sh -c 'while :; do sudo -n lsof -nP -i 2>/dev/null | grep -iE "claude|shipit|crashpad" | grep -E "[-]>|UDP" | grep -v "[-]>127.0.0.1"; sleep 0.4; done' > "$REAL_CLAUDE_OUT/lsof.txt" 2>/dev/null &
-      - name: Run it under Furci
-        run: go test -tags realclaude -run TestReal -v -timeout 25m ./internal/platform/
-      - name: The native installer's claude
-        if: always()
-        run: |
-          npm rm -g @anthropic-ai/claude-code
           curl -fsSL https://claude.ai/install.sh | bash
-          go test -tags realclaude -run TestRealTerminal -v -timeout 10m ./internal/platform/
+      - name: Run it under Furci
+        run: go test -tags realclaude -run 'TestReal(Desktop|Terminal)' -v -timeout 25m ./internal/platform/
       - name: Experiments
         if: always()
         continue-on-error: true
-        run: go test -tags realclaude -run TestExp -v -timeout 18m ./internal/platform/
-      - name: What the app says about it
-        if: always()
-        continue-on-error: true
         run: |
-          defaults read /Applications/Claude.app/Contents/Info CFBundleShortVersionString
-          grep -hiE 'updat|proxy|openExternal|Starting app' ~/Library/Logs/Claude/main.log | cut -c1-220 | tail -60
-          tail -20 ~/Library/Caches/com.anthropic.claudefordesktop.ShipIt/*.log | cut -c1-220
-          awk '{print $1, $5, $8, $9, $10}' "$REAL_CLAUDE_OUT/lsof.txt" | sort | uniq -c | sort -rn | head -40
+          sw_vers -productVersion; defaults read /Applications/Claude.app/Contents/Info CFBundleShortVersionString
+          go test -tags realclaude -run TestExp -v -timeout 12m ./internal/platform/
       - uses: actions/upload-artifact@v4
         if: always()
         with:

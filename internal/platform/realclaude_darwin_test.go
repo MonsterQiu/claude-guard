@@ -50,8 +50,7 @@ func watchMachine(t *testing.T) func() *realLog {
 	go func() { ended <- dump.Wait() }()
 	select {
 	case err := <-ended:
-		t.Errorf("EXP tcpdump: %v, %s", err, says.String())
-		file = ""
+		t.Fatalf("tcpdump: %v, %s", err, says.String())
 	case <-time.After(3 * time.Second):
 	}
 	enough, procs := make(chan struct{}), make(chan []realProc)
@@ -59,17 +58,12 @@ func watchMachine(t *testing.T) func() *realLog {
 
 	return func() *realLog {
 		time.Sleep(time.Second)
-		if file == "" { // EXP
-			close(enough)
-			return &realLog{procs: <-procs}
-		}
 		pid, _ := os.ReadFile(pidFile)
 		if out, err := exec.Command("sudo", "-n", "sh", "-c", `kill -INT "$1"; chmod a+r "$2"`, "sh", strings.TrimSpace(string(pid)), file).CombinedOutput(); err != nil {
 			t.Fatalf("ending tcpdump: %v, %s", err, out)
 		}
 		<-ended
 		close(enough)
-		expKeep(t, file) // EXP
 		l := &realLog{procs: <-procs}
 		packets, err := readPackets(file)
 		if err != nil {
@@ -212,7 +206,7 @@ func (l *realLog) readFlows(packets []packet) {
 	}
 	index := make(map[flow]int)
 	sent := make(map[flow][]byte)
-	names := make(map[netip.Addr]string)
+	names := make(realNames)
 	for _, p := range packets {
 		proto, from, to, flags, payload, ok := transport(p.ip)
 		if !ok {
@@ -225,13 +219,13 @@ func (l *realLog) readFlows(packets []packet) {
 		var m dnsmessage.Message
 		dns := (from.Port() == 53 || to.Port() == 53) && m.Unpack(payload) == nil && len(m.Questions) > 0
 		if from.Port() == 53 && dns {
-			name := strings.TrimSuffix(m.Questions[0].Name.String(), ".")
+			name := m.Questions[0].Name.String()
 			for _, a := range m.Answers {
 				switch r := a.Body.(type) {
 				case *dnsmessage.AResource:
-					names[netip.AddrFrom4(r.A)] = name
+					names.add(pid, netip.AddrFrom4(r.A), name)
 				case *dnsmessage.AAAAResource:
-					names[netip.AddrFrom16(r.AAAA)] = name
+					names.add(pid, netip.AddrFrom16(r.AAAA), name)
 				}
 			}
 		}
@@ -254,11 +248,13 @@ func (l *realLog) readFlows(packets []packet) {
 		}
 		if proto == "tcp" && len(payload) > 0 && l.conns[i].host == "" && len(sent[key]) < 32<<10 {
 			sent[key] = append(sent[key], payload...)
-			l.conns[i].host = serverName(sent[key])
+			if l.conns[i].host = serverName(sent[key]); l.conns[i].host != "" {
+				names.add(pid, to.Addr(), l.conns[i].host)
+			}
 		}
 	}
 	for i := range l.conns {
-		l.conns[i].host = cmp.Or(l.conns[i].host, names[l.conns[i].addr.Addr()])
+		l.conns[i].host = cmp.Or(l.conns[i].host, names.of(l.conns[i].pid, l.conns[i].addr.Addr()))
 	}
 }
 
