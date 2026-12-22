@@ -225,6 +225,7 @@ func collectAnthropicClaudeDesktopCandidates(localAppData, progFiles string, run
 // collectAnthropicClaudeDesktopCandidatesWithMSIX extends desktop discovery with
 // MSIX package paths resolved from HKCU's AppModel repository registry.
 func collectAnthropicClaudeDesktopCandidatesWithMSIX(localAppData, progFiles string, runningPaths, msixPaths []string) []string {
+	const claudeExe = "[Cc]laude.exe" // it goes by either name, and filepath.Glob minds the case
 	var raw []string
 	if lad := strings.TrimSpace(localAppData); lad != "" {
 		base := filepath.Join(lad, "AnthropicClaude")
@@ -232,7 +233,7 @@ func collectAnthropicClaudeDesktopCandidatesWithMSIX(localAppData, progFiles str
 		// Squirrel app-*\Claude.exe) ahead of the Squirrel launcher stub so launching
 		// avoids the stub PID handoff race.
 		raw = append(raw, filepath.Join(base, "current", "Claude.exe"))
-		if matches, err := filepath.Glob(filepath.Join(base, "app-*", "Claude.exe")); err == nil && len(matches) > 0 {
+		if matches, err := filepath.Glob(filepath.Join(base, "app-*", claudeExe)); err == nil && len(matches) > 0 {
 			sort.Slice(matches, func(i, j int) bool {
 				return compareAppExeDesc(matches[i], matches[j])
 			})
@@ -255,8 +256,8 @@ func collectAnthropicClaudeDesktopCandidatesWithMSIX(localAppData, progFiles str
 	}
 	if pf := strings.TrimSpace(progFiles); pf != "" {
 		for _, pattern := range []string{
-			filepath.Join(pf, "WindowsApps", "Claude_*", "app", "Claude.exe"),
-			filepath.Join(pf, "WindowsApps", "Claude_*", "Claude.exe"),
+			filepath.Join(pf, "WindowsApps", "Claude_*", "app", claudeExe),
+			filepath.Join(pf, "WindowsApps", "Claude_*", claudeExe),
 		} {
 			if matches, err := filepath.Glob(pattern); err == nil && len(matches) > 0 {
 				msixReal = append(msixReal, matches...)
@@ -272,7 +273,7 @@ func collectAnthropicClaudeDesktopCandidatesWithMSIX(localAppData, progFiles str
 
 	if lad := strings.TrimSpace(localAppData); lad != "" {
 		winApps := filepath.Join(lad, "Microsoft", "WindowsApps")
-		if matches, err := filepath.Glob(filepath.Join(winApps, "Claude_*", "Claude.exe")); err == nil && len(matches) > 0 {
+		if matches, err := filepath.Glob(filepath.Join(winApps, "Claude_*", claudeExe)); err == nil && len(matches) > 0 {
 			sort.Slice(matches, func(i, j int) bool {
 				return compareAppExeDesc(matches[i], matches[j])
 			})
