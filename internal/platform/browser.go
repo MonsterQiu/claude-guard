@@ -291,6 +291,10 @@ func CalledAsBrowser(arg string) bool {
 // everydayBrowser opens a page as if Furci was not there. Tests replace it.
 var everydayBrowser = openAsUsual
 
+// inSandbox is whether Claude Code runs in one that keeps the programs it starts, and so this one, from
+// opening the protected browser.
+var inSandbox = runtime.GOOS == "darwin"
+
 // OpenLink opens the page that Claude Code, or a program it runs, wants the user to see: one of
 // Claude's own in the protected browser, any other in the user's everyday browser, as without Furci.
 // It returns the exit code of the process.
@@ -313,18 +317,32 @@ func (c *Controller) OpenLink(link string) int {
 }
 
 func (c *Controller) openClaudeLink(link string) error {
-	browsers, b, err := c.usableBrowser()
-	if err != nil {
+	if _, _, err := c.usableBrowser(); err != nil {
 		return err
 	}
 	port, _ := strconv.Atoi(os.Getenv(gatewayPortEnv))
+	timezone := os.Getenv("TZ") // Claude's
+	if inSandbox {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		return core.RequestOpenLink(ctx, port, link, timezone)
+	}
 	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
 	if err != nil {
 		return errors.New("Furci 的网关没有在运行")
 	}
 	_ = conn.Close()
-	// The gateway checks the exit itself. The timezone is Claude's.
-	if err := showInBrowser(browsers, b, port, link, os.Getenv("TZ"), core.LoadConfig().LocaleAlign); err != nil {
+	return c.showLink(port, link, timezone)
+}
+
+// showLink opens a link of Claude Code's in the protected browser. The gateway on port checks the exit
+// itself.
+func (c *Controller) showLink(port int, link, timezone string) error {
+	browsers, b, err := c.usableBrowser()
+	if err != nil {
+		return err
+	}
+	if err := showInBrowser(browsers, b, port, link, timezone, core.LoadConfig().LocaleAlign); err != nil {
 		return err
 	}
 	core.AppendEvent("info", "打开受保护的浏览器", b.Name+" · 终端 claude 的链接")

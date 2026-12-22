@@ -253,6 +253,7 @@ type RelayServer struct {
 	pinManualPort            int
 	tunActiveFn              func() bool
 	judgeExit                ExitJudge // set before Start, like the other options
+	openLink                 LinkOpener
 	directDNS                *DirectDNSResolver
 	detectedProto            string // direct route (chainPort == 0) cached protocol for primary
 	chainDetectedProto       string // chained route (chainPort > 0) cached protocol for primary
@@ -965,6 +966,10 @@ func isWebSocketUpgrade(req *http.Request) bool {
 func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("X-Furci-Relay", "1")
 	if req.URL.Host == "" {
+		if req.URL.Path == openLinkPath {
+			r.handleOpenLink(w, req)
+			return
+		}
 		http.Error(w, "Furci Local Relay Ready", http.StatusOK)
 		return
 	}

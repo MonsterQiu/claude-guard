@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -203,7 +204,16 @@ func TestRefusalNamesTheRouteToChange(t *testing.T) {
 }
 
 // Claude Code starts this program as $BROWSER to open its sign-in page.
+// On macOS it runs in a sandbox, and has the gateway do it.
 func TestOpenLink(t *testing.T) {
+	was := inSandbox
+	t.Cleanup(func() { inSandbox = was })
+	for _, inSandbox = range []bool{false, true} {
+		t.Run(fmt.Sprintf("in a sandbox: %v", inSandbox), testOpenLink)
+	}
+}
+
+func testOpenLink(t *testing.T) {
 	const signIn = "https://claude.com/cai/oauth/authorize?code=true&state=a"
 	var elsewhere []string
 	was := everydayBrowser

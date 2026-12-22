@@ -948,6 +948,7 @@ func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
 			core.WithSysEndpointsFunc(c.gatewaySysEndpoints),
 			core.WithCustomPortFunc(c.localCustomPort),
 			core.WithExitJudge(c.judgeExit),
+			core.WithLinkOpener(c.showLink),
 		)
 		r.SetPinManualPort(0)
 		port, err := r.Start()
@@ -991,6 +992,7 @@ func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
 		core.WithTrafficMeter(core.DefaultTrafficMeter()),
 		core.WithTunActiveFunc(c.isTunActive),
 		core.WithExitJudge(c.judgeExit),
+		core.WithLinkOpener(c.showLink),
 	)
 	r.SetPinManualPort(pinPort)
 	port, err := r.Start()
@@ -3272,6 +3274,7 @@ func (c *Controller) runProtectedBinaryWithMode(targetBin string, args []string,
 			core.WithTrafficMeter(core.DefaultTrafficMeter()),
 			core.WithTunActiveFunc(c.isTunActive),
 			core.WithExitJudge(c.judgeExit),
+			core.WithLinkOpener(c.showLink),
 		)
 		r.SetPinManualPort(pinPort)
 		rPort, err := r.Start()
@@ -3293,6 +3296,7 @@ func (c *Controller) runProtectedBinaryWithMode(targetBin string, args []string,
 			core.WithTunActiveFunc(c.isTunActive),
 			core.WithSysEndpointsFunc(c.gatewaySysEndpoints),
 			core.WithCustomPortFunc(c.localCustomPort),
+			core.WithLinkOpener(c.showLink),
 		)
 		if rPort, err := r.Start(); err == nil {
 			inProcRelay = r

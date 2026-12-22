@@ -59,8 +59,7 @@ func (d *darwinAdapter) RunningBrowser(dataDir string) (int, string) {
 	return pid, cmdline
 }
 
-// commandLine returns the program and the command line of a process of this user. Unlike ps, which is
-// privileged, it also works in the sandbox that Claude Code runs in, and OpenLink with it.
+// commandLine returns the program and the command line of a process of this user.
 func commandLine(pid int) (path, args string) {
 	raw, err := unix.SysctlRaw("kern.procargs2", pid)
 	if err != nil || len(raw) < 4 {
