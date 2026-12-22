@@ -77,6 +77,8 @@ Furci 让 Claude 只从你选定的线路上网。线路断了，或者跑到了
 
 这个窗口借用你电脑上的 Chrome、Edge、Brave 或 Vivaldi（Windows 自带 Edge；Safari 和火狐不支持），但和你平时的浏览器互不影响。登录一次，下次打开还在。
 
+Windows 上，网页看到的是电脑自己的时区，这一项 Furci 改不了。想让它和线路一致，可以在 Windows 的「设置」→「时间和语言」里改时区。Claude 桌面端和终端不受影响，它们的时区由 Furci 设定。
+
 ## 6. 看懂状态
 
 | 显示 | 意思 | 要做什么 |
