@@ -400,13 +400,13 @@ func TestWatchdogThawProbeThrottlingAndRelayBudgets(t *testing.T) {
 		profileRelays: map[string]*core.RelayServer{},
 		countryProbeFn: func(context.Context, int) core.ExitInfo {
 			countryCalls++
-			return core.ExitInfo{Reachable: true, CountryCode: "US", CountryName: "美国", RawIP: "9.249.125.89"}
+			return core.ExitInfo{Reachable: true, CountryCode: "US", CountryName: "美国", RawIP: "198.51.100.42"}
 		},
 		probeExitFn: func(context.Context, int) core.ExitInfo {
-			return core.ExitInfo{Reachable: true, CountryCode: "US", CountryName: "美国", RawIP: "9.249.125.89"}
+			return core.ExitInfo{Reachable: true, CountryCode: "US", CountryName: "美国", RawIP: "198.51.100.42"}
 		},
 		domainTraceFn: func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
-			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "9.249.125.89"}
+			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "198.51.100.42"}
 		},
 	}
 	defer ctrl.Shutdown()

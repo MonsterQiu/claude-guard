@@ -1502,12 +1502,18 @@ func TestV151_DeadlineExceededCountsFailuresWhileCanceledDoesNot(t *testing.T) {
 		return []LocalProxyEndpoint{{Host: "127.0.0.1", Port: hungPort, Source: "system"}}
 	}, nil)
 
-	dlCtx, dlCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	const hungBudget = 120 * time.Millisecond
+	dlCtx, dlCancel := context.WithTimeout(context.Background(), hungBudget)
+	started := time.Now()
 	_, err = gw.DialUpstream(dlCtx, "tcp", "claude.ai:443")
+	elapsed := time.Since(started)
+	// The connection's own deadline is the context's, and may fire a moment before the
+	// context's timer does: wait for the context rather than read its error at once.
+	<-dlCtx.Done()
 	ctxErr := dlCtx.Err()
 	dlCancel()
-	if err == nil || !errors.Is(ctxErr, context.DeadlineExceeded) {
-		t.Fatalf("hung local proxy err=%v ctxErr=%v, want non-nil err with DeadlineExceeded ctx", err, ctxErr)
+	if err == nil || elapsed < hungBudget-10*time.Millisecond || !errors.Is(ctxErr, context.DeadlineExceeded) {
+		t.Fatalf("hung local proxy err=%v after %v ctxErr=%v, want an error once the %v deadline passed", err, elapsed, ctxErr, hungBudget)
 	}
 	if !gw.isLocalProxyBackedOff(hungAddr) {
 		t.Fatal("hung local proxy hitting DeadlineExceeded was not marked backed off")

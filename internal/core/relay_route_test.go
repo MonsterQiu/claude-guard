@@ -23,7 +23,7 @@ type fakeMixedPort struct {
 	port    int
 	node    string
 	mode    atomic.Value // "forward" | "drop" | "hang"
-	tunnels atomic.Int32
+	tunnels atomic.Int32 // tunnels asked for, leaving out discovery's probes of a closed loopback port
 }
 
 func startFakeMixedPort(t *testing.T, node, mode string) *fakeMixedPort {
@@ -54,7 +54,9 @@ func (p *fakeMixedPort) serve(c net.Conn) {
 	if err != nil || req.Method != http.MethodConnect {
 		return
 	}
-	p.tunnels.Add(1)
+	if !strings.HasPrefix(req.Host, "127.0.0.1:") {
+		p.tunnels.Add(1)
+	}
 	if _, err := io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
 		return
 	}
@@ -508,7 +510,7 @@ func TestRelayPerRouteProtocolCacheAndSelfHealingUnderTUN(t *testing.T) {
 	)
 	relay.chainAttemptTimeout = 300 * time.Millisecond
 	relay.lookupIPFn = func(context.Context, string) ([]net.IPAddr, error) {
-		return []net.IPAddr{{IP: net.ParseIP("149.34.251.120")}}, nil // real IP (always-real-ip)
+		return []net.IPAddr{{IP: net.ParseIP("203.0.113.120")}}, nil // real IP (always-real-ip)
 	}
 	relay.dialDirectFn = func(ctx context.Context, _ string) (net.Conn, error) {
 		var d net.Dialer

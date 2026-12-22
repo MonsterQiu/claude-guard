@@ -45,7 +45,7 @@
 ## 三、开发、双端打包与预置节点分发命令
 
 ```zsh
-cd /Users/camus/projects/claude-guard-desktop
+cd claude-guard   # 仓库根目录
 
 # 1. 运行全量测试
 go test ./...
