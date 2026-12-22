@@ -100,3 +100,11 @@ func (w *windowsAdapter) QuitBrowser(pid int, force bool) bool {
 	_ = windows.TerminateProcess(h, 0)
 	return ended(2 * time.Second)
 }
+
+// openAsUsual opens a page as if Furci was not there.
+func openAsUsual(link string) int {
+	if err := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", link).Start(); err != nil {
+		return 1
+	}
+	return 0
+}

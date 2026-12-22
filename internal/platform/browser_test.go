@@ -3,10 +3,13 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -197,6 +200,123 @@ func TestRefusalNamesTheRouteToChange(t *testing.T) {
 				t.Error("it was opened")
 			}
 		})
+	}
+}
+
+// Claude Code starts this program as $BROWSER to open its sign-in page.
+func TestOpenLink(t *testing.T) {
+	const signIn = "https://claude.com/cai/oauth/authorize?code=true&state=a"
+	var elsewhere []string
+	was := everydayBrowser
+	everydayBrowser = func(link string) int { elsewhere = append(elsewhere, link); return 0 }
+	t.Cleanup(func() { everydayBrowser = was })
+
+	c, a := browserController(t, exitIn("US", "203.0.113.1"))
+	port, err := c.ensureRelayRunning(core.LoadConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BROWSER", "")
+	t.Setenv(gatewayPortEnv, "")
+	t.Setenv("TZ", "America/New_York")
+	program := filepath.Join(core.BinDir(), "furci-core")
+	if runtime.GOOS == "windows" {
+		program = filepath.Join(core.BinDir(), "furci.exe")
+	}
+	openLinksHere(port)
+	if got := os.Getenv("BROWSER"); got != "" {
+		t.Errorf("$BROWSER is %q although there is no such program", got)
+	}
+	if err := errors.Join(os.MkdirAll(core.BinDir(), 0o755), os.WriteFile(program, nil, 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // again in a terminal that a protected Claude has opened
+		openLinksHere(port)
+		if got := os.Getenv("BROWSER"); got != filepath.ToSlash(program) || os.Getenv(gatewayPortEnv) != strconv.Itoa(port) {
+			t.Fatalf("$BROWSER is %q, for port %s", got, os.Getenv(gatewayPortEnv))
+		}
+		t.Setenv(gatewayPortEnv, "1")
+	}
+	t.Setenv(gatewayPortEnv, strconv.Itoa(port))
+
+	for _, link := range []string{signIn, `"` + signIn + `"`} {
+		if code := c.OpenLink(link); code != 0 {
+			t.Fatalf("OpenLink(%s) = %d", link, code)
+		}
+		args := a.starts[len(a.starts)-1]
+		if args[len(args)-2] != signIn || args[len(args)-1] != "TZ=America/New_York" || !slices.Contains(args, "--proxy-server="+core.ProxyURL(port, core.ProtoHTTP)) {
+			t.Errorf("OpenLink(%s) started %q", link, args)
+		}
+	}
+	if len(elsewhere) > 0 {
+		t.Errorf("opened %q in the everyday browser", elsewhere)
+	}
+
+	started := len(a.starts)
+	for _, link := range []string{"https://github.com/login/device", "http://localhost:3000", "https://claude.ai.example.com/login"} {
+		if code := c.OpenLink(link); code != 0 || elsewhere[len(elsewhere)-1] != link {
+			t.Errorf("OpenLink(%s) = %d, opened %q", link, code, elsewhere)
+		}
+	}
+	if len(a.starts) != started {
+		t.Errorf("a page that is not Claude's went to the protected browser: %q", a.starts[started:])
+	}
+
+	n := len(elsewhere)
+	c.stopRelay() // that Claude has ended
+	if code := c.OpenLink(signIn); code == 0 || len(a.starts) != started || len(elsewhere) != n {
+		t.Errorf("without the gateway: %d, started %d, elsewhere %q", code, len(a.starts)-started, elsewhere[n:])
+	}
+	a.browser = Browser{}
+	if code := c.OpenLink(signIn); code != 0 || elsewhere[len(elsewhere)-1] != signIn {
+		t.Errorf("without a browser for it: %d, opened %q", code, elsewhere[n:])
+	}
+
+	t.Setenv("BROWSER", "/usr/bin/lynx")
+	openLinksHere(port)
+	if got := os.Getenv("BROWSER"); got != "/usr/bin/lynx" {
+		t.Errorf("the user's own $BROWSER became %q", got)
+	}
+}
+
+// Only the Claude in a terminal opens its sign-in page itself, and has to be told how, and which gateway.
+func TestTerminalClaudeOpensLinksHere(t *testing.T) {
+	origProbe := cliProbeExitFn
+	cliProbeExitFn = func(context.Context, int) core.ExitInfo { return exitIn("US", "203.0.113.1") }
+	t.Cleanup(func() { cliProbeExitFn = origProbe })
+	setupHome(t, true)
+	for _, name := range []string{"furci-core", "furci.exe"} {
+		if err := errors.Join(os.MkdirAll(core.BinDir(), 0o755), os.WriteFile(filepath.Join(core.BinDir(), name), nil, 0o755)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := testController()
+	for _, editor := range []bool{true, false} {
+		t.Setenv("BROWSER", "")
+		t.Setenv(gatewayPortEnv, "")
+		adapter := &execTestAdapter{during: func(port int) {
+			told := os.Getenv("BROWSER") != "" && os.Getenv(gatewayPortEnv) == strconv.Itoa(port)
+			if told == editor {
+				t.Errorf("in an editor: %v, $BROWSER is %q for the gateway on port %q, not %d", editor, os.Getenv("BROWSER"), os.Getenv(gatewayPortEnv), port)
+			}
+		}}
+		c.adapter = adapter
+		if code := c.runProtectedBinaryWithMode("/usr/local/bin/claude", nil, false, editor); code != 0 || adapter.runs != 1 {
+			t.Fatalf("Claude ran %d times, exit code %d", adapter.runs, code)
+		}
+	}
+}
+
+func TestCalledAsBrowser(t *testing.T) {
+	t.Setenv(gatewayPortEnv, "")
+	for arg, want := range map[string]bool{"https://claude.ai": true, `"https://claude.ai/a?b"`: true, "--tray-only": false, "report.html": false} {
+		if got := CalledAsBrowser(arg); got != want {
+			t.Errorf("CalledAsBrowser(%s) = %v", arg, got)
+		}
+	}
+	t.Setenv(gatewayPortEnv, "17890") // by Claude Code
+	if !CalledAsBrowser("report.html") || CalledAsBrowser("--tray-only") {
+		t.Error("a file to show is not told from a switch")
 	}
 }
 

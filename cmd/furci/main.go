@@ -87,6 +87,10 @@ func main() {
 		}
 	}
 
+	if len(os.Args) == 2 && platform.CalledAsBrowser(os.Args[1]) {
+		os.Exit(platform.NewController(selfExe, nil).OpenLink(os.Args[1]))
+	}
+
 	showOnLaunch := true
 	for _, arg := range os.Args[1:] {
 		if arg == "--tray-only" || arg == "--silent" {

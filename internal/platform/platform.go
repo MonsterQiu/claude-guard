@@ -3376,6 +3376,9 @@ func (c *Controller) runProtectedBinaryWithMode(targetBin string, args []string,
 		noteSession(kind)
 		defer os.Remove(sessionPath(os.Getpid()))
 	}
+	if !isIDEWrapper { // an editor opens the sign-in page itself
+		openLinksHere(port)
+	}
 	return c.execProtectedTarget(targetBin, args, port, exitInfo.Protocol, effectiveTZ, cfg.LocaleAlign, keepAliveRelay, isIDEWrapper)
 }
 

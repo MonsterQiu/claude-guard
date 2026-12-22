@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"time"
 
 	"furci/internal/core"
@@ -173,6 +177,9 @@ func writeBrowserSettings(dataDir string) error {
 	return core.WriteFileAtomic(path, data, 0o600)
 }
 
+// errNoBrowser is that there is no browser for the protected one to be a window of.
+var errNoBrowser = errors.New("没有找到可用的浏览器，请先安装 Chrome 或 Edge")
+
 // OpenBrowser opens link, or claude.ai if it is "", in the protected browser, provided that Claude may
 // go online through the exit. It returns the browser's name.
 func (c *Controller) OpenBrowser(ctx context.Context, link string) (string, error) {
@@ -185,63 +192,146 @@ func (c *Controller) OpenBrowser(ctx context.Context, link string) (string, erro
 	} else if link = core.ClaudeLink(link); link == "" {
 		return "", errors.New("这不是 Claude 网站的链接")
 	}
-	browsers, ok := c.adapter.(browserAdapter)
-	if !ok {
-		return "", errors.New("这个系统上没有可用的浏览器")
-	}
-	b := browsers.FindBrowser()
-	if b.Path == "" {
-		if b.Name != "" {
-			return "", fmt.Errorf("%s 的代理由这台电脑的管理策略指定，Furci 改不了，请换用其他浏览器（Chrome、Edge、Brave）", b.Name)
-		}
-		return "", errors.New("没有找到可用的浏览器，请先安装 Chrome 或 Edge")
+	browsers, b, err := c.usableBrowser()
+	if err != nil {
+		return "", err
 	}
 	port, exitInfo, err := c.verifyExit(ctx, cfg, openingBrowser, false)
 	if err != nil {
 		return "", err
 	}
 	c.resumeOnGoodExit()
+	if err := showInBrowser(browsers, b, port, link, core.ResolveEffectiveTimezone(cfg, exitInfo), cfg.LocaleAlign); err != nil {
+		return "", err
+	}
+	core.AppendEvent("info", "打开受保护的浏览器", fmt.Sprintf("%s · %s (%s)", b.Name, exitInfo.CountryName, exitInfo.DisplayIP()))
+	return b.Name, nil
+}
 
+func (c *Controller) usableBrowser() (browserAdapter, Browser, error) {
+	browsers, ok := c.adapter.(browserAdapter)
+	if !ok {
+		return nil, Browser{}, errNoBrowser
+	}
+	b := browsers.FindBrowser()
+	switch {
+	case b.Path != "":
+		return browsers, b, nil
+	case b.Name != "":
+		return nil, Browser{}, fmt.Errorf("%s 的代理由这台电脑的管理策略指定，Furci 改不了，请换用其他浏览器（Chrome、Edge、Brave）", b.Name)
+	}
+	return nil, Browser{}, errNoBrowser
+}
+
+// showInBrowser opens link in the window of the protected browser, which goes online through the
+// gateway on port.
+func showInBrowser(browsers browserAdapter, b Browser, port int, link, timezone string, localeAlign bool) error {
 	dataDir, proxyURL := b.dataDir(), core.ProxyURL(port, core.ProtoHTTP)
-	args := browserArgs(dataDir, proxyURL, cfg.LocaleAlign)
+	args := browserArgs(dataDir, proxyURL, localeAlign)
 	pid, cmdline := browsers.RunningBrowser(dataDir)
 	if pid > 0 && cmdline != "" && extractProxyServerArg(cmdline) != proxyURL {
 		// The gateway is on another port than when it was opened, so it has no connection.
 		if !browsers.QuitBrowser(pid, false) {
-			return "", fmt.Errorf("之前打开的 %s 窗口已经断网，请先关闭它", b.Name)
+			return fmt.Errorf("之前打开的 %s 窗口已经断网，请先关闭它", b.Name)
 		}
 		pid = 0
 		args = append(args, "--restore-last-session")
 	}
 	if pid == 0 {
 		if err := writeBrowserSettings(dataDir); err != nil {
-			return "", fmt.Errorf("无法写入浏览器的设置: %w", err)
+			return fmt.Errorf("无法写入浏览器的设置: %w", err)
 		}
 	}
 	// All switches also go to one that is running: it may have ended by now.
-	if err := browsers.StartBrowser(b, append(args, link), core.ResolveEffectiveTimezone(cfg, exitInfo)); err != nil {
-		return "", fmt.Errorf("无法启动 %s: %w", b.Name, err)
+	if err := browsers.StartBrowser(b, append(args, link), timezone); err != nil {
+		return fmt.Errorf("无法启动 %s: %w", b.Name, err)
 	}
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(100 * time.Millisecond) { // on a slow disk it takes a while
 		if pid, _ := browsers.RunningBrowser(dataDir); pid > 0 {
-			break
+			return nil
 		}
 		if time.Now().After(deadline) {
-			return "", fmt.Errorf("%s 没有打开，请再试一次", b.Name)
+			return fmt.Errorf("%s 没有打开，请再试一次", b.Name)
 		}
 	}
-	core.AppendEvent("info", "打开受保护的浏览器", fmt.Sprintf("%s · %s (%s)", b.Name, exitInfo.CountryName, exitInfo.DisplayIP()))
-	return b.Name, nil
+}
+
+// gatewayPortEnv tells OpenLink the gateway of the Claude Code that runs it. That may be one in the
+// process that wraps this Claude, which nobody else knows of.
+const gatewayPortEnv = "FURCI_GATEWAY_PORT"
+
+// openLinksHere has the Claude Code that is started next open links with this program, see OpenLink,
+// by way of $BROWSER. Its sign-in page would otherwise open in the user's everyday browser, which goes
+// online past the gateway. A $BROWSER of the user's own is left alone.
+func openLinksHere(port int) {
+	name := "furci-core"
+	if runtime.GOOS == "windows" {
+		name = "furci.exe"
+	}
+	program := filepath.Join(core.BinDir(), name)
+	if _, err := os.Stat(program); err != nil {
+		return
+	}
+	program = filepath.ToSlash(program) // some programs take a backslash in $BROWSER for an escape
+	if set := os.Getenv("BROWSER"); set != "" && set != program {
+		return
+	}
+	_ = os.Setenv("BROWSER", program)
+	_ = os.Setenv(gatewayPortEnv, strconv.Itoa(port))
+}
+
+// CalledAsBrowser reports whether arg, the only one this program was started with, is a page to open.
+func CalledAsBrowser(arg string) bool {
+	return strings.Contains(arg, "://") || os.Getenv(gatewayPortEnv) != "" && !strings.HasPrefix(arg, "-")
+}
+
+// everydayBrowser opens a page as if Furci was not there. Tests replace it.
+var everydayBrowser = openAsUsual
+
+// OpenLink opens the page that Claude Code, or a program it runs, wants the user to see: one of
+// Claude's own in the protected browser, any other in the user's everyday browser, as without Furci.
+// It returns the exit code of the process.
+func (c *Controller) OpenLink(link string) int {
+	link = strings.Trim(link, `"`) // Claude Code puts it in quotes on Windows
+	claude := core.ClaudeLink(link)
+	if claude == "" {
+		return everydayBrowser(link)
+	}
+	err := c.openClaudeLink(claude)
+	if errors.Is(err, errNoBrowser) {
+		return everydayBrowser(link)
+	}
+	if err != nil {
+		core.AppendEvent("warn", "没能打开 Claude 的登录页", err.Error())
+		fmt.Fprintf(os.Stderr, "⛔ [Furci] %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func (c *Controller) openClaudeLink(link string) error {
+	browsers, b, err := c.usableBrowser()
+	if err != nil {
+		return err
+	}
+	port, _ := strconv.Atoi(os.Getenv(gatewayPortEnv))
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+	if err != nil {
+		return errors.New("Furci 的网关没有在运行")
+	}
+	_ = conn.Close()
+	// The gateway checks the exit itself. The timezone is Claude's.
+	if err := showInBrowser(browsers, b, port, link, os.Getenv("TZ"), core.LoadConfig().LocaleAlign); err != nil {
+		return err
+	}
+	core.AppendEvent("info", "打开受保护的浏览器", b.Name+" · 终端 claude 的链接")
+	return nil
 }
 
 // browserName names the browser that OpenBrowser would use, or is "" if there is none.
 func (c *Controller) browserName() string {
-	if browsers, ok := c.adapter.(browserAdapter); ok {
-		if b := browsers.FindBrowser(); b.Path != "" {
-			return b.Name
-		}
-	}
-	return ""
+	_, b, _ := c.usableBrowser()
+	return b.Name
 }
 
 // BrowserRunning reports whether the protected browser is open.
