@@ -549,7 +549,7 @@ func (d *DesktopUI) buildUpstreamFromDraft() (core.UpstreamConfig, error) {
 	if host == "" || err != nil || port <= 0 || port > 65535 {
 		return core.UpstreamConfig{}, fmt.Errorf("请粘贴 cg1:// 激活码或填写有效的主机地址与端口号")
 	}
-	return core.UpstreamConfig{
+	u := core.UpstreamConfig{
 		Protocol: d.selectedProtoMode(),
 		Host:     host,
 		Port:     port,
@@ -558,7 +558,12 @@ func (d *DesktopUI) buildUpstreamFromDraft() (core.UpstreamConfig, error) {
 		Label:    strings.TrimSpace(d.upLabel),
 		DialMode: d.selectedDialMode(),
 		Bundled:  false,
-	}, nil
+	}
+	// The editor has no fields for these two. They belong to the server.
+	if saved := core.LoadConfig().Upstream; saved.Port == port && strings.EqualFold(strings.TrimSpace(saved.Host), host) {
+		u.SNI, u.SPKIPin = saved.SNI, saved.SPKIPin
+	}
+	return u, nil
 }
 
 func (d *DesktopUI) openUpstreamEditor() {

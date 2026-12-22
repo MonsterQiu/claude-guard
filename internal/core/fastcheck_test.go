@@ -237,7 +237,7 @@ func TestVerifiedExitRoundTripSealingAndInvalidations(t *testing.T) {
 
 	// Fresh within 60s and local port open -> fast hit.
 	now = baseTime.Add(59 * time.Second)
-	got, ok := LoadFreshVerifiedExit(cfgLoaded, port, DefaultVerifiedExitMaxAge)
+	got, ok := LoadFreshVerifiedExit(cfgLoaded, port, "", DefaultVerifiedExitMaxAge)
 	if !ok {
 		t.Fatal("expected fresh verified exit hit at 59s")
 	}
@@ -258,14 +258,14 @@ func TestVerifiedExitRoundTripSealingAndInvalidations(t *testing.T) {
 	if err := SaveVerifiedExit(cfgLoaded, port, traceRefresh); err != nil {
 		t.Fatalf("SaveVerifiedExit(traceRefresh): %v", err)
 	}
-	gotPreserved, ok := LoadFreshVerifiedExit(cfgLoaded, port, DefaultVerifiedExitMaxAge)
+	gotPreserved, ok := LoadFreshVerifiedExit(cfgLoaded, port, "", DefaultVerifiedExitMaxAge)
 	if !ok || gotPreserved.Timezone != "America/New_York" || gotPreserved.Org != "AS7922 Residential Example" {
 		t.Fatalf("expected preserved city TZ and ASN Org, got %+v (ok=%v)", gotPreserved, ok)
 	}
 
 	// Stale (>60s) -> miss.
 	now = baseTime.Add(121 * time.Second)
-	if _, ok := LoadFreshVerifiedExit(cfgLoaded, port, DefaultVerifiedExitMaxAge); ok {
+	if _, ok := LoadFreshVerifiedExit(cfgLoaded, port, "", DefaultVerifiedExitMaxAge); ok {
 		t.Fatal("expected stale verified exit at >60s to miss")
 	}
 
@@ -273,24 +273,24 @@ func TestVerifiedExitRoundTripSealingAndInvalidations(t *testing.T) {
 	if err := SaveVerifiedExit(cfgLoaded, port, exit); err != nil {
 		t.Fatalf("SaveVerifiedExit: %v", err)
 	}
-	if _, ok := LoadFreshVerifiedExit(cfgLoaded, port+1, DefaultVerifiedExitMaxAge); ok {
+	if _, ok := LoadFreshVerifiedExit(cfgLoaded, port+1, "", DefaultVerifiedExitMaxAge); ok {
 		t.Fatal("expected port mismatch to miss")
 	}
 	cfgLocal := cfgLoaded
 	cfgLocal.ChannelMode = ChannelLocal
-	if _, ok := LoadFreshVerifiedExit(cfgLocal, port, DefaultVerifiedExitMaxAge); ok {
+	if _, ok := LoadFreshVerifiedExit(cfgLocal, port, "", DefaultVerifiedExitMaxAge); ok {
 		t.Fatal("expected ChannelMode mismatch to miss")
 	}
 	cfgChangedPass := cfgLoaded
 	cfgChangedPass.Upstream.Password = "rotated_" + randTestToken(t, 8)
-	if _, ok := LoadFreshVerifiedExit(cfgChangedPass, port, DefaultVerifiedExitMaxAge); ok {
+	if _, ok := LoadFreshVerifiedExit(cfgChangedPass, port, "", DefaultVerifiedExitMaxAge); ok {
 		t.Fatal("expected UpstreamFingerprint mismatch to miss")
 	}
 
 	// Closing the loopback port must invalidate instantaneously (<40ms) and remove verified_exit.json.
 	_ = ln.Close()
 	dialStart := time.Now()
-	if _, ok := LoadFreshVerifiedExit(cfgLoaded, port, DefaultVerifiedExitMaxAge); ok {
+	if _, ok := LoadFreshVerifiedExit(cfgLoaded, port, "", DefaultVerifiedExitMaxAge); ok {
 		t.Fatal("expected closed loopback port to invalidate verified exit immediately")
 	}
 	if elapsed := time.Since(dialStart); elapsed > 200*time.Millisecond {
@@ -298,5 +298,37 @@ func TestVerifiedExitRoundTripSealingAndInvalidations(t *testing.T) {
 	}
 	if _, err := os.Stat(VerifiedExitPath()); !os.IsNotExist(err) {
 		t.Fatal("expected closed port check to remove stale verified_exit.json")
+	}
+}
+
+// The exit is that of the local proxy it was checked through, and of no other.
+func TestVerifiedExitHoldsForOneLocalProxy(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	cfg := Config{ChannelMode: ChannelLocal}
+
+	const clash, surge = "127.0.0.1:7890", "127.0.0.1:6152"
+	for _, tc := range []struct {
+		checked, now string
+		holds        bool
+	}{
+		{clash, clash, true},
+		{clash, surge, false},
+		{clash, "", false},
+		{"", clash, false}, // not known, or recorded before v1.5.3
+		{"", "", false},
+	} {
+		exit := ExitInfo{Reachable: true, CountryCode: "US", Protocol: ProtoHTTP, Via: tc.checked}
+		if err := SaveVerifiedExit(cfg, port, exit); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := LoadFreshVerifiedExit(cfg, port, tc.now, DefaultVerifiedExitMaxAge); ok != tc.holds {
+			t.Errorf("checked through %q, now %q: holds = %v, want %v", tc.checked, tc.now, ok, tc.holds)
+		}
 	}
 }

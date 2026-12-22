@@ -11,9 +11,11 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -43,9 +45,9 @@ type windowsAdapter struct {
 	lastPort      int
 
 	// The verdict of IsClaudeDesktopUnprotected for the Claude.exe
-	// processes it last saw: reading their command lines starts PowerShell,
-	// hundreds of milliseconds of CPU, which the watchdog would otherwise
-	// pay every 2 seconds while Claude runs.
+	// processes it last saw: where their command lines cannot be read
+	// directly, that starts PowerShell, hundreds of milliseconds of CPU,
+	// which the watchdog would otherwise pay every 2 seconds.
 	unprotFor string
 	unprotIs  bool
 
@@ -236,6 +238,8 @@ func looksLikeTun(name, desc string) bool {
 	return looksLikeWindowsTun(name, desc)
 }
 
+// FindRealClaudeCLI returns the claude the user installed, not Furci's shim for it: the program
+// itself where the PATH only has a package manager's wrapper for it, see claudeBehind.
 func (w *windowsAdapter) FindRealClaudeCLI(shimDir string) string {
 	shimClean := strings.ToLower(filepath.Clean(shimDir))
 	shimEval := ""
@@ -312,20 +316,20 @@ func (w *windowsAdapter) FindRealClaudeCLI(shimDir string) string {
 		)
 	}
 
-	for _, c := range candidates {
+	usable := func(c string) bool {
 		st, err := os.Stat(c)
-		if err != nil || st.IsDir() {
+		return err == nil && !st.IsDir() &&
+			!slices.ContainsFunc(selfInfos, func(self os.FileInfo) bool { return os.SameFile(st, self) })
+	}
+	for _, c := range candidates {
+		if !usable(c) {
 			continue
 		}
-		isSelf := false
-		for _, sf := range selfInfos {
-			if os.SameFile(st, sf) {
-				isSelf = true
-				break
+		if program := claudeBehind(c, readWinScript, isWinProgram); program != "" {
+			if usable(program) {
+				return program
 			}
-		}
-		if isSelf {
-			continue
+			continue // it leads back to Furci
 		}
 		return c
 	}
@@ -418,16 +422,11 @@ func (w *windowsAdapter) IsClaudeDesktopUnprotected() bool {
 		return cached
 	}
 
-	verifiedSet := make(map[int]bool, len(pids))
-	for _, pid := range pids {
-		verifiedSet[int(pid)] = true
-	}
-
-	out, err := runHiddenPowerShell(winPowerShellTimeout, winClaudeCIMQuery)
-	if err != nil {
+	table, _ := w.claudeProcessTable()
+	st := parseWindowsClaudeRunState(table, os.Getpid(), nil, 0, "")
+	if !st.MainRunning && !st.IsolatedRunning { // no command line could be read
 		return protAt.IsZero() // not cached: it follows protectedAt
 	}
-	st := parseWindowsClaudeRunState(string(out), os.Getpid(), verifiedSet, 0, "")
 	unprotected := st.Unprotected
 	w.mu.Lock()
 	w.unprotFor, w.unprotIs = key, unprotected
@@ -513,24 +512,18 @@ func (w *windowsAdapter) terminatePIDsAndWait(pids []int) bool {
 }
 
 func (w *windowsAdapter) InspectClaudeDesktop(_ string, proxyPort int, proxyURL string) ClaudeDesktopRunState {
-	verified := w.findClaudeDesktopPIDs()
-	if len(verified) == 0 {
-		return ClaudeDesktopRunState{}
-	}
-	verifiedSet := make(map[int]bool, len(verified))
-	for _, pid := range verified {
-		verifiedSet[int(pid)] = true
-	}
-
-	out, err := runHiddenPowerShell(winPowerShellTimeout, winClaudeCIMQuery)
-	if err == nil && strings.TrimSpace(string(out)) != "" {
-		st := parseWindowsClaudeRunState(string(out), os.Getpid(), verifiedSet, proxyPort, proxyURL)
+	if table, err := w.claudeProcessTable(); err == nil {
+		st := parseWindowsClaudeRunState(table, os.Getpid(), nil, proxyPort, proxyURL)
 		if st.MainRunning || st.IsolatedRunning {
 			return st
 		}
 	}
+	verified := w.findClaudeDesktopPIDs()
+	if len(verified) == 0 {
+		return ClaudeDesktopRunState{}
+	}
 
-	// Fallback when PowerShell CIM query is restricted: treat running Claude.exe processes
+	// Fallback when no command line can be read: treat running Claude.exe processes
 	// conservatively using the last Furci launch record so we never falsely report not-running.
 	allPIDs := make([]int, 0, len(verified))
 	for _, pid := range verified {
@@ -557,7 +550,12 @@ func (w *windowsAdapter) InspectClaudeDesktop(_ string, proxyPort int, proxyURL 
 	return st
 }
 
-func (w *windowsAdapter) findClaudeDesktopPIDs() []uint32 {
+type winProcess struct {
+	pid, parent uint32
+}
+
+// claudeDesktopProcesses lists the running processes of Claude Desktop, helpers included.
+func claudeDesktopProcesses() []winProcess {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return nil
@@ -571,19 +569,92 @@ func (w *windowsAdapter) findClaudeDesktopPIDs() []uint32 {
 	}
 
 	selfPID := uint32(os.Getpid())
-	var pids []uint32
+	var procs []winProcess
 	for {
 		name := strings.ToLower(windows.UTF16ToString(pe.ExeFile[:]))
 		if name == "claude.exe" && pe.ProcessID != selfPID {
 			if isAnthropicDesktopProcess(pe.ProcessID) {
-				pids = append(pids, pe.ProcessID)
+				procs = append(procs, winProcess{pid: pe.ProcessID, parent: pe.ParentProcessID})
 			}
 		}
 		if err := windows.Process32Next(snap, &pe); err != nil {
 			break
 		}
 	}
+	return procs
+}
+
+func (w *windowsAdapter) findClaudeDesktopPIDs() []uint32 {
+	var pids []uint32
+	for _, p := range claudeDesktopProcesses() {
+		pids = append(pids, p.pid)
+	}
 	return pids
+}
+
+// claudeProcessTable returns the processes of Claude Desktop for parseWindowsClaudeRunState. Only
+// if the command line of one cannot be read does it start PowerShell, which may take seconds.
+func (w *windowsAdapter) claudeProcessTable() (string, error) {
+	table, complete := readClaudeProcessTable()
+	if complete {
+		return table, nil
+	}
+	verified := make(map[int]bool)
+	for _, pid := range w.findClaudeDesktopPIDs() {
+		verified[int(pid)] = true
+	}
+	out, err := runHiddenPowerShell(winPowerShellTimeout, winClaudeCIMQuery)
+	if err != nil {
+		return "", err
+	}
+	var lines []string
+	for line := range strings.Lines(string(out)) {
+		pid, _, _ := strings.Cut(line, "\t")
+		if n, err := strconv.Atoi(strings.TrimSpace(pid)); err == nil && verified[n] {
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, ""), nil
+}
+
+// readClaudeProcessTable asks Windows itself, which takes no time worth mentioning, and reports
+// whether it could read every command line.
+func readClaudeProcessTable() (table string, complete bool) {
+	var b strings.Builder
+	for _, p := range claudeDesktopProcesses() {
+		cmdline, err := processCommandLine(p.pid)
+		if err != nil || strings.TrimSpace(cmdline) == "" {
+			if _, running := processStart(int(p.pid)); !running {
+				continue // it has ended meanwhile
+			}
+			return "", false
+		}
+		fmt.Fprintf(&b, "%d\t%d\t%s\n", p.pid, p.parent, strings.Join(strings.Fields(cmdline), " "))
+	}
+	return b.String(), true
+}
+
+func processCommandLine(pid uint32) (string, error) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(h)
+	size := uint32(4096)
+	for {
+		buf := make([]byte, size)
+		var need uint32
+		err := windows.NtQueryInformationProcess(h, windows.ProcessCommandLineInformation, unsafe.Pointer(&buf[0]), size, &need)
+		if err == nil {
+			cmdline := (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0])).String()
+			runtime.KeepAlive(buf)
+			return cmdline, nil
+		}
+		if need <= size || need > 1<<17 {
+			return "", err
+		}
+		size = need
+	}
 }
 
 func (w *windowsAdapter) findRunningClaudeDesktopExePaths() []string {
@@ -652,6 +723,7 @@ var (
 	procIsIconic                 = modUser32.NewProc("IsIconic")
 	procShowWindow               = modUser32.NewProc("ShowWindow")
 	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
+	procGetWindowTextLength      = modUser32.NewProc("GetWindowTextLengthW")
 	modFwpuclnt                  = windows.NewLazySystemDLL("fwpuclnt.dll")
 	procFwpmEngineOpen0          = modFwpuclnt.NewProc("FwpmEngineOpen0")
 	procFwpmEngineClose0         = modFwpuclnt.NewProc("FwpmEngineClose0")
@@ -663,18 +735,15 @@ var (
 
 const processSuspendResume = 0x0800
 
+// FreezeClaudeDesktop suspends Claude Desktop, but not the isolated profile instances, which go
+// online through relays of their own. It must not lose a moment: if it cannot tell them apart by
+// what Windows says at once, it suspends all.
 func (w *windowsAdapter) FreezeClaudeDesktop() bool {
-	state := w.InspectClaudeDesktop("", 0, "")
 	var pids []uint32
-	if state.IsolatedRunning {
-		targets := state.MainTreePIDs
-		if len(targets) == 0 {
-			targets = state.MainPIDs
-		}
-		for _, pid := range targets {
-			if pid > 1 {
-				pids = append(pids, uint32(pid))
-			}
+	table, complete := readClaudeProcessTable()
+	if state := parseWindowsClaudeRunState(table, os.Getpid(), nil, 0, ""); complete && state.IsolatedRunning {
+		for _, pid := range state.MainTreePIDs {
+			pids = append(pids, uint32(pid))
 		}
 	} else {
 		pids = w.findClaudeDesktopPIDs()
@@ -1288,23 +1357,36 @@ func (w *windowsAdapter) IsAutoStartEnabled() bool {
 	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return core.LoadConfig().AutoStart
 	}
+	installed, switchedOff := autoStartState()
+	return installed && !switchedOff
+}
+
+// AutoStartSwitchedOff reports whether the user switched Furci off among the startup apps in Task
+// Manager or Settings. Windows records that beside Furci's own entry, which stays as it is.
+func (w *windowsAdapter) AutoStartSwitchedOff() bool {
+	if os.Getenv("FURCI_SKIP_RC") == "1" {
+		return false
+	}
+	installed, switchedOff := autoStartState()
+	return installed && switchedOff
+}
+
+func autoStartState() (installed, switchedOff bool) {
 	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.QUERY_VALUE)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer k.Close()
 	v, _, err := k.GetStringValue(winAutoStartValueName)
 	if err != nil || strings.TrimSpace(v) == "" {
-		return false
+		return false, false
 	}
 	if ak, aErr := registry.OpenKey(registry.CURRENT_USER, winStartupApprovedRunKey, registry.QUERY_VALUE); aErr == nil {
 		raw, _, rErr := ak.GetBinaryValue(winAutoStartValueName)
 		_ = ak.Close()
-		if rErr == nil && isStartupApprovedDisabled(raw) {
-			return false
-		}
+		switchedOff = rErr == nil && isStartupApprovedDisabled(raw)
 	}
-	return true
+	return true, switchedOff
 }
 
 func containsWinPath(pathEnv, target string) bool {
@@ -1332,14 +1414,27 @@ func (w *windowsAdapter) ExecProtectedClaudeCLI(realClaude string, args []string
 
 func (w *windowsAdapter) ExecProtectedClaudeCLIWithProto(realClaude string, args []string, proxyPort int, proto core.ProxyProtocol, effectiveTZ string, localeAlign bool, _ bool) int {
 	cmd := exec.Command(realClaude, args...)
+	cmd.Env = buildWinProtectedEnvWithProto(proxyPort, proto, effectiveTZ, localeAlign)
+	return runInPlace(cmd)
+}
+
+// runInPlace runs Claude on this process's console and returns its exit code. Ctrl+C reaches every
+// process on a console, and what it means is up to Claude, which may carry on: this process has to
+// stay until Claude ends. Without it Claude would go on in the background of the shell's prompt,
+// and without its relay if that is in this process.
+func runInPlace(cmd *exec.Cmd) int {
+	ignored := make(chan os.Signal, 1)
+	signal.Notify(ignored, os.Interrupt) // on Windows signal.Ignore would not keep it from ending
+	defer signal.Stop(ignored)
+
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Env = buildWinProtectedEnvWithProto(proxyPort, proto, effectiveTZ, localeAlign)
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return exitErr.ExitCode()
 		}
+		fmt.Fprintf(os.Stderr, "⛔ [Furci] 启动 Claude Code 失败: %v\n", err)
 		return 1
 	}
 	return 0
@@ -1349,49 +1444,21 @@ func (w *windowsAdapter) ExecProtectedClaudeCLIWithProto(realClaude string, args
 // HideWindow=true so VS Code/Cursor/Windsurf/Antigravity never flash a black console window.
 func (w *windowsAdapter) ExecProtectedClaudeIDEWithProto(realClaude string, args []string, proxyPort int, proto core.ProxyProtocol, effectiveTZ string, localeAlign bool, _ bool) int {
 	cmd := exec.Command(realClaude, args...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	cmd.Env = buildWinProtectedEnvWithProto(proxyPort, proto, effectiveTZ, localeAlign)
-	if err := cmd.Run(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return exitErr.ExitCode()
-		}
-		return 1
-	}
-	return 0
+	return runInPlace(cmd)
 }
 
 // ExecPassthroughClaudeIDE runs the IDE-wrapped Claude binary without proxy injection
 // when protection is disabled, keeping HideWindow=true so IDEs never flash a console.
 func (w *windowsAdapter) ExecPassthroughClaudeIDE(realClaude string, args []string) int {
 	cmd := exec.Command(realClaude, args...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if err := cmd.Run(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return exitErr.ExitCode()
-		}
-		return 1
-	}
-	return 0
+	return runInPlace(cmd)
 }
 
 func execPassthrough(realClaude string, args []string) int {
-	cmd := exec.Command(realClaude, args...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return exitErr.ExitCode()
-		}
-		return 1
-	}
-	return 0
+	return runInPlace(exec.Command(realClaude, args...))
 }
 
 func (w *windowsAdapter) LaunchClaudeDesktopSafe(appPath string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool) error {
@@ -1410,6 +1477,8 @@ var (
 	focusFoundHW  uintptr
 )
 
+// focusWindowsForPIDs brings the window of one of the processes to the front, and reports whether
+// that worked. Closed to the tray, Claude has none that shows.
 func focusWindowsForPIDs(pids []int) bool {
 	if len(pids) == 0 {
 		return false
@@ -1422,7 +1491,8 @@ func focusWindowsForPIDs(pids []int) bool {
 				return 1
 			}
 			vis, _, _ := procIsWindowVisible.Call(hwnd)
-			if vis == 0 {
+			titled, _, _ := procGetWindowTextLength.Call(hwnd)
+			if vis == 0 || titled == 0 {
 				return 1
 			}
 			focusFoundHW = hwnd
@@ -1451,8 +1521,8 @@ func focusWindowsForPIDs(pids []int) bool {
 	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
 		procShowWindow.Call(hwnd, swRestore)
 	}
-	procSetForegroundWindow.Call(hwnd)
-	return true
+	ok, _, _ := procSetForegroundWindow.Call(hwnd)
+	return ok != 0
 }
 
 func startAndCheckEarlyExit(cmd *exec.Cmd) error {
@@ -1486,8 +1556,10 @@ func (w *windowsAdapter) launchClaudeDesktop(appPath string, proxyPort int, prox
 		if len(pids) == 0 {
 			pids = state.MainTreePIDs
 		}
-		focusWindowsForPIDs(pids)
-		return nil
+		if focusWindowsForPIDs(pids) {
+			return nil
+		}
+		// Claude started a second time tells the one that runs to show its window, and exits.
 	}
 	if state.MainRunning && (!state.SameProxy || forceRestart) {
 		var targetPIDs []int

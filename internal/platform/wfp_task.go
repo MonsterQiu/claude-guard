@@ -37,6 +37,19 @@ const (
 // ValidateWindowsTaskExePath validates and normalizes a Windows local-drive .exe path
 // in an OS-independent way so XML generation and tests behave identically on macOS and Windows.
 func ValidateWindowsTaskExePath(raw string) (string, error) {
+	clean, err := cleanWindowsPath(raw)
+	if err != nil {
+		return "", err
+	}
+	base := clean[strings.LastIndexByte(clean, '\\')+1:]
+	if len(base) <= 4 || !strings.EqualFold(base[len(base)-4:], ".exe") {
+		return "", fmt.Errorf("计划任务目标必须是 .exe 可执行程序")
+	}
+	return clean, nil
+}
+
+// cleanWindowsPath normalizes the path of a file on a local drive, and rejects any other.
+func cleanWindowsPath(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if len(s) < 7 {
 		return "", fmt.Errorf("可执行文件路径无效")
@@ -75,10 +88,6 @@ func ValidateWindowsTaskExePath(raw string) (string, error) {
 	}
 	if len(stack) == 0 {
 		return "", fmt.Errorf("可执行文件路径缺少文件名")
-	}
-	base := stack[len(stack)-1]
-	if len(base) <= 4 || !strings.EqualFold(base[len(base)-4:], ".exe") {
-		return "", fmt.Errorf("计划任务目标必须是 .exe 可执行程序")
 	}
 	driveUpper := strings.ToUpper(string(drive))
 	return driveUpper + `:\` + strings.Join(stack, `\`), nil

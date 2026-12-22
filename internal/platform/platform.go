@@ -67,6 +67,12 @@ type ideWrapperExecutor interface {
 	ExecProtectedClaudeIDEWithProto(realClaude string, args []string, proxyPort int, proto core.ProxyProtocol, effectiveTZ string, localeAlign bool, keepAliveProcess bool) int
 }
 
+// autoStartSwitch is an adapter of a system whose settings can switch Furci's autostart off while
+// leaving it installed, as Windows does in Task Manager.
+type autoStartSwitch interface {
+	AutoStartSwitchedOff() bool
+}
+
 type idePassthroughExecutor interface {
 	ExecPassthroughClaudeIDE(realClaude string, args []string) int
 }
@@ -220,6 +226,10 @@ type detectedLocalProxy struct {
 	Source       string
 }
 
+func (d detectedLocalProxy) addr() string {
+	return core.ProxyProfile{Host: d.Host, Port: d.Port}.Addr()
+}
+
 // Controller coordinates config persistence, unified local guard gateway, 4-state watchdog protection, and UI snapshots.
 type Controller struct {
 	mu                sync.RWMutex
@@ -371,7 +381,43 @@ func (c *Controller) softBlockedRelayForPort(port int) *core.RelayServer {
 	return nil
 }
 
+// localProxyUsed returns the local proxy that what was just sent to port went out through, "" in
+// ChannelUpstream, where that makes no difference to the exit, or if it is not known.
+func (c *Controller) localProxyUsed(port int) string {
+	cfg := c.cfg.Get()
+	if cfg.ChannelMode == core.ChannelUpstream {
+		return ""
+	}
+	c.mu.RLock()
+	r := c.relay
+	c.mu.RUnlock()
+	if r != nil && r.Port() == port {
+		return r.HealthSnapshot().ActiveLocalProxy()
+	}
+	// The port is either that proxy's own or that of the gateway in the app, which picks alike.
+	return c.detectLocalProxy(cfg, false).addr()
+}
+
+// loadFreshExit returns the last check of the exit if it still holds: it is no older than maxAge,
+// and Claude would go out the same way now. local is the local proxy found at present.
+func (c *Controller) loadFreshExit(cfg core.Config, port int, local detectedLocalProxy, maxAge time.Duration) (core.ExitInfo, bool) {
+	via := local.addr()
+	c.mu.RLock()
+	r := c.relay
+	c.mu.RUnlock()
+	if cfg.ChannelMode != core.ChannelUpstream && r != nil && r.Port() == port {
+		via = r.NextLocalProxy()
+	}
+	return core.LoadFreshVerifiedExit(cfg, port, via, maxAge)
+}
+
 func (c *Controller) probeExit(ctx context.Context, port int) core.ExitInfo {
+	info := c.probeExitOf(ctx, port)
+	info.Via = c.localProxyUsed(port)
+	return info
+}
+
+func (c *Controller) probeExitOf(ctx context.Context, port int) core.ExitInfo {
 	if c.probeExitFn != nil {
 		return c.probeExitFn(ctx, port)
 	}
@@ -390,6 +436,12 @@ func (c *Controller) probeExit(ctx context.Context, port int) core.ExitInfo {
 }
 
 func (c *Controller) probeCountry(ctx context.Context, port int) core.ExitInfo {
+	info := c.probeCountryOf(ctx, port)
+	info.Via = c.localProxyUsed(port)
+	return info
+}
+
+func (c *Controller) probeCountryOf(ctx context.Context, port int) core.ExitInfo {
 	if c.countryProbeFn != nil {
 		return c.countryProbeFn(ctx, port)
 	}
@@ -473,9 +525,7 @@ func (c *Controller) Init(ctx context.Context) core.StatusSnapshot {
 
 	cfg := core.LoadConfig()
 	c.recoverFreeze(cfg)
-	if cfg.AutoStart {
-		_ = c.adapter.SetAutoStart(true, c.selfExe)
-	}
+	cfg = c.keepAutoStart(cfg)
 	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
 		_, _ = c.ensureRelayRunning(cfg)
 	} else if cfg.ChannelMode == core.ChannelLocal {
@@ -489,6 +539,21 @@ func (c *Controller) Init(ctx context.Context) core.StatusSnapshot {
 	c.startUpkeep()
 	c.startUpdateLoop()
 	return c.RefreshStatus(ctx)
+}
+
+// keepAutoStart renews the autostart entry, as Furci may have moved. If the user switched it off in
+// the system's settings, that is their word: the config follows instead.
+func (c *Controller) keepAutoStart(cfg core.Config) core.Config {
+	if !cfg.AutoStart {
+		return cfg
+	}
+	if a, ok := c.adapter.(autoStartSwitch); ok && a.AutoStartSwitchedOff() {
+		cfg.AutoStart = false
+		_ = core.SaveConfig(cfg)
+		return cfg
+	}
+	_ = c.adapter.SetAutoStart(true, c.selfExe)
+	return cfg
 }
 
 // standGuard puts up everything the running app does while protection is on.
@@ -2412,6 +2477,10 @@ func (c *Controller) RunSelfTest(ctx context.Context) core.SelfTestResult {
 		if !strings.Contains(ipv6Detail, "Windows WFP") {
 			ipv6Detail = "Windows WFP 内核防火墙已生效（ALEConnectV6 仅放行 ::1 本地回环，已封锁公网 IPv6 直连）"
 		}
+		if isWindowsScript(c.adapter.FindRealClaudeCLI(core.BinDir())) {
+			directVerified, directDetail = false, scriptCLINote
+			ipv6Verified, ipv6Detail = false, scriptCLINote
+		}
 	}
 
 	res := core.SelfTestResult{
@@ -2842,7 +2911,7 @@ func (c *Controller) openClaudeDesktop(ctx context.Context, allowRestart bool, r
 	var exitInfo core.ExitInfo
 	reused := false
 	if reuseFreshExit && !c.isFrozen() {
-		if cached, ok := core.LoadFreshVerifiedExit(cfg, port, 30*time.Second); ok {
+		if cached, ok := c.loadFreshExit(cfg, port, localProxy, 30*time.Second); ok {
 			exitInfo = cached
 			reused = true
 		}
@@ -3118,7 +3187,7 @@ func (c *Controller) runProtectedBinaryWithMode(targetBin string, args []string,
 	var exitInfo core.ExitInfo
 	usedFastCache := false
 	if cfg.FastTerminalLaunchEnabled() && !c.isFrozen() && !keepAliveRelay {
-		if cached, ok := core.LoadFreshVerifiedExit(cfg, port, core.DefaultVerifiedExitMaxAge); ok {
+		if cached, ok := c.loadFreshExit(cfg, port, localProxy, core.DefaultVerifiedExitMaxAge); ok {
 			exitInfo = cached
 			usedFastCache = true
 		}
@@ -3127,6 +3196,7 @@ func (c *Controller) runProtectedBinaryWithMode(targetBin string, args []string,
 		ctx, cancel := context.WithTimeout(context.Background(), fullExitProbeTimeout(port))
 		exitInfo = cliProbeExitFn(ctx, port)
 		cancel()
+		exitInfo.Via = c.localProxyUsed(port)
 	}
 
 	if !exitInfo.Reachable {
@@ -3705,7 +3775,8 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 
 				var exitInfo core.ExitInfo
 				reused := false
-				if cached, ok := core.LoadFreshVerifiedExit(cfg, st.port, core.DefaultVerifiedExitMaxAge); ok {
+				local := detectedLocalProxy{Host: st.localHost, Port: st.localPort}
+				if cached, ok := c.loadFreshExit(cfg, st.port, local, core.DefaultVerifiedExitMaxAge); ok {
 					exitInfo = cached
 					reused = true
 				}

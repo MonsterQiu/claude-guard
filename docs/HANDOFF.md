@@ -24,6 +24,7 @@ Furci：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows 托盘
 | 多节点池按纯净度 / 延迟自动择优：并发探测评分、防风控粘性切换与同国备用节点配对（第 33 项） | v1.4.0，`internal/core/nodepool.go`、「网络」页与专属 IP 弹窗 |
 | 用户端自动更新：后台检查（启动 2 分钟后、每 6 小时）、自动下载验证安装、「重启并更新」、更新后通知；无公钥拒绝安装；没有本地代理时经专属 IP 下载；发版时自动内置更新源、签名并发布到 GitHub 公开仓库或 S3 / R2（第 35 项） | `internal/platform/autoupdate.go`、`internal/core/updater.go`、`cmd/sign-release`、`.github/workflows/build.yml`、`docs/UPDATES.md` |
 | v1.5.1 审查修复：切换线路即断开旧连接，只有 Claude 自己的网站连不上才换代理或节点；终端命令复用界面的网关，界面自动跟随配置（`followConfig`）；终端 / 编辑器会话登记（退出前提醒）；按 Cloudflare 机房代码判断时区；商业 IP 不再标成家庭住宅 | v1.5.2，`internal/core/relay.go`、`exit_timezone.go`、`purity.go`，`internal/platform/sessions.go`、`platform.go`，回归测试在两处的 `v152_*_test.go` |
+| v1.5.1 审查修复（二）：内核拦截按包装脚本背后的真正程序挂载（npm / pnpm / yarn / scoop / bun、编辑器扩展自带的 `claude.exe`，含链接解析后的路径），旧 npm 脚本版在自检里如实说明；Windows 直接向系统读命令行，冻结不再等 PowerShell；托盘里的 Claude 能重新打开；Ctrl+C 交给 Claude 处理；尊重任务管理器里关掉的自启；60 秒出口缓存记下经过的本地代理（`ExitInfo.Via`）；证书指纹只认服务器自己的证书 | v1.5.3，`internal/platform/claude_target.go`、`claude_target_windows.go`、`guard_windows.go`、`internal/core/fastcheck.go`、`relay.go`，回归测试 `v153_*_test.go`（Windows 的会真的挂载 WFP 规则，需管理员权限，CI 有） |
 
 ## 原候选待办（已在 v1.4.0 全部落地）
 

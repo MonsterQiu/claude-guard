@@ -143,4 +143,11 @@ func TestParseWindowsClaudeRunState(t *testing.T) {
 			t.Fatalf("expected Unprotected=true on Windows bare launch, got %+v", st)
 		}
 	})
+
+	t.Run("a command line that cannot be read says nothing", func(t *testing.T) {
+		st := parseWindowsClaudeRunState("1030\t500\t\r\n", 9999, nil, 17890, "http://127.0.0.1:17890")
+		if st.MainRunning || st.Unprotected {
+			t.Fatalf("a process without a command line was taken for an unprotected Claude: %+v", st)
+		}
+	})
 }

@@ -170,9 +170,10 @@ func ClearVerifiedExit() {
 
 // LoadFreshVerifiedExit returns (exit, true) only when verified_exit.json exists,
 // its age is within maxAge, ChannelMode + ProxyPort + UpstreamFingerprint match cfg,
+// in ChannelLocal it is the exit of via, the local proxy Claude would go through now,
 // the recorded exit is reachable and non-restricted, and a live loopback TCP dial to
 // 127.0.0.1:<port> succeeds within 40ms.
-func LoadFreshVerifiedExit(cfg Config, port int, maxAge time.Duration) (ExitInfo, bool) {
+func LoadFreshVerifiedExit(cfg Config, port int, via string, maxAge time.Duration) (ExitInfo, bool) {
 	if port <= 0 || port > 65535 || maxAge <= 0 {
 		return ExitInfo{}, false
 	}
@@ -196,6 +197,9 @@ func LoadFreshVerifiedExit(cfg Config, port int, maxAge time.Duration) (ExitInfo
 
 	mode := canonicalChannelMode(cfg.ChannelMode)
 	if rec.ChannelMode != mode || rec.ProxyPort != port {
+		return ExitInfo{}, false
+	}
+	if mode == ChannelLocal && (via == "" || rec.Exit.Via != via) {
 		return ExitInfo{}, false
 	}
 	if rec.UpstreamFingerprint == "" || rec.UpstreamFingerprint != ComputeUpstreamFingerprint(cfg) {
