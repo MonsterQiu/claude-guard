@@ -386,3 +386,41 @@ func tryTerminal(t *testing.T, rec *recorder, c *Controller, filters bool, brows
 		t.Error("Claude did not go through the gateway at all")
 	}
 }
+
+// trySignIn has claude open its sign-in page as it does for people who use Furci, with the app running
+// and without it: in the protected browser, which must not go past the gateway to Claude's sites either.
+func trySignIn(t *testing.T, rec *recorder, c *Controller, cancel func(*exec.Cmd) error) {
+	t.Helper()
+	browsers := c.adapter.(browserAdapter)
+	b := browsers.FindBrowser()
+	if b.Path == "" {
+		t.Fatal("there is no browser for this")
+	}
+	for _, app := range []bool{true, false} {
+		if !app {
+			c.Shutdown()
+		}
+		rec.take()
+		stop := watchMachine(t)
+		runClaude(t, nil, cancel, "auth", "login")
+		pid, cmdline := browsers.RunningBrowser(b.dataDir())
+		if _, link, _ := strings.Cut(cmdline, " https://"); pid == 0 || !strings.HasPrefix(link, "claude.com/cai/oauth/") {
+			t.Errorf("with the app: %v, the protected browser (process %d) shows %q", app, pid, queryRe.ReplaceAllString(cmdline, "$1?…"))
+		}
+		if hosts := rec.take(); hosts["claude.com:443"] == 0 {
+			t.Errorf("with the app: %v, the sign-in page did not come through the gateway, only %v", app, slices.Sorted(maps.Keys(hosts)))
+		}
+		direct := make(map[string]int)
+		for _, conn := range stop().conns {
+			if !browserRe.MatchString(conn.program) {
+				continue
+			}
+			direct[fmt.Sprintf("%s %s %s", conn.proto, conn.addr, conn.host)]++
+			if claudeSiteRe.MatchString(conn.host) {
+				t.Errorf("the protected browser went past the gateway: %s %s %s by %s", conn.proto, conn.addr, conn.host, conn.program)
+			}
+		}
+		t.Logf("with the app: %v, the browser went online directly to %v", app, direct)
+		c.removeBrowser()
+	}
+}

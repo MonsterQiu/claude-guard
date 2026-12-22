@@ -53,7 +53,7 @@ jobs:
             Invoke-RestMethod https://claude.ai/install.ps1 | Invoke-Expression
           }
       - name: Run it under Furci
-        run: go test -tags realclaude -run 'TestReal(Desktop|Terminal)' -v -timeout 25m ./internal/platform/
+        run: go test -tags realclaude -run 'TestReal(Desktop|Terminal|SignIn)' -v -timeout 25m ./internal/platform/
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -81,7 +81,7 @@ jobs:
           ditto -x -k "$RUNNER_TEMP/Claude.zip" /Applications
           curl -fsSL https://claude.ai/install.sh | bash
       - name: Run it under Furci
-        run: go test -tags realclaude -run 'TestReal(Desktop|Terminal)' -v -timeout 25m ./internal/platform/
+        run: go test -tags realclaude -run 'TestReal(Desktop|Terminal|SignIn)' -v -timeout 25m ./internal/platform/
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

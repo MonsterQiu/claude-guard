@@ -383,3 +383,10 @@ func TestRealTerminalDarwin(t *testing.T) {
 		return string(link)
 	}, func(cmd *exec.Cmd) error { return cmd.Process.Signal(os.Interrupt) })
 }
+
+func TestRealSignInDarwin(t *testing.T) {
+	realMachine(t)
+	rec := startRecorder(t)
+	c := startFurci(t, rec, buildFurci(t, "Furci"))
+	trySignIn(t, rec, c, func(cmd *exec.Cmd) error { return cmd.Process.Signal(os.Interrupt) })
+}
