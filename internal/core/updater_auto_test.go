@@ -241,8 +241,21 @@ func TestBundleSwapHelper_SwapsAndReopens(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(target, "Contents", "v")); string(got) != "new" {
 		t.Fatalf("bundle holds %q after the swap", got)
 	}
+	// macOS lets only the new version delete the old one, once they are notarized.
+	if got, _ := os.ReadFile(filepath.Join(work, "old", "Contents", "v")); string(got) != "old" {
+		t.Fatalf("the helper touched the old version: it holds %q", got)
+	}
+	running := filepath.Join(target, "Contents", "MacOS", "Furci")
+	inProgress := filepath.Join(dir, ".Furci.app.update-2")
+	if err := os.Mkdir(inProgress, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	CleanupStaleBundleSwaps(running, time.Now())
 	if _, err := os.Stat(work); !os.IsNotExist(err) {
-		t.Fatalf("work directory left behind: %v", err)
+		t.Fatalf("the replaced version is still there after the new one started: %v", err)
+	}
+	if _, err := os.Stat(inProgress); err != nil {
+		t.Fatalf("the work directory of an update being staged is gone: %v", err)
 	}
 }
 

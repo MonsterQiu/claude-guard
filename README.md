@@ -84,4 +84,5 @@ go run ./cmd/furci gen-update-key
 git tag -a v1.6.0 -F docs/releases/v1.6.0.md && git push origin v1.6.0   # 也可手动打 tag 发版
 # 本地构建时内置更新源：UPDATE_MANIFEST_URL=... UPDATE_PUBLIC_KEY=... ./scripts/package.sh
 # 完整步骤（发布位置、仓库变量与密钥、老版本过渡）见 docs/UPDATES.md
+# 让系统第一次打开时不再拦的正式签名：见 docs/SIGNING.md
 ```

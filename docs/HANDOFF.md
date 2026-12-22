@@ -38,6 +38,7 @@ Furci：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows 托盘
 ## 需要负责人做的
 
 - **启用自动更新**（一次性，步骤见 `docs/UPDATES.md`）：本机生成签名密钥（`go run ./cmd/furci gen-update-key`），私钥存为仓库密钥 `UPDATE_PRIVATE_KEY`、公钥存为仓库变量 `UPDATE_PUBLIC_KEY`；选择发布位置（GitHub 公开仓库 `UPDATE_GITHUB_REPO` + `UPDATE_GITHUB_TOKEN`，或 S3 / R2）。之后把版本号改动（`mygo.json`、`internal/core/types.go`，更新内容写在 `docs/releases/v<版本号>.md`）合并到 main，CI 通过后自动打 tag 并发布更新；也可手动推送 `v*` tag。v1.4.2 及更早的用户需要手动更新一次。
+- **给安装包签名**（可选，要注册苹果开发者账号、买 Windows 代码签名证书，步骤见 `docs/SIGNING.md`）：填好密钥后每次发版自动签名；没填时打包和以前完全一样。
 - **真机验证第 35 项**：macOS 与 Windows 上「重启并更新」后以新版本重新打开。
 
 ## 开发环境要点

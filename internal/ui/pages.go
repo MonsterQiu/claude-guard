@@ -834,7 +834,7 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 				if d.snap.LeakEnforcedByKernel {
 					badge(c, p, toneGood, "内核规则已生效 (WFP)")
 				} else {
-					badge(c, p, toneGood, "已启用")
+					badge(c, p, toneWarn, "未生效")
 				}
 			})
 		}

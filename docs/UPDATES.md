@@ -28,6 +28,8 @@ Furci 在后台检查、下载并安装新版本，重启后生效。本文说�
 
 如果应用所在目录不可写（macOS 的 `/Applications` 而用户不是管理员，或 Windows 的 `Program Files`），就没法自动替换。这时安装包会留在 `~/.furci/updates/` 里，并通知用户手动安装。建议把应用放在用户可写的目录。
 
+> 这里说的签名是 Furci 自己核对更新用的。让 macOS 和 Windows 第一次打开时不再拦的那种签名，见 [`SIGNING.md`](SIGNING.md)。
+
 ## 一次性准备（负责人）
 
 ### 1. 生成签名密钥
