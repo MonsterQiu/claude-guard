@@ -95,6 +95,15 @@ func playClaudeDesktop(dir string) int {
 	}
 }
 
+// skipHere skips a test that this machine cannot run. On CI that would go unnoticed, so it fails.
+func skipHere(t *testing.T, why string) {
+	t.Helper()
+	if os.Getenv("GITHUB_ACTIONS") == "true" {
+		t.Fatal("could not be tested: " + why)
+	}
+	t.Skip(why)
+}
+
 // copyTestProgram puts this program at path, for a test to run it under that name.
 func copyTestProgram(t *testing.T, path string) string {
 	t.Helper()
@@ -236,7 +245,7 @@ func TestV153Win_CtrlCIsUpToClaude(t *testing.T) {
 		t.Fatalf("Claude did not start: %q, %v", line, err)
 	}
 	if err := windows.GenerateConsoleCtrlEvent(windows.CTRL_BREAK_EVENT, uint32(shim.Process.Pid)); err != nil {
-		t.Skipf("there is no console to interrupt anything on: %v", err)
+		skipHere(t, "there is no console to interrupt anything on: "+err.Error())
 	}
 	_ = shim.Wait()
 	if code := shim.ProcessState.ExitCode(); code != 7 {
@@ -248,7 +257,7 @@ func TestV153Win_CtrlCIsUpToClaude(t *testing.T) {
 // instead of the program behind it that goes online. This mounts them for real.
 func TestV153Win_KernelFiltersCoverClaude(t *testing.T) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
-		t.Skip("the kernel filters need administrator rights")
+		skipHere(t, "the kernel filters need administrator rights")
 	}
 	dir := t.TempDir()
 	t.Setenv("USERPROFILE", dir)
@@ -308,7 +317,7 @@ func TestV153Win_KernelFiltersCoverClaude(t *testing.T) {
 		}
 	}
 	if outside == "" {
-		t.Skip("this machine has no address but the loopback one")
+		skipHere(t, "this machine has no address but the loopback one")
 	}
 	expect := func(name, program, addr string, want bool) {
 		t.Helper()
