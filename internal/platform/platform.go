@@ -89,6 +89,12 @@ type cliProtoExecutor interface {
 	ExecProtectedClaudeCLIWithProto(realClaude string, args []string, proxyPort int, proto core.ProxyProtocol, effectiveTZ string, localeAlign bool, keepAliveProcess bool) int
 }
 
+// localCheckTimeout is how long the watchdog waits for a port on this computer to answer. A closed one is
+// refused at once, so this only matters to a computer that is very busy, as while Claude starts: taking
+// it for a proxy client that is gone would stop Claude for a moment, and alarm the user. Windows, though,
+// goes on trying a closed port for two seconds.
+var localCheckTimeout = map[bool]time.Duration{true: 300 * time.Millisecond, false: 2 * time.Second}[runtime.GOOS == "windows"]
+
 // cliProbeExitFn is overridden in unit tests to verify CLI fast-cache hits and fallback probes offline.
 var cliProbeExitFn = core.ProbeExitViaProxy
 
@@ -806,7 +812,7 @@ func isEndpointTCPReachable(host string, port int, timeout time.Duration) bool {
 
 func (c *Controller) detectLocalProxy(cfg core.Config, forceRefresh bool) detectedLocalProxy {
 	if !cfg.AutoPort && cfg.CustomPort > 0 && !core.IsGuardRelayPort(cfg.CustomPort) {
-		open := core.IsLocalPortOpen(cfg.CustomPort, 300*time.Millisecond)
+		open := core.IsLocalPortOpen(cfg.CustomPort, localCheckTimeout)
 		return detectedLocalProxy{
 			Host:   "127.0.0.1",
 			Port:   cfg.CustomPort,
@@ -3873,10 +3879,10 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 				}
 			}
 		} else if cfg.ChannelMode == core.ChannelUpstream {
-			st.open = core.IsLocalPortOpen(st.port, 300*time.Millisecond)
+			st.open = core.IsLocalPortOpen(st.port, localCheckTimeout)
 		} else {
-			gwOpen := core.IsLocalPortOpen(st.port, 300*time.Millisecond)
-			localOpen := isEndpointTCPReachable(st.localHost, st.localPort, 300*time.Millisecond)
+			gwOpen := core.IsLocalPortOpen(st.port, localCheckTimeout)
+			localOpen := isEndpointTCPReachable(st.localHost, st.localPort, localCheckTimeout)
 			if !localOpen {
 				// Re-discover immediately in case the user switched local proxy apps/ports.
 				local := c.detectLocalProxy(cfg, true)
