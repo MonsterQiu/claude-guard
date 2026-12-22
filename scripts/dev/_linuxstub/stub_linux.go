@@ -9,6 +9,11 @@ package platform
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
 
 	"furci/internal/core"
 )
@@ -21,6 +26,25 @@ func LaunchIsolatedClaudeDesktop(appPath, userDataDir, proxyURL, effectiveTZ str
 	return nil
 }
 func execPassthrough(realClaude string, args []string) int { return 0 }
+
+func processStart(pid int) (time.Time, bool) {
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return time.Time{}, false
+	}
+	// After the name, which may hold spaces and is in parentheses: the state first, and the start
+	// time, in hundredths of a second since boot, as the 20th.
+	fields := strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+1:]))
+	boot, _ := os.ReadFile("/proc/stat")
+	_, after, _ := strings.Cut(string(boot), "\nbtime ")
+	line, _, _ := strings.Cut(after, "\n")
+	btime, err := strconv.ParseInt(line, 10, 64)
+	if len(fields) < 20 || fields[0] == "Z" || err != nil {
+		return time.Time{}, false
+	}
+	ticks, _ := strconv.ParseInt(fields[19], 10, 64)
+	return time.Unix(btime, 0).Add(time.Duration(ticks) * 10 * time.Millisecond), true
+}
 
 func (linuxStub) DetectSystemProxyPort() int              { return 0 }
 func (linuxStub) DetectSystemProxies() []OSProxyCandidate { return nil }

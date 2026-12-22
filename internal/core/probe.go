@@ -42,6 +42,9 @@ var (
 		"https://1.1.1.1/cdn-cgi/trace",
 	}
 	probeStaggerDelay = 1200 * time.Millisecond
+	// How much longer to wait for a lookup of the exit IP under way, once a trace told the
+	// country but the country has several timezones.
+	probeTimezoneGrace = 1500 * time.Millisecond
 
 	probeStateMu        sync.RWMutex
 	ipinfoCooldownUntil time.Time
@@ -457,9 +460,11 @@ type probeStep struct {
 }
 
 type probeStepResult struct {
-	info    ExitInfo
-	ok      bool
-	authErr bool
+	info      ExitInfo
+	ok        bool
+	authErr   bool
+	lookup    bool // from a service that looks up the exit IP, not a mere trace
+	guessedTZ bool // the timezone is only a guess, see GuessExitTimezone
 }
 
 func probeExit(ctx context.Context, port int, proto ProxyProtocol, details bool) ExitInfo {
@@ -504,9 +509,15 @@ func probeExitWithBudget(ctx context.Context, port int, proto ProxyProtocol, det
 	defer raceCancel()
 
 	resCh := make(chan probeStepResult, len(steps))
+	lookups := 0 // in flight
 	launch := func(step probeStep) {
+		if step.kind != "trace" {
+			lookups++
+		}
 		go func(st probeStep) {
-			resCh <- executeProbeStep(raceCtx, client, &proxyAuthErr, port, st, budget, start)
+			res := executeProbeStep(raceCtx, client, &proxyAuthErr, port, st, budget, start)
+			res.lookup = st.kind != "trace"
+			resCh <- res
 		}(step)
 	}
 
@@ -550,7 +561,14 @@ func probeExitWithBudget(ctx context.Context, port int, proto ProxyProtocol, det
 		}
 	}()
 
+	// traced is an answer whose timezone is a guess, held back for a lookup still under way.
+	var traced *ExitInfo
+	var graceC <-chan time.Time
+
 	for inFlight > 0 || nextIdx < len(steps) {
+		if traced != nil && lookups == 0 {
+			break
+		}
 		if inFlight == 0 && nextIdx < len(steps) {
 			launch(steps[nextIdx])
 			nextIdx++
@@ -562,6 +580,9 @@ func probeExitWithBudget(ctx context.Context, port int, proto ProxyProtocol, det
 		select {
 		case res := <-resCh:
 			inFlight--
+			if res.lookup {
+				lookups--
+			}
 			if res.authErr {
 				raceCancel()
 				return ExitInfo{
@@ -569,10 +590,26 @@ func probeExitWithBudget(ctx context.Context, port int, proto ProxyProtocol, det
 					Message:   "专属 IP 账号或密码认证失败 (407)",
 				}
 			}
-			if res.ok {
+			switch {
+			case !res.ok:
+			case traced == nil && res.guessedTZ && lookups > 0:
+				info := res.info
+				traced = &info
+				nextIdx, timerC = len(steps), nil
+				grace := time.NewTimer(probeTimezoneGrace)
+				defer grace.Stop()
+				graceC = grace.C
+			case traced == nil:
 				raceCancel()
 				return res.info
+			case res.lookup && strings.EqualFold(res.info.CountryCode, traced.CountryCode):
+				raceCancel()
+				res.info.LatencyMillis = traced.LatencyMillis
+				return res.info
 			}
+		case <-graceC:
+			raceCancel()
+			return *traced
 		case <-timerC:
 			if nextIdx < len(steps) {
 				launch(steps[nextIdx])
@@ -584,6 +621,9 @@ func probeExitWithBudget(ctx context.Context, port int, proto ProxyProtocol, det
 			}
 		case <-ctx.Done():
 			raceCancel()
+			if traced != nil {
+				return *traced
+			}
 			if proxyAuthErr.Load() {
 				return ExitInfo{
 					Reachable: false,
@@ -597,6 +637,10 @@ func probeExitWithBudget(ctx context.Context, port int, proto ProxyProtocol, det
 		}
 	}
 
+	if traced != nil {
+		raceCancel()
+		return *traced
+	}
 	if proxyAuthErr.Load() {
 		return ExitInfo{
 			Reachable: false,
@@ -759,15 +803,18 @@ func executeProbeStep(
 						cachedNodeLabel = meta.NodeLabel
 					}
 				}
+				guessed := false
 				if tz == "" {
-					tz = DefaultTimezoneForCountry(cc)
+					var sure bool
+					tz, sure = GuessExitTimezone(cc, traceValue(string(body), "colo"))
+					guessed = !sure
 				}
 				info := buildExitInfo(ip, cc, tz, org, time.Since(start))
 				if info.NodeType == "" && cachedNodeType != "" {
 					info.NodeType = cachedNodeType
 					info.NodeLabel = cachedNodeLabel
 				}
-				return probeStepResult{info: info, ok: true}
+				return probeStepResult{info: info, ok: true, guessedTZ: guessed && !info.Restricted}
 			}
 		}
 	}
@@ -779,6 +826,7 @@ func executeProbeStep(
 type DomainTraceResult struct {
 	RawIP         string `json:"rawIp,omitempty"`
 	Country       string `json:"country,omitempty"`
+	Colo          string `json:"colo,omitempty"` // the Cloudflare data center reached
 	Reachable     bool   `json:"reachable"`
 	StatusCode    int    `json:"statusCode,omitempty"`
 	BlockedByEdge bool   `json:"blockedByEdge,omitempty"`
@@ -841,6 +889,7 @@ func ProbeDomainExitTraceDetailed(ctx context.Context, port int, proto ProxyProt
 	}
 	res.RawIP = ip
 	res.Country = loc
+	res.Colo = traceValue(string(body), "colo")
 	res.Reachable = true
 	return res
 }
@@ -883,18 +932,16 @@ func buildExitInfo(ip, cc, tz, org string, elapsed time.Duration) ExitInfo {
 }
 
 func parseCdnCgiTrace(body string) (ip, loc string) {
-	for _, line := range strings.Split(body, "\n") {
-		line = strings.TrimSpace(line)
-		if idx := strings.IndexByte(line, '='); idx > 0 {
-			k := strings.TrimSpace(line[:idx])
-			v := strings.TrimSpace(line[idx+1:])
-			switch k {
-			case "ip":
-				ip = v
-			case "loc":
-				loc = strings.ToUpper(v)
-			}
+	return traceValue(body, "ip"), strings.ToUpper(traceValue(body, "loc"))
+}
+
+// traceValue returns the value of key in the key=value lines of a Cloudflare trace, or "".
+func traceValue(body, key string) string {
+	value := ""
+	for line := range strings.Lines(body) {
+		if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == key {
+			value = strings.TrimSpace(v)
 		}
 	}
-	return ip, loc
+	return value
 }

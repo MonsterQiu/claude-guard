@@ -365,6 +365,9 @@ func ApplyPurityToExit(exit *ExitInfo, purity PurityResult) {
 	case boolPtrTrue(purity.IsDatacenter) || purity.ASNType == "hosting":
 		exit.NodeType = "hosting"
 		exit.NodeLabel = "机房节点"
+	case isNoHome(purity.IsResidential, purity.CompanyType):
+		exit.NodeType = "isp"
+		exit.NodeLabel = noHomeNetwork(purity.CompanyType)
 	case exit.NodeType == "" && purity.ASNType == "isp":
 		exit.NodeType = "isp"
 		exit.NodeLabel = "ISP 住宅"
@@ -375,6 +378,32 @@ func ApplyPurityToExit(exit *ExitInfo, purity PurityResult) {
 	if strings.TrimSpace(exit.RawIP) != "" && strings.TrimSpace(exit.CountryCode) != "" {
 		storeCachedIPMeta(*exit, currentProbeTime())
 	}
+}
+
+// isNoHome reports whether the risk service says an IP is no home connection. That it is in no
+// data center either does not make it one: it may be a company's or a school's.
+func isNoHome(isResidential *bool, companyType string) bool {
+	if isResidential != nil {
+		return !*isResidential
+	}
+	switch strings.ToLower(strings.TrimSpace(companyType)) {
+	case "business", "banking", "education", "government":
+		return true
+	}
+	return false
+}
+
+// noHomeNetwork names the network of such an IP.
+func noHomeNetwork(companyType string) string {
+	switch strings.ToLower(strings.TrimSpace(companyType)) {
+	case "business", "banking":
+		return "企业网络"
+	case "education":
+		return "教育网络"
+	case "government":
+		return "政府网络"
+	}
+	return "ISP 网络"
 }
 
 // ComputePurityScore deterministically scores an exit node from primary exit metadata,
@@ -656,9 +685,10 @@ func scoreFromIPRisk(baseExit ExitInfo, risk ipriskPayload, whoCC string, jitter
 		grade    string
 		detail   string
 	)
+	home := asnType == "isp" && !isNoHome(risk.IsResidential, risk.CompanyType)
 
 	switch {
-	case asnType == "isp" && !broadcast && !isMainlandTimezoneName(baseExit.Timezone):
+	case home && !broadcast && !isMainlandTimezoneName(baseExit.Timezone):
 		isNative = true
 		grade = PurityGradeNative
 		if len(riskFlags) == 0 {
@@ -666,7 +696,7 @@ func scoreFromIPRisk(baseExit ExitInfo, risk ipriskPayload, whoCC string, jitter
 		} else {
 			detail = fmt.Sprintf("家庭住宅 IP · 检测到风险标记：%s", strings.Join(riskFlags, "、"))
 		}
-	case asnType == "isp" && (broadcast || isMainlandTimezoneName(baseExit.Timezone)):
+	case home:
 		isNative = false
 		grade = PurityGradeBroadcast
 		prefix := "广播住宅 IP"
@@ -689,10 +719,14 @@ func scoreFromIPRisk(baseExit ExitInfo, risk ipriskPayload, whoCC string, jitter
 	default:
 		isNative = false
 		grade = PurityGradeStandard
+		prefix := noHomeNetwork(risk.CompanyType) + " IP，非家庭住宅"
+		if cc1 != "" && cc2 != "" && cc1 != cc2 {
+			prefix += fmt.Sprintf(" (%s vs %s)", cc1, cc2)
+		}
 		if len(riskFlags) == 0 {
-			detail = "常规网络 IP · 无 VPN/代理/滥用记录"
+			detail = prefix + " · 无 VPN/代理/滥用记录"
 		} else {
-			detail = fmt.Sprintf("检测到风险标记：%s", strings.Join(riskFlags, "、"))
+			detail = fmt.Sprintf("%s · 检测到风险标记：%s", prefix, strings.Join(riskFlags, "、"))
 		}
 	}
 

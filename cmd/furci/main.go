@@ -342,7 +342,7 @@ func runCLI(selfExe, sub string, args []string) int {
 		return signReleaseCLI(relVersion, distDir, baseURL, relNotes, privKey, updatePubKey, outFile, jsonMode)
 	}
 
-	ctrl := platform.NewController(selfExe, nil)
+	ctrl := platform.NewCLIController(selfExe)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -1066,6 +1066,8 @@ func renderPreviewFiles(outDir string) int {
 		{"overview_update", uiapp.Preview{Snap: snapUpdateAvail, Page: "overview", Events: events}},
 		{"overview_update_ready", uiapp.Preview{Snap: snapUpdateReady, Page: "overview", Events: events}},
 		{"overview_update_ready_dark", uiapp.Preview{Snap: snapUpdateReady, Page: "overview", Events: events, Dark: true}},
+		{"quit_confirm", uiapp.Preview{Snap: snapOn, Page: "overview", Events: events, ConfirmQuitWithClaude: true, CutOff: "Claude 桌面端、终端里的 2 个 Claude、编辑器里的 1 个 Claude"}},
+		{"update_confirm_dark", uiapp.Preview{Snap: snapUpdateReady, Page: "overview", Events: events, ConfirmRestartUpdate: true, CutOff: "终端里的 1 个 Claude", Dark: true}},
 		{"network", uiapp.Preview{Snap: snapLocal, Page: "network", Events: events}},
 		{"network_upstream", uiapp.Preview{Snap: snapOn, Page: "network", Feedback: "择优完成：主用 美西原生独享 · 预置加密节点（US · 原生住宅 · 96分 · 118ms） · 同国备用 美西备选 · 预置加密节点", Tone: 1, Events: events}},
 		{"network_modal", uiapp.Preview{Snap: snapOn, Page: "network", OpenUpstreamModal: true, BundledUpstream: true, AdvancedOpen: true, Events: events, UpstreamTest: &testOK}},

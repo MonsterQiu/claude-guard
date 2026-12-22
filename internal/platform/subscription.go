@@ -19,6 +19,9 @@ const (
 	upkeepEvery                  = time.Hour
 )
 
+// followEvery is how often the app looks whether a command in a terminal changed the config.
+const followEvery = 2 * time.Second
+
 // withActivationPayload returns cfg switched to the node of an activation
 // payload. A refresh of the remote subscription that keeps the same node
 // keeps what the user set on it (its dial mode, its label); a new node comes
@@ -234,10 +237,14 @@ func (c *Controller) startUpkeep() {
 		var st upkeep
 		timer := time.NewTimer(upkeepFirstRun)
 		defer timer.Stop()
+		follow := time.NewTicker(followEvery)
+		defer follow.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-follow.C:
+				c.followConfig(ctx)
 			case <-timer.C:
 				c.upkeepOnce(ctx, &st, time.Now())
 				timer.Reset(upkeepEvery)

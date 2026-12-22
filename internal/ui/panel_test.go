@@ -676,16 +676,16 @@ func TestConfirmQuitWithClaudeAndOnboardingLocalProxy(t *testing.T) {
 	// Quit confirmation only triggers when Enabled && ClaudeAppRunning.
 	s := sampleSnapshot()
 	s.Enabled, s.ClaudeAppRunning = true, true
-	if !(&DesktopUI{snap: s}).shouldConfirmQuit() {
-		t.Fatal("expected shouldConfirmQuit=true when Enabled && ClaudeAppRunning")
+	if !(&DesktopUI{snap: s}).ShouldConfirmQuit() {
+		t.Fatal("expected ShouldConfirmQuit=true when Enabled && ClaudeAppRunning")
 	}
 	s.ClaudeAppRunning = false
-	if (&DesktopUI{snap: s}).shouldConfirmQuit() {
-		t.Fatal("expected shouldConfirmQuit=false when ClaudeAppRunning=false")
+	if (&DesktopUI{snap: s}).ShouldConfirmQuit() {
+		t.Fatal("expected ShouldConfirmQuit=false when ClaudeAppRunning=false")
 	}
 	s.Enabled, s.ClaudeAppRunning = false, true
-	if (&DesktopUI{snap: s}).shouldConfirmQuit() {
-		t.Fatal("expected shouldConfirmQuit=false when Enabled=false")
+	if (&DesktopUI{snap: s}).ShouldConfirmQuit() {
+		t.Fatal("expected ShouldConfirmQuit=false when Enabled=false")
 	}
 
 	// Render quit confirmation dialog in light & dark and min bounds.
@@ -796,8 +796,9 @@ func TestSOCKS5SRoundTripAndDialModePreservation(t *testing.T) {
 		t.Fatalf("explicit upDialDirty override did not apply: got %q, want %q", uOverride.DialMode, core.DialChain)
 	}
 
-	// 4. Pool nodes must NOT have DialMode silently overwritten when upDialDirty==false.
-	dPool := &DesktopUI{upDialSeg: 2, upDialDirty: false} // stale DialDirect, not dirty
+	// 4. A plain pool line has no DialMode of its own and gets the one the editor shows, while an
+	// activation code in the pool must NOT have its DialMode silently overwritten.
+	dPool := &DesktopUI{upDialSeg: 2, upDialDirty: false} // shows DialDirect, not touched by the user
 	pool, err := dPool.parsePoolDraft("node1.isp.example:10002:u:p\n" + tok)
 	if err != nil {
 		t.Fatalf("parsePoolDraft failed: %v", err)
@@ -805,8 +806,8 @@ func TestSOCKS5SRoundTripAndDialModePreservation(t *testing.T) {
 	if len(pool) != 2 {
 		t.Fatalf("expected 2 pool entries, got %d", len(pool))
 	}
-	if pool[0].DialMode != core.DialAuto {
-		t.Fatalf("plain pool node DialMode silently overwritten: got %q, want %q", pool[0].DialMode, core.DialAuto)
+	if pool[0].DialMode != core.DialDirect {
+		t.Fatalf("plain pool node saved with DialMode %q, but the editor shows %q", pool[0].DialMode, core.DialDirect)
 	}
 	if pool[1].DialMode != core.DialDirect {
 		t.Fatalf("bundled pool node DialMode silently overwritten: got %q, want %q", pool[1].DialMode, core.DialDirect)
@@ -823,6 +824,51 @@ func TestSOCKS5SRoundTripAndDialModePreservation(t *testing.T) {
 	}
 	if pool2[1].DialMode != core.DialDirect {
 		t.Fatalf("bundled pool node must preserve its sealed DialMode, got %q", pool2[1].DialMode)
+	}
+}
+
+// The editor's dial mode is for every plain node in it, not only the primary one.
+func TestEditorDialModeAppliesToBackupAndPool(t *testing.T) {
+	const line = "node2.isp.example:10003:u:p"
+	plain, err := core.ParseProxyLine(line)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{core.DialAuto, core.DialChain, core.DialDirect} {
+		d := &DesktopUI{}
+		d.loadUpstreamDraft(core.Config{Upstream: core.UpstreamConfig{Host: "node1.isp.example", Port: 10002, DialMode: mode}})
+		if got := d.dialModeFor(plain); got != mode {
+			t.Errorf("the editor shows %q, a plain backup node is saved with %q", mode, got)
+		}
+		pool, err := d.parsePoolDraft(line + "\nnode3.isp.example:10004")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, u := range pool {
+			if u.DialMode != mode {
+				t.Errorf("the editor shows %q, pool node %s is saved with %q", mode, u.Host, u.DialMode)
+			}
+		}
+		sealed := core.UpstreamConfig{Host: "node4.isp.example", Port: 10005, DialMode: core.DialDirect, Bundled: true}
+		if got := d.dialModeFor(sealed); got != core.DialDirect {
+			t.Errorf("the editor shows %q and turned the mode of an activation code from %q into %q", mode, core.DialDirect, got)
+		}
+	}
+
+	saved := []core.UpstreamConfig{
+		{Host: "a.example", Port: 1, DialMode: core.DialAuto},
+		{Host: "b.example", Port: 2, DialMode: core.DialDirect, Bundled: true},
+		{Host: "c.example", Port: 3, DialMode: core.DialChain},
+	}
+	got, changed := withDialMode(saved, core.DialChain)
+	if !changed || got[0].DialMode != core.DialChain || got[1].DialMode != core.DialDirect || got[2].DialMode != core.DialChain {
+		t.Errorf("withDialMode = %+v, changed %v", got, changed)
+	}
+	if saved[0].DialMode != core.DialAuto {
+		t.Error("withDialMode changed the nodes it was given")
+	}
+	if _, changed := withDialMode(got, core.DialChain); changed {
+		t.Error("withDialMode reports a change where there is none")
 	}
 }
 

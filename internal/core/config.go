@@ -93,14 +93,30 @@ func normalizeConfig(cfg *Config) {
 }
 
 func LoadConfig() Config {
-	cfg := DefaultConfig()
-	data, err := os.ReadFile(ConfigPath())
-	if err != nil {
-		return cfg
-	}
-	_ = json.Unmarshal(data, &cfg)
-	normalizeConfig(&cfg)
+	cfg, _ := readConfig()
 	return cfg
+}
+
+// readConfig returns the persisted config, or the default one and an error if it cannot be read.
+// On Windows that happens for a moment while another process replaces or scans the file, so it
+// tries again: taken for the user's own, the default config would turn protection off and, once
+// saved, lose their nodes.
+func readConfig() (Config, error) {
+	data, err := os.ReadFile(ConfigPath())
+	for range 5 {
+		if err == nil || os.IsNotExist(err) {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+		data, err = os.ReadFile(ConfigPath())
+	}
+	cfg := DefaultConfig()
+	if err != nil {
+		return cfg, err
+	}
+	err = json.Unmarshal(data, &cfg)
+	normalizeConfig(&cfg)
+	return cfg, err
 }
 
 func SaveConfig(cfg Config) error {
@@ -139,18 +155,29 @@ type ConfigCache struct {
 }
 
 func (c *ConfigCache) Get() Config {
+	cfg, _ := c.Read()
+	return cfg
+}
+
+// Read is Get with an error if the config cannot be read right now. It then returns the last one
+// that could, or the default one if there is none any more.
+func (c *ConfigCache) Read() (Config, error) {
 	st, err := os.Stat(ConfigPath())
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err != nil {
+	if err == nil && c.valid && st.ModTime().Equal(c.mod) && st.Size() == c.size {
+		return c.cfg, nil
+	}
+	cfg, readErr := readConfig()
+	switch {
+	case readErr == nil && err == nil:
+		c.cfg, c.mod, c.size, c.valid = cfg, st.ModTime(), st.Size(), true
+	case os.IsNotExist(readErr):
 		c.valid = false
-		return LoadConfig()
+	case readErr != nil && c.valid:
+		return c.cfg, readErr
 	}
-	if c.valid && st.ModTime().Equal(c.mod) && st.Size() == c.size {
-		return c.cfg
-	}
-	c.cfg, c.mod, c.size, c.valid = LoadConfig(), st.ModTime(), st.Size(), true
-	return c.cfg
+	return cfg, readErr
 }
 
 // RelayState tracks the active loopback relay port hosted by the resident tray app so CLI shims can reuse it.
