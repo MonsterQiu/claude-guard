@@ -19,14 +19,13 @@ import (
 // browserTestAdapter has a browser that is started, handed pages and quit without there being one.
 type browserTestAdapter struct {
 	gatewayTestAdapter
-	browser   Browser
-	pid       int
-	cmdline   string
-	wontQuit  bool // for longer than it is waited for
-	starts    [][]string
-	quits     int
-	forced    int
-	stillborn bool // it does not come up
+	browser  Browser
+	pid      int
+	cmdline  string
+	wontQuit bool // for longer than it is waited for
+	starts   [][]string
+	quits    int
+	forced   int
 }
 
 func (a *browserTestAdapter) FindBrowser() Browser { return a.browser }
@@ -40,7 +39,7 @@ func (a *browserTestAdapter) RunningBrowser(dataDir string) (int, string) {
 
 func (a *browserTestAdapter) StartBrowser(_ Browser, args []string, tz string) error {
 	a.starts = append(a.starts, append(slices.Clone(args), "TZ="+tz))
-	if a.pid == 0 && !a.stillborn {
+	if a.pid == 0 {
 		a.pid, a.cmdline = 4711, "chrome "+strings.Join(args, " ")
 	}
 	return nil

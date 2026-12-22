@@ -8,6 +8,9 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
+// usedBefore has something to do on macOS only.
+func usedBefore(*testing.T, Browser) {}
+
 func TestProxyByPolicy(t *testing.T) {
 	k := knownBrowser{exeKey: `FurciTest\Browser`}
 	if proxyByPolicy(k) {
