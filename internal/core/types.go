@@ -8,7 +8,7 @@ import (
 // Version is the dev-build fallback; release builds inject the version via
 // -ldflags "-X furci/internal/core.Version=…" (scripts/package.sh),
 // taken from the git tag or mygo.json.
-var Version = "1.5.3"
+var Version = "1.6.0"
 
 const (
 	TimezoneAuto   = "auto"
