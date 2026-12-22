@@ -63,7 +63,7 @@ jobs:
 
   macos:
     name: macOS
-    runs-on: macos-latest
+    runs-on: macos-15-intel # as in ci.yml
     timeout-minutes: 30
     env:
       REAL_CLAUDE_OUT: ${{ github.workspace }}/out
