@@ -2,6 +2,7 @@ package platform
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -199,6 +200,10 @@ func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []s
 	return st
 }
 
+// squirrelHookRe finds the flag that Claude's updater starts a version of it with to have that set
+// itself up or tidy up, and end. Meanwhile the Claude in use goes on.
+var squirrelHookRe = regexp.MustCompile(`--squirrel-(install|updated|obsolete|uninstall)\b`)
+
 // parseWindowsClaudeRunState parses tab-separated `ProcessId\tParentProcessId\tCommandLine`
 // lines from PowerShell Win32_Process for Anthropic Claude.exe instances.
 // When verifiedPIDs is non-nil, only PIDs present in that set are considered.
@@ -252,7 +257,7 @@ func parseWindowsClaudeRunState(cimOutput string, selfPID int, verifiedPIDs map[
 
 	for _, p := range procs {
 		lower := strings.ToLower(p.cmd)
-		if strings.Contains(lower, "--type=") || strings.Contains(lower, "crashpad") {
+		if strings.Contains(lower, "--type=") || strings.Contains(lower, "crashpad") || squirrelHookRe.MatchString(lower) {
 			continue
 		}
 		if strings.Contains(lower, "--user-data-dir=") {
