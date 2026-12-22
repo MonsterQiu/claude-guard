@@ -25,6 +25,7 @@ Furci：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows 托盘
 | 用户端自动更新：后台检查（启动 2 分钟后、每 6 小时）、自动下载验证安装、「重启并更新」、更新后通知；无公钥拒绝安装；没有本地代理时经专属 IP 下载；发版时自动内置更新源、签名并发布到 GitHub 公开仓库或 S3 / R2（第 35 项） | `internal/platform/autoupdate.go`、`internal/core/updater.go`、`cmd/sign-release`、`.github/workflows/build.yml`、`docs/UPDATES.md` |
 | v1.5.1 审查修复：切换线路即断开旧连接，只有 Claude 自己的网站连不上才换代理或节点；终端命令复用界面的网关，界面自动跟随配置（`followConfig`）；终端 / 编辑器会话登记（退出前提醒）；按 Cloudflare 机房代码判断时区；商业 IP 不再标成家庭住宅 | v1.5.2，`internal/core/relay.go`、`exit_timezone.go`、`purity.go`，`internal/platform/sessions.go`、`platform.go`，回归测试在两处的 `v152_*_test.go` |
 | v1.5.1 审查修复（二）：内核拦截按包装脚本背后的真正程序挂载（npm / pnpm / yarn / scoop / bun、编辑器扩展自带的 `claude.exe`，含链接解析后的路径），旧 npm 脚本版在自检里如实说明；Windows 直接向系统读命令行，冻结不再等 PowerShell；托盘里的 Claude 能重新打开；Ctrl+C 交给 Claude 处理；尊重任务管理器里关掉的自启；60 秒出口缓存记下经过的本地代理（`ExitInfo.Via`）；证书指纹只认服务器自己的证书 | v1.5.3，`internal/platform/claude_target.go`、`claude_target_windows.go`、`guard_windows.go`、`internal/core/fastcheck.go`、`relay.go`，回归测试 `v153_*_test.go`（Windows 的会真的挂载 WFP 规则，需管理员权限，CI 有） |
+| 每次新连接前先核对出口（`ExitJudge`，按 claude.ai / claude.com / anthropic.com 分别判断）、出口 IP 变化提醒；受保护的浏览器「登录 / 网页版」；托盘启动分身；事件日志筛选、导出并合并后台守护记录；给用户看的使用说明 `docs/GUIDE.md`（截图用 `scripts/dev/linux.sh guide` 重新生成） | v1.6.0，`internal/core/exit_guard.go`、`internal/platform/exit_watch.go`、`browser*.go`、`internal/ui/eventlog.go`；真浏览器测试 `browser_real_test.go` 只在 CI 的 macOS 和 Windows 上跑 |
 
 ## 原候选待办（已在 v1.4.0 全部落地）
 
@@ -37,6 +38,7 @@ Furci：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows 托盘
 ## 需要负责人做的
 
 - **启用自动更新**（一次性，步骤见 `docs/UPDATES.md`）：本机生成签名密钥（`go run ./cmd/furci gen-update-key`），私钥存为仓库密钥 `UPDATE_PRIVATE_KEY`、公钥存为仓库变量 `UPDATE_PUBLIC_KEY`；选择发布位置（GitHub 公开仓库 `UPDATE_GITHUB_REPO` + `UPDATE_GITHUB_TOKEN`，或 S3 / R2）。之后把版本号改动（`mygo.json`、`internal/core/types.go`，更新内容写在 `docs/releases/v<版本号>.md`）合并到 main，CI 通过后自动打 tag 并发布更新；也可手动推送 `v*` tag。v1.4.2 及更早的用户需要手动更新一次。
+- **给安装包签名**（可选，要注册苹果开发者账号、买 Windows 代码签名证书，步骤见 `docs/SIGNING.md`）：填好密钥后每次发版自动签名；没填时打包和以前完全一样。
 - **真机验证第 35 项**：macOS 与 Windows 上「重启并更新」后以新版本重新打开。
 
 ## 开发环境要点
@@ -45,7 +47,8 @@ Furci：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows 托盘
 - 应用不支持 Linux，但 `scripts/dev/linux.sh` 会临时替换一个平台层桩：
   - `scripts/dev/linux.sh check`：对着桩做类型检查（CI 也会跑；给平台层 `Adapter` 加方法时，要同步改 `scripts/dev/_linuxstub/stub_linux.go`）；
   - `scripts/dev/linux.sh test`：跑 core / platform / UI 测试；
-  - `scripts/dev/linux.sh preview`：把各页面渲染成 PNG 到 `dist/preview/`，改界面后用它截图核对。
+  - `scripts/dev/linux.sh preview`：把各页面渲染成 PNG 到 `dist/preview/`，改界面后用它截图核对；
+  - `scripts/dev/linux.sh guide`：重新生成使用说明里的截图（`docs/images/`，需要 ImageMagick）。改了概览或诊断页的样子要跑一次。
 - 发布前检查（与 CI 相同）：`gofmt -l cmd internal` 为空；`darwin/arm64`、`darwin/amd64`、`windows/amd64` 下 `go vet ./...` 与 `go build ./cmd/furci`；`go test -race ./internal/core/...`。
 - 平台相关行为（Seatbelt、WFP、急停冻结、系统通知）只能在真机验证，`docs/OPTIMIZATION.md` 每项都写了测试方法。
 

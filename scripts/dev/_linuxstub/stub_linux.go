@@ -26,6 +26,7 @@ func LaunchIsolatedClaudeDesktop(appPath, userDataDir, proxyURL, effectiveTZ str
 	return nil
 }
 func execPassthrough(realClaude string, args []string) int { return 0 }
+func openAsUsual(link string) int                          { return 0 }
 
 func processStart(pid int) (time.Time, bool) {
 	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))

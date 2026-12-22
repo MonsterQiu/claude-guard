@@ -1470,53 +1470,53 @@ func (w *windowsAdapter) RestartClaudeDesktopSafe(appPath string, proxyPort int,
 }
 
 var (
-	focusEnumMu   sync.Mutex
-	focusEnumOnce sync.Once
-	focusEnumCB   uintptr
-	focusPIDSet   map[uint32]bool
-	focusFoundHW  uintptr
+	enumWindowsMu    sync.Mutex
+	enumWindowsOnce  sync.Once
+	enumWindowsCB    uintptr
+	enumWindowsPIDs  map[uint32]bool
+	enumWindowsFound []uintptr
 )
 
-// focusWindowsForPIDs brings the window of one of the processes to the front, and reports whether
-// that worked. Closed to the tray, Claude has none that shows.
-func focusWindowsForPIDs(pids []int) bool {
-	if len(pids) == 0 {
-		return false
-	}
-	focusEnumOnce.Do(func() {
-		focusEnumCB = windows.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+// windowsOfPIDs returns the windows of the processes that show, from front to back.
+func windowsOfPIDs(pids []int) []uintptr {
+	enumWindowsOnce.Do(func() {
+		enumWindowsCB = windows.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
 			var pid uint32
 			procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-			if !focusPIDSet[pid] {
+			if !enumWindowsPIDs[pid] {
 				return 1
 			}
 			vis, _, _ := procIsWindowVisible.Call(hwnd)
 			titled, _, _ := procGetWindowTextLength.Call(hwnd)
-			if vis == 0 || titled == 0 {
-				return 1
+			if vis != 0 && titled != 0 {
+				enumWindowsFound = append(enumWindowsFound, hwnd)
 			}
-			focusFoundHW = hwnd
-			return 0
+			return 1
 		})
 	})
 
-	pidSet := make(map[uint32]bool, len(pids))
+	enumWindowsMu.Lock()
+	defer enumWindowsMu.Unlock()
+	enumWindowsPIDs, enumWindowsFound = make(map[uint32]bool, len(pids)), nil
 	for _, p := range pids {
 		if p > 1 {
-			pidSet[uint32(p)] = true
+			enumWindowsPIDs[uint32(p)] = true
 		}
 	}
-	focusEnumMu.Lock()
-	focusPIDSet = pidSet
-	focusFoundHW = 0
-	procEnumWindows.Call(focusEnumCB, 0)
-	hwnd := focusFoundHW
-	focusPIDSet = nil
-	focusEnumMu.Unlock()
+	if len(enumWindowsPIDs) > 0 {
+		procEnumWindows.Call(enumWindowsCB, 0)
+	}
+	return enumWindowsFound
+}
 
-	if hwnd == 0 {
+// focusWindowsForPIDs brings the window of one of the processes to the front, and reports whether
+// that worked. Closed to the tray, Claude has none that shows.
+func focusWindowsForPIDs(pids []int) bool {
+	found := windowsOfPIDs(pids)
+	if len(found) == 0 {
 		return false
 	}
+	hwnd := found[0]
 	const swRestore = 9
 	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
 		procShowWindow.Call(hwnd, swRestore)

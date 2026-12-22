@@ -270,7 +270,7 @@ func (d *DesktopUI) routeCheckVerdict(res *core.SelfTestResult) (string, tone) {
 func (d *DesktopUI) recentActivity(c *ui.Context, p palette) {
 	section(c, p, "最近活动", func() {
 		if len(d.events) > 0 && linkButton(c, p, "全部") {
-			d.page = pageDiag
+			d.page, d.eventKind = pageDiag, kindAll
 		}
 	}, func() {
 		recent := d.events
@@ -474,7 +474,7 @@ func eventRow(c *ui.Context, p palette, e logEvent) {
 	ui.Row(c).MinHeight(42).Padding(8, rowPadX).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.Box(c).Size(7, 7).Radius(4).Background(base).Shrink(0)
 		ui.Text(c, e.text).FontSize(13).TextColor(p.label).SingleLine().Grow(1).Shrink(1).Tooltip(e.text)
-		tabular(c, e.at, textSmall, p.tertiary).Shrink(0)
+		tabular(c, e.clock(), textSmall, p.tertiary).Shrink(0)
 	})
 }
 
@@ -542,7 +542,7 @@ func (d *DesktopUI) networkPage(c *ui.Context, p palette) {
 	})
 
 	section(c, p, "出口", nil, func() {
-		row(c, p, "出口 IP", func() {
+		exitIP := func() {
 			switch {
 			case !d.snap.ExitReachable:
 				valueText(c, p, "未探测", false, p.tertiary)
@@ -558,7 +558,12 @@ func (d *DesktopUI) networkPage(c *ui.Context, p palette) {
 					badge(c, p, nt, d.snap.ExitNodeLabel)
 				}
 			}
-		})
+		}
+		if n := d.snap.ExitIPCount; n > 1 && d.snap.ChannelMode != core.ChannelUpstream {
+			descRow(c, p, "出口 IP", fmt.Sprintf("24 小时内用过 %d 个，建议在代理软件里固定一个节点", n), exitIP)
+		} else {
+			row(c, p, "出口 IP", exitIP)
+		}
 		rowSeparator(c, p)
 		latency := "—"
 		if d.snap.ExitReachable && d.snap.ExitLatencyMs > 0 {
@@ -829,7 +834,7 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 				if d.snap.LeakEnforcedByKernel {
 					badge(c, p, toneGood, "内核规则已生效 (WFP)")
 				} else {
-					badge(c, p, toneGood, "已启用")
+					badge(c, p, toneWarn, "未生效")
 				}
 			})
 		}
@@ -914,6 +919,21 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 			}
 		})
 	})
+
+	section(c, p, "登录与网页版", nil, func() {
+		if d.snap.BrowserName == "" {
+			descRow(c, p, "受保护的浏览器", "需要 Chrome 或 Edge，Safari 和火狐不支持", func() {
+				badge(c, p, toneNeutral, "未安装")
+			})
+			return
+		}
+		desc := "用单独的 " + d.snap.BrowserName + " 窗口登录 Claude 或使用网页版，和 Claude 走同一个出口"
+		descRow(c, p, "受保护的浏览器", desc, func() {
+			if button(c, p, buttonPlain, GlobeSVG, "打开", d.busy).Tooltip(browserTip).Clicked() {
+				d.triggerOpenBrowser()
+			}
+		})
+	})
 }
 
 // ── 诊断 Diagnostics ─────────────────────────────────────────────────────────
@@ -931,8 +951,12 @@ func (d *DesktopUI) checkItems() []checkItem {
 		return nil
 	}
 	var items []checkItem
+	of := "" // on macOS, the kernel's block covers just this
+	if d.snap.Platform == "darwin" {
+		of = "（终端）"
+	}
 
-	v4 := checkItem{name: "IPv4 直连阻断", detail: res.DirectDetail}
+	v4 := checkItem{name: "IPv4 直连阻断" + of, detail: res.DirectDetail}
 	switch {
 	case !res.DirectVerified:
 		v4.result, v4.tone = "未验证", toneWarn
@@ -949,7 +973,7 @@ func (d *DesktopUI) checkItems() []checkItem {
 	items = append(items, v4)
 
 	if res.IPv6Detail != "" {
-		v6 := checkItem{name: "IPv6 直连阻断", detail: res.IPv6Detail}
+		v6 := checkItem{name: "IPv6 直连阻断" + of, detail: res.IPv6Detail}
 		switch {
 		case !res.IPv6Verified:
 			v6.result, v6.tone = "未验证", toneWarn
@@ -964,6 +988,14 @@ func (d *DesktopUI) checkItems() []checkItem {
 			v6.result, v6.tone = "失败", toneBad
 		}
 		items = append(items, v6)
+	}
+
+	if res.DesktopDetail != "" {
+		app := checkItem{name: "Claude 桌面端", detail: res.DesktopDetail, result: "更新时会直连", tone: toneWarn}
+		if res.DesktopCovered {
+			app.result, app.tone = "更新也走代理", toneGood
+		}
+		items = append(items, app)
 	}
 
 	exit := checkItem{name: "代理出口", detail: res.ProxyDetail, result: "异常", tone: toneWarn}
@@ -1040,22 +1072,35 @@ func (d *DesktopUI) diagnosticsPage(c *ui.Context, p palette) {
 		})
 	}
 
+	events := d.allEvents()
 	section(c, p, "事件日志", func() {
-		if len(d.events) > 0 {
+		if len(events) > 0 {
+			if button(c, p, buttonGhost, nil, "导出全部", d.busy).
+				Tooltip("把全部事件存成文本文件，不只是下面显示的；不含完整 IP、节点地址、账号和密码").Clicked() {
+				d.triggerExportEvents(events)
+			}
 			if button(c, p, buttonGhost, nil, "清空", d.busy).Clicked() {
 				d.clearAllLogs()
 			}
 		}
 	}, func() {
-		if len(d.events) == 0 {
+		if len(events) == 0 {
 			emptyState(c, p, "暂无事件")
 			return
 		}
-		for i := len(d.events) - 1; i >= 0; i-- {
-			if i < len(d.events)-1 {
+		row(c, p, "显示", func() {
+			segmented(c, p, &d.eventKind, "显示哪类事件", eventKinds...)
+		})
+		rowSeparator(c, p)
+		shown := ofKind(events, d.eventKind)
+		if len(shown) == 0 {
+			emptyState(c, p, "没有「"+eventKinds[d.eventKind]+"」事件")
+		}
+		for i, e := range shown {
+			if i > 0 {
 				rowSeparator(c, p)
 			}
-			eventRow(c, p, d.events[i])
+			eventRow(c, p, e)
 		}
 	})
 }
@@ -1176,6 +1221,8 @@ func (d *DesktopUI) updateSummary() string {
 	}
 }
 
+const guideURL = "https://github.com/MonsterQiu/claude-guard/blob/main/docs/GUIDE.md"
+
 func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 	section(c, p, "软件更新", nil, func() {
 		descRow(c, p, "当前版本 v"+core.Version, d.updateSummary(), func() {
@@ -1208,6 +1255,14 @@ func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 	})
 
 	section(c, p, "关于", nil, func() {
+		descRow(c, p, "使用说明", "设置、登录和常见问题，带截图", func() {
+			if button(c, p, buttonPlain, nil, "打开", false).Clicked() {
+				if err := mygo.Shell.OpenExternal(guideURL); err != nil {
+					d.report(toneBad, "打不开浏览器，请自己访问 "+guideURL)
+				}
+			}
+		})
+		rowSeparator(c, p)
 		kvRow(c, p, "平台", runtime.GOOS+" / "+runtime.GOARCH, false)
 		rowSeparator(c, p)
 		kvRow(c, p, "配置目录", core.HomeDir(), true)

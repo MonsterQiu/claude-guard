@@ -46,6 +46,8 @@ const (
 	darwinScutilPollBackoff = 3 * time.Second
 )
 
+var _ desktopGapAdapter = (*darwinAdapter)(nil)
+
 type darwinAdapter struct {
 	// The verdict of IsClaudeDesktopUnprotected for the main Claude
 	// processes it last saw: their command lines cannot change, so ps runs
@@ -75,7 +77,7 @@ func newPlatformAdapter() Adapter {
 }
 
 func (d *darwinAdapter) KernelLockMode() string {
-	return "macOS Seatbelt 内核级防直连 + 路由断连急停"
+	return "macOS Seatbelt 内核级防直连（终端 claude）+ 路由断连急停"
 }
 
 // DetectSystemProxies parses all enabled HTTP, HTTPS, and SOCKS system proxy entries
@@ -87,6 +89,15 @@ func (d *darwinAdapter) DetectSystemProxies() []OSProxyCandidate {
 		return nil
 	}
 	return parseDarwinScutilProxies(string(out))
+}
+
+// DesktopGapCovered implements desktopGapAdapter.
+func (d *darwinAdapter) DesktopGapCovered() bool {
+	if _, tun := d.DetectTunInterface(); tun {
+		return true
+	}
+	out, _ := exec.Command("/usr/sbin/scutil", "--proxy").Output()
+	return darwinProxiesCoverHTTPS(string(out))
 }
 
 func (d *darwinAdapter) DetectSystemProxyPort() int {

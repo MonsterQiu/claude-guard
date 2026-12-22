@@ -2,9 +2,11 @@ package uiapp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -69,10 +71,12 @@ var navOrder = func() []navEntry {
 	return all
 }()
 
+// logEvent is a line of the event log.
 type logEvent struct {
-	at   string
-	tone tone
-	text string
+	at      time.Time
+	tone    tone
+	blocked bool // the guard recorded that it blocked something
+	text    string
 }
 
 // DesktopUI manages the system tray icon, native context menu, and the control window.
@@ -114,6 +118,9 @@ type DesktopUI struct {
 	noticeShown           int  // the noticeSeq last shown as a toast
 	noticeBusy            bool // the toast showing is a progress one
 	events                []logEvent
+	guardEvents           []logEvent // the guard's records, see allEvents
+	guardReadAt           time.Time
+	eventKind             int // which of eventKinds the diagnostics page shows
 	lastTest              *core.SelfTestResult
 	lastTestAt            string
 	lastTestDuration      time.Duration
@@ -125,6 +132,7 @@ type DesktopUI struct {
 	confirmQuitWithClaude bool
 	confirmRestartUpdate  bool
 	cutOff                string // whom the quit or restart being confirmed cuts off, see cutOffByQuit
+	openedLink            string // the copied link that triggerOpenBrowser opened last
 	restartPromptTitle    string
 	restartPromptBody     string
 	restartPromptConfirm  string
@@ -243,6 +251,8 @@ type Preview struct {
 	UpstreamTest          *core.UpstreamTestResult // shown in the node editor, or in the first-use guide
 	OnboardingLine        string                   // a code pasted into the first-use guide
 	Events                [][3]string              // time, tone ("ok"/"warn"/"err"/""), text
+	GuardEvents           []core.GuardEvent        // newest first, listed with Events on the diagnostics page
+	EventKind             int                      // which of eventKinds that page shows
 	History               []core.SelfTestRecord
 	Width                 int
 	Height                int
@@ -347,10 +357,14 @@ func RenderPreview(pv Preview) *image.RGBA {
 	if pv.Test != nil {
 		d.lastTestAt, d.lastTestDuration = pv.Snap.UpdatedAt, 1240*time.Millisecond
 	}
+	now := time.Now()
 	for _, e := range pv.Events {
 		tn := map[string]tone{"ok": toneGood, "warn": toneWarn, "err": toneBad}[e[1]]
-		d.events = append(d.events, logEvent{at: e[0], tone: tn, text: e[2]})
+		at, _ := time.ParseInLocation(time.DateTime, now.Format(time.DateOnly)+" "+e[0], time.Local)
+		d.events = append(d.events, logEvent{at: at, tone: tn, text: e[2]})
 	}
+	d.guardEvents, d.guardReadAt = guardLog(pv.GuardEvents, now), now.Add(time.Hour) // never this computer's
+	d.eventKind = pv.EventKind
 	view := d.View
 	if pv.Dark {
 		view = func(c *ui.Context) {
@@ -675,7 +689,7 @@ func (d *DesktopUI) popTimezoneMenu() {
 }
 
 func (d *DesktopUI) clearAllLogs() {
-	d.events = nil
+	d.events, d.guardEvents = nil, nil
 	_ = os.Remove(eventLogPath())
 	core.ClearEvents()
 }
@@ -889,7 +903,7 @@ func (d *DesktopUI) report(tn tone, text string) {
 	d.noticeSeq++
 	d.logEvent(tn, text)
 	if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
-		title := map[tone]string{toneGood: "Furci ✓", toneWarn: "Furci · 注意", toneBad: "Furci · 已拦截"}[tn]
+		title := map[tone]string{toneGood: "Furci ✓", toneWarn: "Furci · 注意", toneBad: "Furci · 注意"}[tn]
 		if title == "" {
 			title = "Furci"
 		}
@@ -901,7 +915,7 @@ func (d *DesktopUI) report(tn tone, text string) {
 
 func (d *DesktopUI) logEvent(tn tone, text string) {
 	now := time.Now()
-	d.events = append(d.events, logEvent{at: now.Format("15:04:05"), tone: tn, text: text})
+	d.events = append(d.events, logEvent{at: now, tone: tn, text: text})
 	if len(d.events) > maxEvents {
 		d.events = d.events[len(d.events)-maxEvents:]
 	}
@@ -960,6 +974,9 @@ func (d *DesktopUI) cutOffByQuit() string {
 		}
 		if editors > 0 {
 			who = append(who, fmt.Sprintf("编辑器里的 %d 个 Claude", editors))
+		}
+		if d.snap.Enabled && d.ctrl.BrowserRunning() {
+			who = append(who, "Claude 网页版")
 		}
 	}
 	return strings.Join(who, "、")
@@ -1113,6 +1130,10 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 		{Label: "安全打开 Claude", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.triggerOpenClaude()
 		}},
+		{Label: "登录 / 网页版", Click: func(*mygo.MenuItem, *mygo.Window) {
+			d.triggerOpenBrowser()
+		}},
+		profilesMenu(d.profiles, d.busy, d.triggerLaunchProfile),
 		{Label: "运行防漏自检", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.page = pageDiag
 			d.ShowWindow()
@@ -1127,6 +1148,37 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 			d.RequestQuit()
 		}},
 	})
+}
+
+// profilesMenu is the tray's submenu that starts a profile, as its button on the 分身 page does. It
+// is hidden while there are none.
+func profilesMenu(profiles []core.AccountProfile, busy bool, launch func(id string)) *mygo.MenuItem {
+	items := make([]*mygo.MenuItem, 0, len(profiles))
+	for _, prof := range profiles {
+		items = append(items, &mygo.MenuItem{
+			Label:    menuName(prof.Name, runtime.GOOS),
+			Disabled: busy,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				launch(prof.ID)
+			},
+		})
+	}
+	return &mygo.MenuItem{Label: "启动分身", Submenu: items, Hidden: len(items) == 0}
+}
+
+// menuName is a name the user chose as a menu shows it: on one line, a long one without its middle,
+// as names that begin alike differ at the end. Windows would take a single & for the mark of a
+// shortcut key.
+func menuName(name, goos string) string {
+	const longest, tail = 30, 10
+	name = strings.Join(strings.Fields(name), " ")
+	if r := []rune(name); len(r) > longest {
+		name = string(r[:longest-1-tail]) + "…" + string(r[len(r)-tail:])
+	}
+	if goos == "windows" {
+		name = strings.ReplaceAll(name, "&", "&&")
+	}
+	return name
 }
 
 // trayUpdateItem offers the restart into an update installed in the background, and is
@@ -1195,7 +1247,7 @@ func (d *DesktopUI) View(c *ui.Context) {
 
 	if choice := ui.AlertDialog(c, &d.confirmUninstall,
 		"还原并清除保护配置？",
-		"将关闭保护、移除终端与编辑器包装器、取消开机自启并清空本地设置。",
+		"将关闭保护、移除终端与编辑器包装器、取消开机自启并清空本地设置。分身和「登录 / 网页版」里的登录状态也会删除，无法恢复。",
 		"取消", "还原",
 	); choice == 1 {
 		d.triggerUninstall()
@@ -1516,6 +1568,20 @@ func (d *DesktopUI) headerUpdateButton(c *ui.Context, p palette) {
 	}
 }
 
+// headerBrowserButton is only an icon while there is an update: a small window has no room for both.
+func (d *DesktopUI) headerBrowserButton(c *ui.Context, p palette) {
+	const label = "登录 / 网页版"
+	var b ui.Element
+	if update, _ := d.updateButtonLabel(); update != "" {
+		b = iconButton(c, p, GlobeSVG, label, false, d.busy).Tooltip(label + "\n" + browserTip)
+	} else {
+		b = button(c, p, buttonPlain, GlobeSVG, label, d.busy).Tooltip(browserTip)
+	}
+	if b.Clicked() {
+		d.triggerOpenBrowser()
+	}
+}
+
 func (d *DesktopUI) pageHeader(c *ui.Context, p palette) {
 	e := d.currentEntry()
 	h := ui.Row(c).MinHeight(68).Padding(20, 28, 12, 28).AlignItems(ui.Center).Gap(10)
@@ -1531,6 +1597,7 @@ func (d *DesktopUI) pageHeader(c *ui.Context, p palette) {
 				d.triggerRefresh()
 			}
 			if d.page == pageOverview {
+				d.headerBrowserButton(c, p)
 				if button(c, p, buttonPrimary, LaunchSVG, "打开 Claude", d.busy).Clicked() {
 					d.triggerOpenClaude()
 				}
@@ -1930,12 +1997,47 @@ func (d *DesktopUI) triggerCopySupportReport() {
 		}
 		var evs []string
 		for i := len(d.events) - 1; i >= 0 && len(evs) < 3; i-- {
-			evs = append(evs, fmt.Sprintf("%s %s", d.events[i].at, d.events[i].text))
+			evs = append(evs, fmt.Sprintf("%s %s", d.events[i].clock(), d.events[i].text))
 		}
 		report = core.FormatSupportDiagReport(d.snap, purity, evs)
 	}
 	mygo.Clipboard.WriteText(report)
 	d.report(toneGood, "诊断单已复制（不含真实 IP 和密钥）")
+}
+
+// triggerExportEvents asks where to save events as a text file and saves them there.
+func (d *DesktopUI) triggerExportEvents(events []logEvent) {
+	now := time.Now()
+	data := exportText(events, runtime.GOOS, now)
+	path := "Furci 事件日志 " + now.Format(time.DateOnly) + ".txt"
+	if dir, err := desktopDir(); err == nil { // a name alone would put it where the process runs, or nowhere
+		path = filepath.Join(dir, path)
+	}
+	win := d.win
+	go func() {
+		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+			Parent:      win,
+			Title:       "导出事件日志",
+			DefaultPath: path,
+			Filters:     []mygo.FileFilter{{Name: "文本文件", Extensions: []string{"txt"}}},
+		})
+		if err == nil && path == "" {
+			return // canceled
+		}
+		if err == nil {
+			err = writeExport(path, data)
+		}
+		if pathErr, ok := errors.AsType[*os.PathError](err); ok {
+			err = pathErr.Err // the path, which the user has just chosen, would push the reason out of the toast
+		}
+		d.dispatchUI(func() {
+			if err != nil {
+				d.report(toneBad, "事件日志导出失败："+err.Error())
+				return
+			}
+			d.report(toneGood, "事件日志已导出")
+		})
+	}()
 }
 
 func (d *DesktopUI) triggerSaveProfileModal() {
@@ -2199,6 +2301,10 @@ func (d *DesktopUI) selfTestReport(res core.SelfTestResult) (tone, string) {
 			return toneWarn, "分流一致性未能核验 · " + res.RouteDetail
 		}
 		return toneWarn, "裸连已阻断 · " + res.ProxyDetail
+	case res.ProxyPassOK && res.DesktopDetail != "" && !res.DesktopCovered:
+		return toneWarn, "终端的直连已阻断，但 Claude 桌面端更新时会直连，办法见「诊断」页"
+	case res.ProxyPassOK && d.snap.Platform == "darwin":
+		return toneGood, "自检通过，终端的直连已阻断"
 	case res.ProxyPassOK:
 		return toneGood, "自检通过，直连已阻断"
 	default:
@@ -2315,6 +2421,39 @@ func (d *DesktopUI) handleOpenClaudeResult(outcome platform.OpenClaudeOutcome, e
 	default:
 		d.report(toneGood, "已安全启动 Claude")
 	}
+}
+
+const browserTip = "在单独的浏览器窗口里打开 claude.ai，和 Claude 走同一个出口。先复制 Claude 的登录链接再点，会直接打开那个链接"
+
+// triggerOpenBrowser opens claude.ai in the protected browser, or the link to Claude that the user has
+// copied, as the one Claude Code shows to sign in. Each is opened once: the next click is for claude.ai.
+func (d *DesktopUI) triggerOpenBrowser() {
+	if d.busy {
+		return
+	}
+	link := core.ClaudeLink(mygo.Clipboard.ReadText())
+	if link == d.openedLink {
+		link = ""
+	}
+	d.busy = true
+	d.progress("正在核验出口并打开浏览器…")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		name, err := d.ctrl.OpenBrowser(ctx, link)
+		d.dispatchUI(func() {
+			d.busy = false
+			switch {
+			case err != nil:
+				d.report(toneBad, err.Error())
+			case link != "":
+				d.openedLink = link
+				d.report(toneGood, "已在单独的 "+name+" 窗口里打开你复制的链接")
+			default:
+				d.report(toneGood, "已在单独的 "+name+" 窗口里打开 claude.ai")
+			}
+		})
+	}()
 }
 
 func (d *DesktopUI) triggerUninstall() {

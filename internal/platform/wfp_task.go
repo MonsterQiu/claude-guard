@@ -94,7 +94,8 @@ func cleanWindowsPath(raw string) (string, error) {
 }
 
 // ValidateWindowsClaudeExePaths filters candidate paths down to deduplicated, normalized
-// Windows local-drive Claude.exe / claude.exe binaries (rejecting UNC, relative, .cmd, and non-Claude binaries).
+// Windows local-drive Claude.exe / claude.exe binaries and Claude Desktop's updater (rejecting UNC,
+// relative, .cmd, and non-Claude binaries).
 func ValidateWindowsClaudeExePaths(paths []string) []string {
 	var out []string
 	seen := make(map[string]bool, len(paths))
@@ -108,16 +109,28 @@ func ValidateWindowsClaudeExePaths(paths []string) []string {
 		if idx >= 0 {
 			base = clean[idx+1:]
 		}
-		if !strings.EqualFold(base, "claude.exe") {
+		key := strings.ToLower(clean)
+		if !strings.EqualFold(base, "claude.exe") && !strings.HasSuffix(key, `\anthropicclaude\update.exe`) {
 			continue
 		}
-		key := strings.ToLower(clean)
 		if !seen[key] {
 			seen[key] = true
 			out = append(out, clean)
 		}
 	}
 	return out
+}
+
+// claudeDesktopUpdater returns the updater of Claude Desktop, "" if there is none. Claude starts it
+// half a minute after its own start and every few hours. It heeds neither the proxy that Claude was
+// started with nor the proxy variables: it tells api.anthropic.com the id of this device, and fetches
+// new versions, past the gateway.
+func claudeDesktopUpdater(localAppData string) string {
+	path := filepath.Join(localAppData, "AnthropicClaude", "Update.exe")
+	if localAppData == "" || !statDesktopCandidate(path) {
+		return ""
+	}
+	return path
 }
 
 // isAnthropicDesktopImagePath reports whether a Windows full executable path belongs
@@ -225,6 +238,7 @@ func collectAnthropicClaudeDesktopCandidates(localAppData, progFiles string, run
 // collectAnthropicClaudeDesktopCandidatesWithMSIX extends desktop discovery with
 // MSIX package paths resolved from HKCU's AppModel repository registry.
 func collectAnthropicClaudeDesktopCandidatesWithMSIX(localAppData, progFiles string, runningPaths, msixPaths []string) []string {
+	const claudeExe = "[Cc]laude.exe" // it goes by either name, and filepath.Glob minds the case
 	var raw []string
 	if lad := strings.TrimSpace(localAppData); lad != "" {
 		base := filepath.Join(lad, "AnthropicClaude")
@@ -232,7 +246,7 @@ func collectAnthropicClaudeDesktopCandidatesWithMSIX(localAppData, progFiles str
 		// Squirrel app-*\Claude.exe) ahead of the Squirrel launcher stub so launching
 		// avoids the stub PID handoff race.
 		raw = append(raw, filepath.Join(base, "current", "Claude.exe"))
-		if matches, err := filepath.Glob(filepath.Join(base, "app-*", "Claude.exe")); err == nil && len(matches) > 0 {
+		if matches, err := filepath.Glob(filepath.Join(base, "app-*", claudeExe)); err == nil && len(matches) > 0 {
 			sort.Slice(matches, func(i, j int) bool {
 				return compareAppExeDesc(matches[i], matches[j])
 			})
@@ -255,8 +269,8 @@ func collectAnthropicClaudeDesktopCandidatesWithMSIX(localAppData, progFiles str
 	}
 	if pf := strings.TrimSpace(progFiles); pf != "" {
 		for _, pattern := range []string{
-			filepath.Join(pf, "WindowsApps", "Claude_*", "app", "Claude.exe"),
-			filepath.Join(pf, "WindowsApps", "Claude_*", "Claude.exe"),
+			filepath.Join(pf, "WindowsApps", "Claude_*", "app", claudeExe),
+			filepath.Join(pf, "WindowsApps", "Claude_*", claudeExe),
 		} {
 			if matches, err := filepath.Glob(pattern); err == nil && len(matches) > 0 {
 				msixReal = append(msixReal, matches...)
@@ -272,7 +286,7 @@ func collectAnthropicClaudeDesktopCandidatesWithMSIX(localAppData, progFiles str
 
 	if lad := strings.TrimSpace(localAppData); lad != "" {
 		winApps := filepath.Join(lad, "Microsoft", "WindowsApps")
-		if matches, err := filepath.Glob(filepath.Join(winApps, "Claude_*", "Claude.exe")); err == nil && len(matches) > 0 {
+		if matches, err := filepath.Glob(filepath.Join(winApps, "Claude_*", claudeExe)); err == nil && len(matches) > 0 {
 			sort.Slice(matches, func(i, j int) bool {
 				return compareAppExeDesc(matches[i], matches[j])
 			})

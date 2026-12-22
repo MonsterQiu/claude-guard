@@ -1,8 +1,9 @@
 name: CI
 
+# Once per change: on the pull request, and again on main, where it leads to the release.
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
 
 jobs:
@@ -31,7 +32,9 @@ jobs:
 
   test-macos:
     name: Tests (macOS)
-    runs-on: macos-latest
+    # Not macos-latest: GitHub often has no Mac with Apple silicon to spare, and cancels the job after a
+    # quarter of an hour. Release builds run the tests on one.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

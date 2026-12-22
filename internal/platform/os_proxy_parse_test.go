@@ -10,6 +10,21 @@ import (
 	"furci/internal/core"
 )
 
+func TestDarwinProxiesCoverHTTPS(t *testing.T) {
+	for out, want := range map[string]bool{
+		"": false,
+		"<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7897\n  HTTPProxy : 127.0.0.1\n}":                                  false,
+		"<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7897\n  HTTPSEnable : 1\n  HTTPSPort : 7897\n}":                    true, // all on one port
+		"<dictionary> {\n  HTTPSEnable : 0\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n}":                                      true,
+		"<dictionary> {\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://127.0.0.1:33331/commands/pac\n}": true,
+		"<dictionary> {\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}":                                                          false,
+	} {
+		if got := darwinProxiesCoverHTTPS(out); got != want {
+			t.Errorf("%q: %v", out, got)
+		}
+	}
+}
+
 func TestParseDarwinScutilProxies(t *testing.T) {
 	t.Run("mixed_same_port_dedupes_preferring_http", func(t *testing.T) {
 		raw := `<dictionary> {

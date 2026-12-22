@@ -144,6 +144,24 @@ func TestParseWindowsClaudeRunState(t *testing.T) {
 		}
 	})
 
+	// Seen with 19.39161: taken for a Claude that the user had opened, it had Furci end the one in use
+	// and start it anew, each time Claude updated itself in the background.
+	t.Run("a new version setting itself up is no Claude opened without protection", func(t *testing.T) {
+		cim := strings.Join([]string{
+			`4940	5720	"C:\Users\Demo\AppData\Local\AnthropicClaude\app-19.39161.4\Claude.exe" --proxy-server=http://127.0.0.1:17890`,
+			`6132	8580	"C:\Users\Demo\AppData\Local\AnthropicClaude\app-19.39161.7\claude.exe" --squirrel-updated 19.39161.7`,
+			`9368	6132	"C:\Users\Demo\AppData\Local\AnthropicClaude\app-19.39161.7\claude.exe" --type=renderer`,
+		}, "\n")
+		st := parseWindowsClaudeRunState(cim, 9999, nil, 17890, "http://127.0.0.1:17890")
+		if !st.MainRunning || !st.SameProxy || st.Unprotected || !slices.Equal(st.MainPIDs, []int{4940}) {
+			t.Errorf("while Claude updates itself: %+v", st)
+		}
+		first := parseWindowsClaudeRunState(`7000	500	"C:\Users\Demo\AppData\Local\AnthropicClaude\app-19.39161.7\claude.exe" --squirrel-firstrun`, 9999, nil, 17890, "")
+		if !first.Unprotected {
+			t.Errorf("Claude opened by its installer counts as protected: %+v", first)
+		}
+	})
+
 	t.Run("a command line that cannot be read says nothing", func(t *testing.T) {
 		st := parseWindowsClaudeRunState("1030\t500\t\r\n", 9999, nil, 17890, "http://127.0.0.1:17890")
 		if st.MainRunning || st.Unprotected {

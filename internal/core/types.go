@@ -8,7 +8,7 @@ import (
 // Version is the dev-build fallback; release builds inject the version via
 // -ldflags "-X furci/internal/core.Version=…" (scripts/package.sh),
 // taken from the git tag or mygo.json.
-var Version = "1.5.3"
+var Version = "1.6.0"
 
 const (
 	TimezoneAuto   = "auto"
@@ -209,6 +209,7 @@ type LocalProxyEndpoint struct {
 type RelayHealthSnapshot struct {
 	LastDialOKAt       time.Time `json:"lastDialOkAt,omitempty"`
 	LastUpstreamRxAt   time.Time `json:"lastUpstreamRxAt,omitempty"`
+	LastClaudeRxAt     time.Time `json:"lastClaudeRxAt,omitempty"` // from Claude's own sites, without Furci's checks
 	ConsecDialFails    int       `json:"consecDialFails"`
 	ZeroByteTunnels    int       `json:"zeroByteTunnels"`
 	RouteGeneration    uint64    `json:"routeGeneration"`
@@ -398,6 +399,7 @@ type StatusSnapshot struct {
 	ExitNodeType            string   `json:"exitNodeType,omitempty"`
 	ExitNodeLabel           string   `json:"exitNodeLabel,omitempty"`
 	ExitLatencyMs           int64    `json:"exitLatencyMs"`
+	ExitIPCount             int      `json:"exitIpCount,omitempty"` // addresses Claude was seen from in the last 24 hours, in ChannelLocal
 	TimezoneMode            string   `json:"timezoneMode"`
 	EffectiveTimezone       string   `json:"effectiveTimezone"`
 	LocaleAlign             bool     `json:"localeAlign"`
@@ -424,6 +426,7 @@ type StatusSnapshot struct {
 	ClaudeAppInstalled      bool     `json:"claudeAppInstalled"`
 	ClaudeAppRunning        bool     `json:"claudeAppRunning"`
 	ClaudeAppFrozen         bool     `json:"claudeAppFrozen"`
+	BrowserName             string   `json:"browserName"`                  // for the protected browser, "" without one
 	ElevationAvailable      bool     `json:"elevationAvailable,omitempty"` // kernel filters need administrator rights (Windows)
 	LastEventSummary        string   `json:"lastEventSummary,omitempty"`
 	EventCount              int      `json:"eventCount"`
@@ -473,4 +476,9 @@ type SelfTestResult struct {
 	ProxyDetail       string        `json:"proxyDetail"`
 	RouteDetail       string        `json:"routeDetail"`
 	Purity            *PurityResult `json:"purity,omitempty"`
+	// DesktopDetail is what to know of Claude Desktop where the kernel does not keep it from going
+	// online directly, as on macOS, and "" elsewhere. DesktopCovered: what it sends past the gateway
+	// goes through the system's proxy or a TUN.
+	DesktopDetail  string `json:"desktopDetail,omitempty"`
+	DesktopCovered bool   `json:"desktopCovered,omitempty"`
 }

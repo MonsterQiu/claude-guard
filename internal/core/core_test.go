@@ -238,11 +238,11 @@ func TestPresetTrailerDiscoveryAndApply(t *testing.T) {
 
 func TestEventsRingBuffer(t *testing.T) {
 	t.Setenv("FURCI_HOME", t.TempDir())
-	for i := 0; i < 35; i++ {
+	for i := range maxGuardEvents + 5 {
 		AppendEvent("block", fmt.Sprintf("Event-%d", i), "detail")
 	}
 	evs := LoadEvents()
-	if len(evs) != maxGuardEvents || evs[0].Title != "Event-34" {
+	if want := fmt.Sprintf("Event-%d", maxGuardEvents+4); len(evs) != maxGuardEvents || evs[0].Title != want {
 		t.Fatalf("unexpected events buffer: len=%d first=%+v", len(evs), evs[0])
 	}
 }

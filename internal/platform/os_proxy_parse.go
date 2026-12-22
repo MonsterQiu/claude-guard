@@ -99,6 +99,21 @@ func firstLoopbackProxyPort(candidates []OSProxyCandidate) int {
 	return 0
 }
 
+// darwinProxiesCoverHTTPS reports whether, by the output of `scutil --proxy`, programs that heed the
+// system's settings reach https sites through a proxy. One for http alone does not count.
+func darwinProxiesCoverHTTPS(scutilOut string) bool {
+	for line := range strings.Lines(scutilOut) {
+		key, value, _ := strings.Cut(line, ":")
+		switch strings.TrimSpace(key) {
+		case "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable":
+			if strings.TrimSpace(value) == "1" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // parseDarwinScutilProxies parses `scutil --proxy` output into ordered proxy candidates.
 // HTTP/HTTPS entries are ordered before SOCKS5, real non-loopback hosts are preserved,
 // and Furci's own guard relay port range is excluded.
