@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,9 +31,21 @@ import (
 	"time"
 )
 
-func TestV151_VersionBumped(t *testing.T) {
-	if Version != "1.5.1" {
-		t.Fatalf("Version = %q, want 1.5.1", Version)
+// A release changes the version in both places, and comes with its notes.
+func TestVersionMatchesManifestAndNotes(t *testing.T) {
+	data, err := os.ReadFile("../../mygo.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil || manifest.Version != Version {
+		t.Fatalf("mygo.json has version %q (%v), types.go %q", manifest.Version, err, Version)
+	}
+	notes, err := os.ReadFile("../../docs/releases/v" + Version + ".md")
+	if err != nil || !strings.HasPrefix(string(notes), "v"+Version+"：") {
+		t.Fatalf("release notes of v%s: %.40q, %v", Version, notes, err)
 	}
 }
 
@@ -136,14 +149,14 @@ func TestV151_ZeroByteBlackholeBreakerSequentialAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer osProxyLn.Close()
-	go serveMockHTTPConnectProxy(osProxyLn, "", "")
+	go serveRoutingMockHTTPProxy(osProxyLn, osTargetLn.Addr().String(), nil)
 
 	bypassProxyLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer bypassProxyLn.Close()
-	go serveMockHTTPConnectProxy(bypassProxyLn, "", "")
+	go serveRoutingMockHTTPProxy(bypassProxyLn, bypassTargetLn.Addr().String(), nil)
 
 	var osDials, bypassDials atomic.Int32
 	u := UpstreamConfig{
@@ -167,7 +180,7 @@ func TestV151_ZeroByteBlackholeBreakerSequentialAndRecovery(t *testing.T) {
 	// Two sequential 0-byte tunnels on RouteDirectOS must trip zeroByteTripThreshold (2)
 	// even though dial #2 calls noteRouteSuccess(osKey, ...).
 	for i := range 2 {
-		c, err := r.DialUpstream(context.Background(), "tcp", osTargetLn.Addr().String())
+		c, err := r.DialUpstream(context.Background(), "tcp", "claude.ai:443")
 		if err != nil {
 			t.Fatalf("sequential 0-byte dial #%d failed: %v", i+1, err)
 		}
@@ -188,7 +201,7 @@ func TestV151_ZeroByteBlackholeBreakerSequentialAndRecovery(t *testing.T) {
 
 	// 3rd dial must automatically prefer RouteDirectBypass!
 	beforeBypass := bypassDials.Load()
-	c3, err := r.DialUpstream(context.Background(), "tcp", bypassTargetLn.Addr().String())
+	c3, err := r.DialUpstream(context.Background(), "tcp", "claude.ai:443")
 	if err != nil {
 		t.Fatalf("bypass dial failed: %v", err)
 	}
@@ -236,7 +249,7 @@ func TestV151_ZeroByteBlackholeBreakerSequentialAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer localProxyLn.Close()
-	go serveMockHTTPConnectProxy(localProxyLn, "", "")
+	go serveRoutingMockHTTPProxy(localProxyLn, localTargetLn.Addr().String(), nil)
 	localPort := localProxyLn.Addr().(*net.TCPAddr).Port
 	localAddr := fmt.Sprintf("127.0.0.1:%d", localPort)
 	localKey := "local:" + localAddr
@@ -247,7 +260,7 @@ func TestV151_ZeroByteBlackholeBreakerSequentialAndRecovery(t *testing.T) {
 
 	// Trip zero-byte backoff twice.
 	for range 2 {
-		c, err := gw.DialUpstream(context.Background(), "tcp", localTargetLn.Addr().String())
+		c, err := gw.DialUpstream(context.Background(), "tcp", "claude.ai:443")
 		if err != nil {
 			t.Fatalf("local gw dial failed: %v", err)
 		}
@@ -261,7 +274,7 @@ func TestV151_ZeroByteBlackholeBreakerSequentialAndRecovery(t *testing.T) {
 
 	// Now local target recovers and returns real payload bytes: must reset st.zeroBytes=0 AND clear backoff!
 	localDrop.Store(false)
-	cRec, err := gw.DialUpstream(context.Background(), "tcp", localTargetLn.Addr().String())
+	cRec, err := gw.DialUpstream(context.Background(), "tcp", "claude.ai:443")
 	if err != nil {
 		t.Fatalf("recovery dial failed: %v", err)
 	}
@@ -288,7 +301,7 @@ func TestV151_ZeroByteBlackholeBreakerSequentialAndRecovery(t *testing.T) {
 
 	// A single subsequent 0-byte drop must NOT immediately re-trip backoff (proves saturation is fixed).
 	localDrop.Store(true)
-	cSingle, err := gw.DialUpstream(context.Background(), "tcp", localTargetLn.Addr().String())
+	cSingle, err := gw.DialUpstream(context.Background(), "tcp", "claude.ai:443")
 	if err != nil {
 		t.Fatalf("single drop dial failed: %v", err)
 	}
@@ -1720,7 +1733,7 @@ func TestV151_RouteChainZeroByteNotClearedByOptimisticConnect200(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer upstreamLn.Close()
-	go serveMockHTTPConnectProxy(upstreamLn, "", "")
+	go serveRoutingMockHTTPProxy(upstreamLn, targetLn.Addr().String(), nil)
 
 	// Local proxy forwarding to upstreamLn.
 	localProxy := startFakeMixedPort(t, upstreamLn.Addr().String(), "forward")
@@ -1738,7 +1751,7 @@ func TestV151_RouteChainZeroByteNotClearedByOptimisticConnect200(t *testing.T) {
 
 	// 1. Two sequential 0-byte tunnels via RouteChain trip chain backoff!
 	for i := range 2 {
-		c, err := r.DialUpstream(context.Background(), "tcp", targetLn.Addr().String())
+		c, err := r.DialUpstream(context.Background(), "tcp", "claude.ai:443")
 		if err != nil {
 			t.Fatalf("chain dial #%d failed: %v", i+1, err)
 		}
@@ -1753,7 +1766,7 @@ func TestV151_RouteChainZeroByteNotClearedByOptimisticConnect200(t *testing.T) {
 	// 2. Direct fails -> fallback dials RouteChain -> optimistic CONNECT 200 arrives,
 	//    but BEFORE payload bytes are read, RouteChain MUST remain backed off!
 	dropZeroBytes.Store(false)
-	c3, err := r.DialUpstream(context.Background(), "tcp", targetLn.Addr().String())
+	c3, err := r.DialUpstream(context.Background(), "tcp", "claude.ai:443")
 	if err != nil {
 		t.Fatalf("chain fallback dial failed: %v", err)
 	}

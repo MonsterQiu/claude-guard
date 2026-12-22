@@ -1,10 +1,7 @@
 package core
 
 import (
-	"context"
-	"errors"
 	"fmt"
-	"net"
 	"strings"
 )
 
@@ -145,11 +142,7 @@ func isTimeoutish(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
+	if isTimeout(err) {
 		return true
 	}
 	s := strings.ToLower(err.Error())

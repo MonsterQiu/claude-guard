@@ -124,6 +124,7 @@ type DesktopUI struct {
 	confirmRestartClaude  bool
 	confirmQuitWithClaude bool
 	confirmRestartUpdate  bool
+	cutOff                string // whom the quit or restart being confirmed cuts off, see cutOffByQuit
 	restartPromptTitle    string
 	restartPromptBody     string
 	restartPromptConfirm  string
@@ -236,6 +237,7 @@ type Preview struct {
 	ConfirmRestartClaude  bool
 	ConfirmQuitWithClaude bool
 	ConfirmRestartUpdate  bool
+	CutOff                string
 	Profiles              []core.AccountProfile
 	Test                  *core.SelfTestResult
 	UpstreamTest          *core.UpstreamTestResult // shown in the node editor, or in the first-use guide
@@ -300,6 +302,7 @@ func RenderPreview(pv Preview) *image.RGBA {
 		confirmRestartClaude:  pv.ConfirmRestartClaude,
 		confirmQuitWithClaude: pv.ConfirmQuitWithClaude,
 		confirmRestartUpdate:  pv.ConfirmRestartUpdate,
+		cutOff:                pv.CutOff,
 		restartPromptTitle:    "重启 Claude 以切换代理？",
 		restartPromptBody:     "当前打开的 Claude 仍在使用 http://127.0.0.1:7890，需要重启才能切换到 http://127.0.0.1:17890（独立账号分身不受影响）。",
 		restartPromptConfirm:  "重启并切换",
@@ -471,6 +474,34 @@ func (d *DesktopUI) selectedDialMode() string {
 	default:
 		return core.DialAuto
 	}
+}
+
+// dialModeFor returns the dial mode to save node u with. An activation code comes with the mode its
+// seller chose. A plain line has none, and gets the one the editor shows: saved as anything else, a
+// node could be dialed directly while the editor says it goes through the local proxy.
+func (d *DesktopUI) dialModeFor(u core.UpstreamConfig) string {
+	switch {
+	case !u.Bundled:
+		return d.selectedDialMode()
+	case strings.TrimSpace(u.DialMode) == "":
+		return core.DialAuto
+	default:
+		return u.DialMode
+	}
+}
+
+// withDialMode returns a copy of nodes with the plain ones on mode, and whether that changes any. It
+// is for nodes saved earlier, when the user picks another mode and leaves their field empty.
+func withDialMode(nodes []core.UpstreamConfig, mode string) ([]core.UpstreamConfig, bool) {
+	out := append([]core.UpstreamConfig(nil), nodes...)
+	changed := false
+	for i := range out {
+		if !out[i].Bundled && out[i].DialMode != mode {
+			out[i].DialMode = mode
+			changed = true
+		}
+	}
+	return out, changed
 }
 
 func (d *DesktopUI) buildUpstreamFromDraft() (core.UpstreamConfig, error) {
@@ -910,14 +941,44 @@ func (d *DesktopUI) trayStatusLine() string {
 	return "Furci：已开启 · " + d.snap.StatusNote
 }
 
-func (d *DesktopUI) shouldConfirmQuit() bool {
-	return d.snap.Enabled && d.snap.ClaudeAppRunning
+// cutOffByQuit names the Claudes that go online through Furci and would lose their connection if
+// it quit now, or returns "" if there are none.
+func (d *DesktopUI) cutOffByQuit() string {
+	var who []string
+	if d.snap.Enabled && d.snap.ClaudeAppRunning {
+		who = append(who, "Claude 桌面端")
+	}
+	if d.ctrl != nil {
+		terminals, editors := d.ctrl.ClaudeSessions()
+		if terminals > 0 {
+			who = append(who, fmt.Sprintf("终端里的 %d 个 Claude", terminals))
+		}
+		if editors > 0 {
+			who = append(who, fmt.Sprintf("编辑器里的 %d 个 Claude", editors))
+		}
+	}
+	return strings.Join(who, "、")
 }
 
-// ShouldConfirmQuit reports whether quitting Furci right now would disconnect an
-// active protected Claude Desktop session and requires user confirmation.
+// ShouldConfirmQuit reports whether quitting Furci right now would cut off a running Claude, in
+// its desktop app, a terminal or an editor, and requires user confirmation.
 func (d *DesktopUI) ShouldConfirmQuit() bool {
-	return d.shouldConfirmQuit()
+	return d.cutOffByQuit() != ""
+}
+
+// quitWarning is the text of the dialogs that confirm a quit, or a restart into an update.
+func (d *DesktopUI) quitWarning(restart bool) string {
+	who := d.cutOff
+	if who == "" {
+		who = "Claude"
+	}
+	if strings.HasSuffix(who, "Claude") {
+		who += " "
+	}
+	if restart {
+		return who + "正在通过 Furci 联网，重启时会断网几秒，正在跑的任务可能中断。"
+	}
+	return who + "正在通过 Furci 联网，退出后会立即断网，正在跑的任务会中断。"
 }
 
 // IsQuitting reports whether an exit or update relaunch has already been confirmed.
@@ -933,7 +994,7 @@ func (d *DesktopUI) hasOpenModal() bool {
 }
 
 func (d *DesktopUI) requestQuit() {
-	if d.shouldConfirmQuit() {
+	if d.cutOff = d.cutOffByQuit(); d.cutOff != "" {
 		d.confirmQuitWithClaude = true
 		if mygo.App.IsReady() {
 			if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
@@ -948,7 +1009,7 @@ func (d *DesktopUI) requestQuit() {
 	mygo.App.Quit()
 }
 
-// RequestQuit triggers a guarded quit on the UI thread (confirming if Claude is active).
+// RequestQuit triggers a guarded quit on the UI thread (confirming if that cuts off a Claude).
 func (d *DesktopUI) RequestQuit() {
 	d.dispatchUI(d.requestQuit)
 }
@@ -1154,7 +1215,7 @@ func (d *DesktopUI) View(c *ui.Context) {
 	}
 	if choice := ui.AlertDialog(c, &d.confirmQuitWithClaude,
 		"确定退出 Furci？",
-		"Claude 正在通过 Furci 本地守护网关联网，退出后 Claude 将立即断网。",
+		d.quitWarning(false),
 		"取消", "仍然退出",
 	); choice == 1 {
 		d.quitting = true
@@ -1166,7 +1227,7 @@ func (d *DesktopUI) View(c *ui.Context) {
 	}
 	if choice := ui.AlertDialog(c, &d.confirmRestartUpdate,
 		updateTitle,
-		"Claude 正在通过 Furci 本地守护网关联网，重启期间 Claude 连接将短暂中断。",
+		d.quitWarning(true),
 		"稍后再说", "立即重启更新",
 	); choice == 1 {
 		d.performRestartToUpdate()
@@ -1671,10 +1732,9 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 			d.modalLevel = 2
 			return
 		}
+		parsedB.DialMode = d.dialModeFor(parsedB)
 		if d.upDialDirty {
 			parsedB.DialMode = d.selectedDialMode()
-		} else if strings.TrimSpace(parsedB.DialMode) == "" {
-			parsedB.DialMode = core.DialAuto
 		}
 		customBackup = parsedB
 		hasCustomBackup = true
@@ -1766,6 +1826,8 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 				backup = customBackup
 			} else if clearBackup || (!primary.Bundled && backup.Bundled) {
 				backup = core.UpstreamConfig{Protocol: core.UpstreamProtoAuto, DialMode: core.DialAuto}
+			} else if dialDirty && !backup.Bundled {
+				backup.DialMode = selectedDial
 			}
 			snap, err = d.ctrl.SaveUpstreamWithBackup(ctx, primary, backup, allowClaudeOnly, true)
 		}
@@ -1777,6 +1839,11 @@ func (d *DesktopUI) triggerSaveUpstreamModal() {
 			} else if clearPool {
 				err = d.ctrl.SaveUpstreamPool(nil)
 				snap = d.ctrl.RefreshStatus(ctx)
+			} else if dialDirty {
+				if pool, changed := withDialMode(core.LoadConfig().UpstreamPool, selectedDial); changed {
+					err = d.ctrl.SaveUpstreamPool(pool)
+					snap = d.ctrl.RefreshStatus(ctx)
+				}
 			}
 		}
 		latestCfg := core.LoadConfig()
@@ -2287,13 +2354,7 @@ func (d *DesktopUI) parsePoolDraft(raw string) ([]core.UpstreamConfig, error) {
 		return nil, err
 	}
 	for i := range list {
-		if d.upDialDirty {
-			if !list[i].Bundled {
-				list[i].DialMode = d.selectedDialMode()
-			}
-		} else if strings.TrimSpace(list[i].DialMode) == "" {
-			list[i].DialMode = core.DialAuto
-		}
+		list[i].DialMode = d.dialModeFor(list[i])
 	}
 	return list, nil
 }
@@ -2315,6 +2376,10 @@ func (d *DesktopUI) triggerSelectBestPool(fromModal bool) {
 		d.modalFeedback = "请先在候选节点池中填写至少一个静态 IP 或 cg1:// 激活码"
 		d.modalLevel = 2
 		return
+	} else if fromModal && d.upDialDirty {
+		if pool, changed := withDialMode(core.LoadConfig().UpstreamPool, d.selectedDialMode()); changed {
+			parsedPool = pool
+		}
 	}
 
 	d.busy = true
@@ -2441,12 +2506,12 @@ func (d *DesktopUI) triggerCheckUpdate() {
 }
 
 // triggerRestartToUpdate restarts Furci into the update installed in the background,
-// asking for confirmation first when Claude Desktop is actively connected through Furci.
+// asking for confirmation first when that cuts off a running Claude.
 func (d *DesktopUI) triggerRestartToUpdate() {
 	if d.busy {
 		return
 	}
-	if d.shouldConfirmQuit() {
+	if d.cutOff = d.cutOffByQuit(); d.cutOff != "" {
 		d.confirmRestartUpdate = true
 		if mygo.App.IsReady() {
 			if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {

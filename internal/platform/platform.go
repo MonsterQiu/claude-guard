@@ -161,7 +161,8 @@ func watchdogProbeDueForState(
 	routeGenUnchanged bool,
 	lastProbe, now time.Time,
 ) bool {
-	if full || lastProbe.IsZero() {
+	// Another route, be it another node or another local proxy, may mean another exit: check at once.
+	if full || lastProbe.IsZero() || !routeGenUnchanged {
 		return true
 	}
 	interval := watchdogProbeInterval(cfg, state, health, routeGenUnchanged, now)
@@ -222,8 +223,10 @@ type detectedLocalProxy struct {
 // Controller coordinates config persistence, unified local guard gateway, 4-state watchdog protection, and UI snapshots.
 type Controller struct {
 	mu                sync.RWMutex
+	switchMu          sync.Mutex // held while protection is being turned on or off
 	adapter           Adapter
 	selfExe           string
+	shortLived        bool // a command that exits when done, see NewCLIController
 	notify            NotifyFunc
 	onUpdate          func(core.StatusSnapshot)
 	relay             *core.RelayServer
@@ -249,7 +252,7 @@ type Controller struct {
 	updateKick        chan struct{}
 	updateCtx         context.Context // the update loop's, which Shutdown cancels
 	cfg               core.ConfigCache
-	savedRelay        core.RelayState // what relay.json holds, so unchanged state is not rewritten
+	savedRelay        core.RelayState // what relay.json should hold while this app runs
 
 	sysProxiesMu     sync.Mutex
 	sysProxiesCached []OSProxyCandidate
@@ -446,6 +449,15 @@ func NewController(selfExe string, notify NotifyFunc) *Controller {
 	}
 }
 
+// NewCLIController returns the controller of a command that exits when it is done, like `furci on`.
+// While the app is running, its relay serves the command too. A relay the command has to start
+// itself ends with it, so that one is never recorded in relay.json for others to use.
+func NewCLIController(selfExe string) *Controller {
+	c := NewController(selfExe, nil)
+	c.shortLived = true
+	return c
+}
+
 func (c *Controller) SetOnUpdate(fn func(core.StatusSnapshot)) {
 	c.mu.Lock()
 	c.onUpdate = fn
@@ -472,16 +484,37 @@ func (c *Controller) Init(ctx context.Context) core.StatusSnapshot {
 		}
 	}
 	if cfg.Enabled {
-		_ = c.adapter.InstallCLIShim(c.selfExe)
-		UpgradeLegacyIDEWrapperSettings(c.adapter.IDEWrapperPath())
-		c.syncIDEProtection(cfg)
-		activePort, _ := c.resolveActiveChannelPort(cfg)
-		c.applyKernelFirewall(activePort)
-		c.ensureWatchdogRunning()
+		c.standGuard(cfg)
 	}
 	c.startUpkeep()
 	c.startUpdateLoop()
 	return c.RefreshStatus(ctx)
+}
+
+// standGuard puts up everything the running app does while protection is on.
+func (c *Controller) standGuard(cfg core.Config) {
+	_ = c.adapter.InstallCLIShim(c.selfExe)
+	UpgradeLegacyIDEWrapperSettings(c.adapter.IDEWrapperPath())
+	c.syncIDEProtection(cfg)
+	activePort, _ := c.resolveActiveChannelPort(cfg)
+	c.applyKernelFirewall(activePort)
+	c.ensureWatchdogRunning()
+}
+
+// standDown takes down everything the running app does while protection is on.
+func (c *Controller) standDown(cfg core.Config) {
+	c.stopWatchdog()
+	c.clearGatewaySoftBlock()
+	c.setWatchdogState("", "")
+	c.setWatchdogSoftWarning("")
+	c.clearSettling()
+	c.syncIDEProtection(cfg)
+	c.adapter.DisableKernelFirewall()
+	c.mu.Lock()
+	c.wfpLocked = false
+	c.mu.Unlock()
+	c.adapter.ThawClaudeDesktop()
+	c.clearFrozen()
 }
 
 func (c *Controller) isTunActive() bool {
@@ -695,21 +728,37 @@ func (c *Controller) hasExternalLiveRelay(cfg core.Config) (int, bool) {
 	if hasInProc {
 		return 0, false
 	}
-	st, ok := core.LoadRelayState()
-	if !ok || st.PID == os.Getpid() || st.Port <= 0 {
+	st, ok := recordedRelay()
+	if !ok || st.PID == os.Getpid() {
 		return 0, false
 	}
 	wantKey := c.expectedRelayKey(cfg)
 	if wantKey == "" || st.UpstreamKey != wantKey {
 		return 0, false
 	}
-	if !core.IsLocalPortOpen(st.Port, 180*time.Millisecond) {
-		return 0, false
-	}
 	return st.Port, true
 }
 
+// recordedRelay returns the relay relay.json names, if it still runs. An app that was killed leaves
+// the file behind, and its port may since belong to another relay: that of a Claude in a terminal,
+// which ends with it.
+func recordedRelay() (core.RelayState, bool) {
+	st, ok := core.LoadRelayState()
+	if !ok || !core.IsLocalPortOpen(st.Port, 180*time.Millisecond) {
+		return core.RelayState{}, false
+	}
+	if _, running := processStart(st.PID); !running {
+		return core.RelayState{}, false
+	}
+	return st, true
+}
+
 func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
+	if c.shortLived {
+		if port, ok := c.waitForAppRelay(cfg); ok {
+			return port, nil
+		}
+	}
 	if cfg.ChannelMode == core.ChannelUpstream {
 		u := cfg.Upstream
 		if !u.IsValid() {
@@ -803,17 +852,89 @@ func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
 	return port, nil
 }
 
-// saveRelayState tells CLI shims which relay to reuse, writing relay.json only
-// when that changes: the watchdog confirms the relay every 2 seconds.
+// waitForAppRelay returns the port of the running app's relay once it serves cfg. If the command
+// just changed the channel or the node, the app follows within seconds, see followConfig.
+func (c *Controller) waitForAppRelay(cfg core.Config) (int, bool) {
+	for deadline := time.Now().Add(2 * followEvery); ; time.Sleep(150 * time.Millisecond) {
+		if port, ok := c.hasExternalLiveRelay(cfg); ok {
+			return port, true
+		}
+		if st, ok := recordedRelay(); !ok || st.PID == os.Getpid() || time.Now().After(deadline) {
+			return 0, false
+		}
+	}
+}
+
+// saveRelayState records the app's relay in relay.json, for CLI shims and commands to use.
 func (c *Controller) saveRelayState(port int, key string) {
-	st := core.RelayState{Port: port, PID: os.Getpid(), UpstreamKey: key}
+	if c.shortLived {
+		return
+	}
 	c.mu.Lock()
-	same := c.savedRelay == st
-	c.savedRelay = st
+	c.savedRelay = core.RelayState{Port: port, PID: os.Getpid(), UpstreamKey: key}
 	c.mu.Unlock()
-	if !same {
+	c.keepRelayState()
+}
+
+// keepRelayState writes relay.json unless it already names the app's relay. The watchdog confirms
+// the relay every 2 seconds, so this reads the file rather than write it each time.
+func (c *Controller) keepRelayState() {
+	c.mu.RLock()
+	st := c.savedRelay
+	c.mu.RUnlock()
+	if st.Port <= 0 {
+		return
+	}
+	if cur, ok := core.LoadRelayState(); !ok || cur != st {
 		core.SaveRelayState(st)
 	}
+}
+
+// followConfig brings the running app in step with a command that changed the config in a process
+// of its own: `furci on`, `furci off`, or a new node from the terminal. It also puts relay.json
+// right if that was lost or replaced, or new terminals would no longer find the app's relay.
+func (c *Controller) followConfig(ctx context.Context) {
+	if c.catchUp(ctx) {
+		c.RefreshStatus(ctx)
+	}
+}
+
+func (c *Controller) catchUp(ctx context.Context) (changed bool) {
+	if !c.switchMu.TryLock() {
+		return false // the app is switching protection itself, or quitting
+	}
+	defer c.switchMu.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
+	if st, err := os.Stat(core.HomeDir()); err != nil || !st.IsDir() {
+		return false // removed by "还原并卸载": do not bring it back
+	}
+	c.keepRelayState()
+
+	cfg, err := c.cfg.Read()
+	if err != nil {
+		return false // not readable right now, which says nothing about what the user wants
+	}
+	c.mu.RLock()
+	guarding := c.watchdogRun
+	relayKey, relayRuns := c.savedRelay.UpstreamKey, c.relay != nil && c.relay.Port() > 0
+	c.mu.RUnlock()
+	usable := cfg.ChannelMode == core.ChannelLocal || cfg.Upstream.IsValid()
+	moved := relayRuns && usable && relayKey != c.expectedRelayKey(cfg)
+	if cfg.Enabled == guarding && !moved {
+		return false
+	}
+	if (moved || cfg.Enabled) && usable {
+		_, _ = c.ensureRelayRunning(cfg)
+	}
+	switch {
+	case cfg.Enabled && !guarding:
+		c.standGuard(cfg)
+	case !cfg.Enabled && guarding:
+		c.standDown(cfg)
+	}
+	return true
 }
 
 // forgetLocalProxies invalidates cached proxy discovery and makes every relay clear
@@ -848,7 +969,9 @@ func (c *Controller) stopRelay() {
 		r.Stop()
 	}
 	core.DefaultTrafficMeter().Flush()
-	core.ClearRelayState()
+	if st, ok := core.LoadRelayState(); !ok || st.PID == os.Getpid() {
+		core.ClearRelayState()
+	}
 	core.ClearVerifiedExit()
 }
 
@@ -936,7 +1059,7 @@ func (c *Controller) resolveActiveChannelPortWithLocal(cfg core.Config, local de
 		if r != nil && r.Port() > 0 && r.BackendMode() == core.BackendUpstream {
 			return r.Port(), true
 		}
-		if st, ok := core.LoadRelayState(); ok && st.UpstreamKey == cfg.Upstream.Key() && core.IsLocalPortOpen(st.Port, 180*time.Millisecond) {
+		if st, ok := recordedRelay(); ok && st.UpstreamKey == cfg.Upstream.Key() {
 			return st.Port, true
 		}
 		return 0, false
@@ -951,7 +1074,7 @@ func (c *Controller) resolveActiveChannelPortWithLocal(cfg core.Config, local de
 	if r != nil && r.Port() > 0 && r.BackendMode() == core.BackendLocalAuto {
 		return r.Port(), true
 	}
-	if st, ok := core.LoadRelayState(); ok && st.UpstreamKey == localGatewayRelayKey && core.IsLocalPortOpen(st.Port, 180*time.Millisecond) {
+	if st, ok := recordedRelay(); ok && st.UpstreamKey == localGatewayRelayKey {
 		return st.Port, true
 	}
 	return local.Port, true
@@ -963,6 +1086,13 @@ func (c *Controller) syncIDEProtection(cfg core.Config) []string {
 }
 
 func (c *Controller) Enable(ctx context.Context, customPort int, autoPort bool) (core.StatusSnapshot, error) {
+	err := c.enable(customPort, autoPort)
+	return c.RefreshStatus(ctx), err
+}
+
+func (c *Controller) enable(customPort int, autoPort bool) error {
+	c.switchMu.Lock()
+	defer c.switchMu.Unlock()
 	cfg := core.LoadConfig()
 	cfg.Enabled = true
 	if cfg.ChannelMode == core.ChannelLocal {
@@ -982,20 +1112,20 @@ func (c *Controller) Enable(ctx context.Context, customPort int, autoPort bool) 
 		}
 	}
 	if err := core.SaveConfig(cfg); err != nil {
-		return c.RefreshStatus(ctx), err
+		return err
 	}
 
 	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
 		if _, err := c.ensureRelayRunning(cfg); err != nil {
-			return c.RefreshStatus(ctx), err
+			return err
 		}
 	} else if cfg.ChannelMode == core.ChannelLocal {
 		if _, err := c.ensureRelayRunning(cfg); err != nil {
-			return c.RefreshStatus(ctx), err
+			return err
 		}
 	}
 	if err := c.adapter.InstallCLIShim(c.selfExe); err != nil {
-		return c.RefreshStatus(ctx), err
+		return err
 	}
 	port, _ := c.resolveActiveChannelPortWithLocal(cfg, localProxy)
 	core.ClearVerifiedExit()
@@ -1003,30 +1133,25 @@ func (c *Controller) Enable(ctx context.Context, customPort int, autoPort bool) 
 	c.applyKernelFirewall(port)
 	c.ensureWatchdogRunning()
 	core.AppendEvent("info", "开启防直连保护", fmt.Sprintf("模式=%s 端口=127.0.0.1:%d", cfg.ChannelMode, port))
-	return c.RefreshStatus(ctx), nil
+	return nil
 }
 
 func (c *Controller) Disable(ctx context.Context) (core.StatusSnapshot, error) {
+	err := c.disable()
+	return c.RefreshStatus(ctx), err
+}
+
+func (c *Controller) disable() error {
+	c.switchMu.Lock()
+	defer c.switchMu.Unlock()
 	cfg := core.LoadConfig()
 	cfg.Enabled = false
 	err := core.SaveConfig(cfg)
 	core.ClearVerifiedExit()
-
-	c.stopWatchdog()
-	c.clearGatewaySoftBlock()
-	c.setWatchdogState("", "")
-	c.setWatchdogSoftWarning("")
-	c.clearSettling()
-	c.syncIDEProtection(cfg)
-	c.adapter.DisableKernelFirewall()
-	c.mu.Lock()
-	c.wfpLocked = false
-	c.mu.Unlock()
-	c.adapter.ThawClaudeDesktop()
-	c.clearFrozen()
+	c.standDown(cfg)
 
 	core.AppendEvent("info", "关闭防直连保护", "已恢复 Claude 默认直通模式")
-	return c.RefreshStatus(ctx), err
+	return err
 }
 
 func (c *Controller) SetChannelMode(ctx context.Context, mode string) (core.StatusSnapshot, error) {
@@ -1496,6 +1621,8 @@ func (c *Controller) UninstallAll() error {
 func (c *Controller) Shutdown() {
 	c.stopUpkeep()
 	c.stopUpdateLoop()
+	c.switchMu.Lock() // let a switch under way finish, or it would put up again what this takes down
+	defer c.switchMu.Unlock()
 	c.stopWatchdog()
 	c.stopRelay()
 	c.stopAllProfileRelays()
@@ -1773,9 +1900,7 @@ func (c *Controller) applyClaudeSplitRoutingCheck(
 		if cc != "" && !strings.EqualFold(cc, origCC) {
 			exitInfo.CountryCode = cc
 			exitInfo.CountryName = core.CountryDisplayName(cc)
-			if tz := core.DefaultTimezoneForCountry(cc); tz != "" {
-				exitInfo.Timezone = tz
-			}
+			exitInfo.Timezone, _ = core.GuessExitTimezone(cc, traceRes.Colo)
 			out.AlignedCountry = true
 		}
 		return out
@@ -3057,6 +3182,14 @@ func (c *Controller) runProtectedBinaryWithMode(targetBin string, args []string,
 		}
 		fmt.Fprintf(os.Stderr, "🛡️ [Furci] 防直连已锁定(%s) · 出口 %s (%s) · 时区 %s · 通道 http://127.0.0.1:%d\n", modeTag, exitInfo.CountryCode, exitInfo.DisplayIP(), tzHint, port)
 	}
+	if !keepAliveRelay && core.IsGuardRelayPort(port) {
+		kind := terminalSession
+		if isIDEWrapper {
+			kind = editorSession
+		}
+		noteSession(kind)
+		defer os.Remove(sessionPath(os.Getpid()))
+	}
 	return c.execProtectedTarget(targetBin, args, port, exitInfo.Protocol, effectiveTZ, cfg.LocaleAlign, keepAliveRelay, isIDEWrapper)
 }
 
@@ -3102,7 +3235,7 @@ func (c *Controller) applyKernelFirewall(port int) {
 
 func (c *Controller) ensureWatchdogRunning() {
 	c.mu.Lock()
-	if c.watchdogRun {
+	if c.watchdogRun || c.shortLived { // a command is gone before it could watch anything
 		c.mu.Unlock()
 		return
 	}
@@ -3626,9 +3759,6 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 			effectiveState = WatchdogFrozen
 		}
 		probeDue := watchdogProbeDueForState(cfg, effectiveState, full, health, routeGenUnchanged, lastRegionProbe, now)
-		if hasObservedRouteGen && health.RouteGeneration != lastObservedRouteGen && cfg.ChannelMode == core.ChannelUpstream {
-			probeDue = true
-		}
 		lastObservedRouteGen = health.RouteGeneration
 		hasObservedRouteGen = true
 		if c.evaluateWatchdogProbe(ctx, cfg, st.port, channelHealthy, probeDue, &consecutiveProbeFails) {

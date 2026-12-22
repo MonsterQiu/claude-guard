@@ -54,13 +54,25 @@ var claudeEcosystemDomains = []string{
 	"www.cloudflare.com",
 }
 
-// IsClaudeEcosystemHost reports whether host (with or without :port) belongs to Claude's
-// required login/API/payment/MCP/telemetry ecosystem or Furci's exit probe hosts.
-func IsClaudeEcosystemHost(host string) bool {
+// claudeCoreHosts are the sites Claude cannot do without, and which are known to be up. Whether a
+// proxy or a node works for Claude is judged by them alone: any other site may be down, slow or
+// blocked by itself, which is no reason to move Claude to another exit.
+var claudeCoreHosts = map[string]bool{
+	"claude.ai":             true,
+	"claude.com":            true,
+	"api.anthropic.com":     true,
+	"platform.claude.com":   true,
+	"console.anthropic.com": true,
+}
+
+// isClaudeCoreHost reports whether host (with or without :port) is one of claudeCoreHosts.
+func isClaudeCoreHost(host string) bool {
+	return claudeCoreHosts[bareHost(host)]
+}
+
+// bareHost returns the lowercase host name or IP in host, which may be a URL or carry a port.
+func bareHost(host string) string {
 	h := strings.TrimSpace(host)
-	if h == "" {
-		return false
-	}
 	if strings.Contains(h, "://") {
 		if u, err := url.Parse(h); err == nil && u.Host != "" {
 			h = u.Host
@@ -74,7 +86,13 @@ func IsClaudeEcosystemHost(host string) bool {
 		// Fallback for host:port where port might be non-numeric or trailing colon
 		h = h[:idx]
 	}
-	h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+}
+
+// IsClaudeEcosystemHost reports whether host (with or without :port) belongs to Claude's
+// required login/API/payment/MCP/telemetry ecosystem or Furci's exit probe hosts.
+func IsClaudeEcosystemHost(host string) bool {
+	h := bareHost(host)
 	if h == "" {
 		return false
 	}

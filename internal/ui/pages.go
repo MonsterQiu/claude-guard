@@ -1431,7 +1431,7 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 						}
 					})
 					fieldNote(c, p, func() {
-						ui.Text(c, "默认自动识别协议与最优链路，仅排障时调整").FontSize(textSmall).TextColor(p.tertiary).SingleLine().Shrink(1)
+						ui.Text(c, "一般不用改；拨号方式也用于备用节点和节点池").FontSize(textSmall).TextColor(p.tertiary).SingleLine().Shrink(1)
 					})
 				})
 			})
