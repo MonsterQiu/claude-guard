@@ -270,7 +270,7 @@ func (d *DesktopUI) routeCheckVerdict(res *core.SelfTestResult) (string, tone) {
 func (d *DesktopUI) recentActivity(c *ui.Context, p palette) {
 	section(c, p, "最近活动", func() {
 		if len(d.events) > 0 && linkButton(c, p, "全部") {
-			d.page = pageDiag
+			d.page, d.eventKind = pageDiag, kindAll
 		}
 	}, func() {
 		recent := d.events
@@ -474,7 +474,7 @@ func eventRow(c *ui.Context, p palette, e logEvent) {
 	ui.Row(c).MinHeight(42).Padding(8, rowPadX).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.Box(c).Size(7, 7).Radius(4).Background(base).Shrink(0)
 		ui.Text(c, e.text).FontSize(13).TextColor(p.label).SingleLine().Grow(1).Shrink(1).Tooltip(e.text)
-		tabular(c, e.at, textSmall, p.tertiary).Shrink(0)
+		tabular(c, e.clock(), textSmall, p.tertiary).Shrink(0)
 	})
 }
 
@@ -1045,22 +1045,35 @@ func (d *DesktopUI) diagnosticsPage(c *ui.Context, p palette) {
 		})
 	}
 
+	events := d.allEvents()
 	section(c, p, "事件日志", func() {
-		if len(d.events) > 0 {
+		if len(events) > 0 {
+			if button(c, p, buttonGhost, nil, "导出全部", d.busy).
+				Tooltip("把全部事件存成文本文件，不只是下面显示的；不含完整 IP、节点地址、账号和密码").Clicked() {
+				d.triggerExportEvents(events)
+			}
 			if button(c, p, buttonGhost, nil, "清空", d.busy).Clicked() {
 				d.clearAllLogs()
 			}
 		}
 	}, func() {
-		if len(d.events) == 0 {
+		if len(events) == 0 {
 			emptyState(c, p, "暂无事件")
 			return
 		}
-		for i := len(d.events) - 1; i >= 0; i-- {
-			if i < len(d.events)-1 {
+		row(c, p, "显示", func() {
+			segmented(c, p, &d.eventKind, "显示哪类事件", eventKinds...)
+		})
+		rowSeparator(c, p)
+		shown := ofKind(events, d.eventKind)
+		if len(shown) == 0 {
+			emptyState(c, p, "没有「"+eventKinds[d.eventKind]+"」事件")
+		}
+		for i, e := range shown {
+			if i > 0 {
 				rowSeparator(c, p)
 			}
-			eventRow(c, p, d.events[i])
+			eventRow(c, p, e)
 		}
 	})
 }
