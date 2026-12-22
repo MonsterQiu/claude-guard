@@ -5,8 +5,9 @@ name: Real Claude
 # changes often, hence once a week. Nothing waits for this: Tag Release goes by CI alone.
 
 on:
-  push:
-    branches: [claude/furci-real-claude]
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,10 +17,54 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  windows:
+    name: Windows (${{ matrix.desktop }}, ${{ matrix.terminal }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: # the desktop app comes in two packages, claude for the terminal in two ways
+          - { desktop: exe, terminal: npm }
+          - { desktop: msix, terminal: native }
+    env:
+      REAL_CLAUDE_OUT: ${{ github.workspace }}\out
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+      - name: Install Claude
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force $env:REAL_CLAUDE_OUT | Out-Null
+          $ProgressPreference = 'SilentlyContinue'
+          if ('${{ matrix.desktop }}' -eq 'exe') {
+            winget install --id Anthropic.Claude --accept-source-agreements --accept-package-agreements --disable-interactivity | Select-Object -Last 3
+          } else {
+            $releases = 'https://downloads.claude.ai/releases/win32/x64'
+            $current = curl.exe -fsS "$releases/.latest" | ConvertFrom-Json
+            Invoke-WebRequest "$releases/$($current.version)/Claude-$($current.hash).msix" -OutFile $env:RUNNER_TEMP\Claude.msix
+            Add-AppxPackage $env:RUNNER_TEMP\Claude.msix
+          }
+          if ('${{ matrix.terminal }}' -eq 'npm') {
+            npm i -g @anthropic-ai/claude-code
+          } else {
+            Invoke-RestMethod https://claude.ai/install.ps1 | Invoke-Expression
+          }
+      - name: Run it under Furci
+        run: go test -tags realclaude -run 'TestReal(Desktop|Terminal|SignIn)' -v -timeout 25m ./internal/platform/
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: screenshots-windows-${{ matrix.desktop }}
+          path: out
+          retention-days: 7
+
   macos:
     name: macOS
-    runs-on: macos-15-intel
-    timeout-minutes: 50
+    runs-on: macos-latest
+    timeout-minutes: 30
     env:
       REAL_CLAUDE_OUT: ${{ github.workspace }}/out
     steps:
@@ -36,9 +81,9 @@ jobs:
           ditto -x -k "$RUNNER_TEMP/Claude.zip" /Applications
           curl -fsSL https://claude.ai/install.sh | bash
       - name: Run it under Furci
-        run: go test -tags realclaude -run 'TestReal(Desktop|Terminal|SignIn)' -v -timeout 45m ./internal/platform/
+        run: go test -tags realclaude -run 'TestReal(Desktop|Terminal|SignIn)' -v -timeout 25m ./internal/platform/
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: failure()
         with:
           name: screenshots-macos
           path: out
