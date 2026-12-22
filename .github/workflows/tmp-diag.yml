@@ -4,15 +4,11 @@ on:
     branches: [claude/furci-real-claude]
 permissions:
   contents: read
-concurrency:
-  group: real-claude
-  cancel-in-progress: true
 jobs:
   macos:
     runs-on: macos-15-intel
-    timeout-minutes: 75
+    timeout-minutes: 30
     env:
-      OUT: ${{ github.workspace }}/out
       REAL_CLAUDE_OUT: ${{ github.workspace }}/out
     steps:
       - uses: actions/checkout@v4
@@ -20,38 +16,25 @@ jobs:
         with:
           go-version: "1.27.x"
       - run: mkdir -p out && npm i -g @anthropic-ai/claude-code && go test -c -tags realclaude -o platform.test ./internal/platform/
-      - name: real browser
-        timeout-minutes: 8
-        continue-on-error: true
-        run: cd internal/platform && ../../platform.test -test.run 'TestRealBrowser|TestProxyByPolicy|TestStartBrowser' -test.v -test.timeout 7m 2>&1 | tee ../../out/browser.log
       - name: sign-in
         timeout-minutes: 8
         continue-on-error: true
         run: cd internal/platform && ../../platform.test -test.run 'TestRealSignIn' -test.v -test.timeout 7m 2>&1 | tee ../../out/signin.log
-      - name: front
-        timeout-minutes: 8
+      - name: switches from a sandbox
+        timeout-minutes: 3
         continue-on-error: true
-        run: cd internal/platform && ../../platform.test -test.run 'TestTmpFront' -test.v -test.timeout 7m 2>&1 | tee ../../out/front.log
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: first
-          path: out
-          retention-days: 3
-      - name: Install Claude
         run: |
-          releases=https://downloads.claude.ai/releases/darwin/universal
-          current=$(curl -fsS "$releases/.latest" | jq -r '"\(.version)/Claude-\(.hash)"')
-          curl -fsS -o "$RUNNER_TEMP/Claude.zip" "$releases/$current.zip"
-          ditto -x -k "$RUNNER_TEMP/Claude.zip" /Applications
-          curl -fsSL https://claude.ai/install.sh | bash
-      - name: the weekly test
-        timeout-minutes: 40
-        continue-on-error: true
-        run: time go test -tags realclaude -run 'TestReal(Desktop|Terminal)' -v -timeout 38m ./internal/platform/ 2>&1 | tee out/weekly.log
+          pkill -x "Google Chrome"; sleep 2
+          for how in "" "sandbox-exec -p (version%1)(allow%default)(deny%network-outbound(remote%ip%\"*:*\"))"; do
+            set --; for w in $how; do set -- "$@" "$(echo "$w" | tr % ' ')"; done
+            echo "== with: $*"
+            "$@" /usr/bin/open -n -a "/Applications/Google Chrome.app" --args --user-data-dir=$RUNNER_TEMP/x$# --no-first-run about:blank; echo "exit $?"
+            sleep 4; ps -axo pid,command | grep 'MacOS/Google Chrome' | grep -v grep | cut -c1-200
+            pkill -x "Google Chrome"; sleep 3
+          done 2>&1 | tee out/sandbox.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: second
+          name: signin
           path: out
           retention-days: 3

@@ -86,7 +86,7 @@ Claude 桌面端在**检查和下载更新**时不理会 Furci，只认系统代
 
 复制过 Claude 的链接再点「登录 / 网页版」，会直接打开那个链接；再点一次，打开的是 claude.ai。
 
-这个窗口借用你电脑上的 Chrome、Edge、Brave 或 Vivaldi（Windows 自带 Edge；Safari 和火狐不支持），但和你平时的浏览器互不影响。登录一次，下次打开还在。
+这个窗口借用你电脑上的 Chrome、Edge、Brave 或 Vivaldi（Windows 自带 Edge；Safari 和火狐不支持），但和你平时的浏览器互不影响。登录一次，下次打开还在。刚装好、还没打开过的浏览器，Mac 会先问要不要打开它，点「打开」。
 
 Windows 上，网页看到的是电脑自己的时区，这一项 Furci 改不了。想让它和线路一致，可以在 Windows 的「设置」→「时间和语言」里改时区。Claude 桌面端不受影响，它的时区由 Furci 设定。
 
