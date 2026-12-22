@@ -2,16 +2,16 @@
 
 > 原名 Claude Guard，自 v1.4.6 起改名 Furci。
 
-仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude` 及 VS Code / Cursor / Windsurf 内置 Claude Code 插件）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.5.1`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
+仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude` 及 VS Code / Cursor / Windsurf 内置 Claude Code 插件）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.5.2`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
 基于 `Go 1.27 + egoist/mygo` 原生 GPU 视图与系统托盘构建（`CGO_ENABLED=0`，无 WebView 进程；后台守护由系统网络事件驱动，不修改系统全局代理或路由，与本机代理工具零冲突）。
 
 ---
 
-## 一、核心能力（v1.5.1）
+## 一、核心能力（v1.5.2）
 
 1. **双通道零冲突架构 + 多节点池测速择优与同国容灾**
    - **专属静态 IP 模式**：支持粘贴 `gate.isp.example:10002:<账号>:<密码>` 等格式静态住宅/ISP 节点或 `cg1://` 加密激活码，由本地隔离回环中转（`127.0.0.1:17890+`）单独供给 Claude，不改系统代理、不开虚拟网卡。
-   - **多节点池自动择优与主备故障切换**：支持导入多个候选静态 IP 或 `cg1://` 激活码，按 **70% IP 纯净度 + 30% 延迟** 并发测速评分，采用防关联粘性切换策略（当前节点健康时仅当候选节点高出 18 分以上才切换），并自动配对同国家合规节点作为备用容灾。
+   - **多节点池自动择优与主备故障切换**：支持导入多个候选静态 IP 或 `cg1://` 激活码，按 **70% IP 纯净度 + 30% 延迟** 并发测速评分，采用防关联粘性切换策略（当前节点健康时仅当候选节点高出 18 分以上才切换），并自动配对同国家合规节点作为备用容灾；只有 Claude 自己的网站连续 3 次连不上才切到备用节点，其他网站连不上不影响出口 IP。
    - **智能防冲突拨号**：本机运行 Clash / Shadowrocket / v2rayN 时可自动借道前置穿墙并从专属美/日纯净静态 IP 落地；借道连不上节点时（如 FlClash / Clash 当前线路到不了该节点）自动改走直连，5 分钟后再优先试借道；无本地代理时自动直连上游专线；亦支持直接复用本地代理端口（识别 HTTP / SOCKS5 / Mixed 协议与默认路由 TUN）。
 2. **Claude 专属域名锁、凭证密文保护与 Ed25519 签名更新**
    - **Claude 域名白名单锁（防跑流量）**：启用后本地中转仅放行 `claude.ai`、`anthropic.com`、登录鉴权与连通探测等 Claude 生态必需域名，拦截无关流量，并持久化统计今日流量、累计流量与拦截请求数。
@@ -77,7 +77,7 @@ chmod +x ./scripts/bundle-ip.sh
 # 5. 自动更新：生成 Ed25519 更新密钥（一次性）；之后把版本号改动合并到 main，CI 通过后自动打 tag、构建、签名并发布
 #    （改 mygo.json 与 internal/core/types.go 的版本号，更新内容写在 docs/releases/v<版本号>.md）
 go run ./cmd/furci gen-update-key
-git tag -a v1.5.1 -F docs/releases/v1.5.1.md && git push origin v1.5.1   # 也可手动打 tag 发版
+git tag -a v1.5.2 -F docs/releases/v1.5.2.md && git push origin v1.5.2   # 也可手动打 tag 发版
 # 本地构建时内置更新源：UPDATE_MANIFEST_URL=... UPDATE_PUBLIC_KEY=... ./scripts/package.sh
 # 完整步骤（发布位置、仓库变量与密钥、老版本过渡）见 docs/UPDATES.md
 ```
