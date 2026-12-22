@@ -1,0 +1,85 @@
+name: Real Claude
+
+on:
+  push:
+    branches: [claude/furci-real-claude]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-claude-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Claude on Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      REAL_CLAUDE_OUT: ${{ github.workspace }}\out
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+      - name: Look around
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force $env:REAL_CLAUDE_OUT | Out-Null
+          "user $(whoami), session $([Diagnostics.Process]::GetCurrentProcess().SessionId), interactive $([Environment]::UserInteractive)"
+          Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System | Select EnableLUA, ConsentPromptBehaviorAdmin | Format-List
+          Get-Process explorer, dwm -ErrorAction SilentlyContinue | Format-Table Id, SessionId, Name
+          Get-NetFirewallProfile | Format-Table Name, Enabled
+          Get-NetIPAddress | Format-Table InterfaceAlias, AddressFamily, PrefixOrigin
+          winget --version
+          winget show --id Anthropic.Claude --accept-source-agreements --disable-interactivity
+          winget show --id Anthropic.Claude --versions --disable-interactivity | Select -First 15
+          npm config get prefix
+      - name: Install Claude
+        shell: pwsh
+        run: |
+          npm i -g @anthropic-ai/claude-code
+          winget install --id Anthropic.Claude --accept-source-agreements --accept-package-agreements --disable-interactivity
+          "winget: $LASTEXITCODE"
+          $global:LASTEXITCODE = 0
+      - name: What was installed
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Get-AppxPackage *Claude* | Format-List Name, PackageFullName, InstallLocation, Version, SignatureKind, Status
+          Get-ChildItem $env:LOCALAPPDATA\AnthropicClaude -ErrorAction SilentlyContinue | Format-Table Name, Length
+          Get-Service *cowork* -ErrorAction SilentlyContinue | Format-List *
+          Get-CimInstance Win32_Process -Filter "Name like '%claude%' or Name like '%cowork%'" | Format-List ProcessId, ParentProcessId, CommandLine
+          Get-ChildItem (npm root -g)\@anthropic-ai -Recurse -Depth 2 | Format-Table FullName, Length
+          Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice' -ErrorAction SilentlyContinue | Format-List ProgId
+      - name: Record in other ways too
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          logman create trace furci-net -ow -o "$env:RUNNER_TEMP\net.etl" -p "Microsoft-Windows-Kernel-Network" 0x30 0x5 -nb 64 256 -bs 256 -ets
+          pktmon filter remove
+          pktmon filter add dns -p 53
+          pktmon filter add https -p 443
+          pktmon start --capture --comp nics --pkt-size 0 --file-name "$env:RUNNER_TEMP\pkt.etl" --file-size 1024
+      - name: Run it under Furci
+        shell: pwsh
+        run: go test -tags realclaude -run TestReal -v -timeout 25m ./internal/platform/
+      - name: Collect
+        if: always()
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          logman stop furci-net -ets
+          pktmon stop
+          pktmon etl2pcap "$env:RUNNER_TEMP\pkt.etl" --out "$env:RUNNER_TEMP\pkt.pcapng"
+          tracerpt "$env:RUNNER_TEMP\net.etl" -o "$env:REAL_CLAUDE_OUT\kernel-network.csv" -of CSV -y | Select -Last 5
+          Get-ChildItem $env:RUNNER_TEMP\*.etl, $env:RUNNER_TEMP\*.pcapng | Format-Table Name, Length
+          Get-ChildItem -Recurse -Filter *.log $env:LOCALAPPDATA\Claude, $env:APPDATA\Claude, $env:LOCALAPPDATA\Packages\Claude_* -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName; Copy-Item $_.FullName (Join-Path $env:REAL_CLAUDE_OUT ("log-" + $_.Name)) }
+          Compress-Archive "$env:REAL_CLAUDE_OUT\kernel-network.csv" "$env:REAL_CLAUDE_OUT\kernel-network.zip"; Remove-Item "$env:REAL_CLAUDE_OUT\kernel-network.csv"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows
+          path: out
