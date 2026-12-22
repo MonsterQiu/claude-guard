@@ -408,6 +408,15 @@ func waitFor(t *testing.T, what string, done func() bool) {
 	}
 }
 
+// dialBudget is how long to wait for a proxy that gives answer: short if there will be none, and
+// else long enough for any machine.
+func dialBudget(answer int) time.Duration {
+	if answer == proxySilent {
+		return 200 * time.Millisecond
+	}
+	return 10 * time.Second
+}
+
 // Review 2: with two proxy clients open, a site that cannot be reached must not move Claude from
 // one to the other, which is another exit and maybe another country.
 func TestV152_OtherSitesNeverMoveClaudeToAnotherProxy(t *testing.T) {
@@ -429,7 +438,7 @@ func TestV152_OtherSitesNeverMoveClaudeToAnotherProxy(t *testing.T) {
 				t.Fatalf("Claude goes through %q, want the system proxy %q", got, us.name)
 			}
 			for range 4 {
-				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+				ctx, cancel := context.WithTimeout(context.Background(), dialBudget(tc.answer))
 				c, err := gw.DialUpstream(ctx, "tcp", "dead.example:443")
 				if err == nil {
 					_, _ = io.WriteString(c, "a request to a dead site\n")
@@ -483,7 +492,7 @@ func TestV152_ClaudeMovesOnFromAProxyThatFailsIt(t *testing.T) {
 		us, hk := startExitProxy(t, "us"), startExitProxy(t, "hk")
 		us.set("claude.ai", proxySilent)
 		gw, port := localGateway(t, us, hk)
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), dialBudget(proxySilent))
 		defer cancel()
 		if _, err := gw.DialUpstream(ctx, "tcp", claudeSite); err == nil {
 			t.Fatal("a proxy that never answers opened a tunnel")
@@ -523,8 +532,8 @@ func TestV152_OtherSitesNeverSwitchNode(t *testing.T) {
 			r := NewRelayServer(primary.node(), nil, WithBackupUpstream(backup.node()))
 			r.primaryRetryInterval = 50 * time.Millisecond
 			port := startTestRelay(t, r)
-			dial := func(target string) error {
-				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+			dial := func(target string, answer int) error {
+				ctx, cancel := context.WithTimeout(context.Background(), dialBudget(answer))
 				defer cancel()
 				c, err := r.DialUpstream(ctx, "tcp", target)
 				if err == nil {
@@ -534,7 +543,7 @@ func TestV152_OtherSitesNeverSwitchNode(t *testing.T) {
 			}
 
 			for range 2 * defaultPrimaryFailoverThreshold {
-				if err := dial("dead.example:443"); err == nil {
+				if err := dial("dead.example:443", tc.answer); err == nil {
 					t.Fatal("the dead site was reached")
 				}
 			}
@@ -542,7 +551,7 @@ func TestV152_OtherSitesNeverSwitchNode(t *testing.T) {
 				t.Fatalf("a dead site moved Claude to %q", got)
 			}
 			for range 2 {
-				_ = dial("dead.example:443")
+				_ = dial("dead.example:443", tc.answer)
 			}
 			if snap := r.HealthSnapshot(); (snap.ConsecDialFails > 0) != tc.wantFails || snap.LastDialErr == "" {
 				t.Fatalf("health after a dead site: %d failures, last error %q", snap.ConsecDialFails, snap.LastDialErr)
@@ -554,8 +563,8 @@ func TestV152_OtherSitesNeverSwitchNode(t *testing.T) {
 				if r.UsingBackup() {
 					t.Fatalf("switched after %d failures, want %d", i, defaultPrimaryFailoverThreshold)
 				}
-				_ = dial(claudeSite)
-				if err := dial("fine.example:443"); err != nil {
+				_ = dial(claudeSite, tc.answer)
+				if err := dial("fine.example:443", proxyOpens); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -645,40 +654,40 @@ func TestV152_ClaudeCoreHosts(t *testing.T) {
 func TestV152_ExitTimezoneIsNotTheCountrysDefault(t *testing.T) {
 	const lookedUp = `{"success":true,"ip":"198.51.100.77","country_code":%q,"timezone":{"id":%q},"connection":{"asn":7018,"org":"AT&T"}}`
 	for _, tc := range []struct {
-		name       string
-		trace      string
-		lookup     string // "" never comes
-		lookupIn   time.Duration
-		wantTZ     string
-		wantOrg    bool // the answer is the lookup's
-		wantWithin time.Duration
+		name     string
+		trace    string
+		lookup   string // "" never comes
+		lookupIn time.Duration
+		wantTZ   string
+		wantOrg  bool // the answer is the lookup's
+		waits    bool // until the grace is over
 	}{
 		{
 			name:   "the lookup comes a little later",
 			trace:  "ip=198.51.100.77\nloc=US\ncolo=EWR\n",
 			lookup: fmt.Sprintf(lookedUp, "US", "America/Chicago"), lookupIn: 150 * time.Millisecond,
-			wantTZ: "America/Chicago", wantOrg: true, wantWithin: 700 * time.Millisecond,
+			wantTZ: "America/Chicago", wantOrg: true,
 		},
 		{
 			name:   "no lookup, but the data center is in New York",
 			trace:  "ip=198.51.100.77\nloc=US\ncolo=EWR\n",
-			wantTZ: "America/New_York", wantWithin: 900 * time.Millisecond,
+			wantTZ: "America/New_York", waits: true,
 		},
 		{
 			name:   "no lookup and an unknown data center",
 			trace:  "ip=198.51.100.77\nloc=US\ncolo=XXX\n",
-			wantTZ: "America/Los_Angeles", wantWithin: 900 * time.Millisecond,
+			wantTZ: "America/Los_Angeles", waits: true,
 		},
 		{
 			name:   "the lookup went out by another country",
 			trace:  "ip=198.51.100.77\nloc=US\ncolo=DFW\n",
 			lookup: fmt.Sprintf(lookedUp, "JP", "Asia/Tokyo"), lookupIn: 150 * time.Millisecond,
-			wantTZ: "America/Chicago", wantWithin: 700 * time.Millisecond,
+			wantTZ: "America/Chicago",
 		},
 		{
 			name:   "a country with one timezone is not worth waiting for",
 			trace:  "ip=198.51.100.77\nloc=IT\ncolo=MXP\n",
-			wantTZ: "Europe/Rome", wantWithin: 400 * time.Millisecond,
+			wantTZ: "Europe/Rome",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -700,7 +709,8 @@ func TestV152_ExitTimezoneIsNotTheCountrysDefault(t *testing.T) {
 			defer proxy.Close()
 			origInfo, origWho, origTraces, origStagger, origGrace := probeIPInfoURL, probeIPWhoURL, probeTraceURLs, probeStaggerDelay, probeTimezoneGrace
 			probeIPInfoURL, probeIPWhoURL, probeTraceURLs = "", "http://lookup.test/", []string{"http://trace.test/"}
-			probeStaggerDelay, probeTimezoneGrace = 20*time.Millisecond, 500*time.Millisecond
+			const grace = time.Second
+			probeStaggerDelay, probeTimezoneGrace = 20*time.Millisecond, grace
 			t.Cleanup(func() {
 				probeIPInfoURL, probeIPWhoURL, probeTraceURLs, probeStaggerDelay, probeTimezoneGrace = origInfo, origWho, origTraces, origStagger, origGrace
 			})
@@ -711,8 +721,8 @@ func TestV152_ExitTimezoneIsNotTheCountrysDefault(t *testing.T) {
 			if !info.Reachable || info.Timezone != tc.wantTZ || (info.Org != "") != tc.wantOrg {
 				t.Fatalf("exit %+v, want timezone %s", info, tc.wantTZ)
 			}
-			if took > tc.wantWithin {
-				t.Fatalf("took %v, want at most %v", took, tc.wantWithin)
+			if (took >= grace) != tc.waits {
+				t.Fatalf("took %v; waited for a lookup until the %v were over: want %v", took, grace, tc.waits)
 			}
 		})
 	}

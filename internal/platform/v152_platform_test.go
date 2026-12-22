@@ -83,15 +83,15 @@ func TestV152_TerminalCommandUsesTheAppsRelay(t *testing.T) {
 	}
 
 	// Without the app the command does start a relay, but no one else may count on it.
-	app.Stop()
+	core.ClearRelayState()
 	alone := testController()
 	alone.shortLived = true
 	defer alone.Shutdown()
 	if _, err := alone.ensureRelayRunning(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := core.LoadRelayState(); alone.relay == nil || st != recorded {
-		t.Fatalf("own relay %v, relay.json %+v", alone.relay != nil, st)
+	if st, ok := core.LoadRelayState(); alone.relay == nil || ok {
+		t.Fatalf("own relay %v, relay.json %+v; want one, but not on record", alone.relay != nil, st)
 	}
 }
 
