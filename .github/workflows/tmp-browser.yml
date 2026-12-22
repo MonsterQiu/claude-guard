@@ -30,3 +30,29 @@ jobs:
         with:
           go-version: "1.27.x"
       - run: go test -v -run 'TestRealBrowser' -timeout 8m ./internal/platform/
+  timezone:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    defaults:
+      run:
+        shell: bash
+        working-directory: .github/tz-check
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm i --no-audit --no-fund electron@latest
+      - run: |
+          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a npx electron --no-sandbox .; else npx electron .; fi; }
+          run
+          TZ=America/New_York run
+          TZ=Asia/Tokyo run
+      - if: runner.os == 'Windows'
+        run: |
+          tzutil //g
+          TZ=America/New_York node -e "console.log('node', Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(2026,6,1).getTimezoneOffset())"
+          npm i -g @anthropic-ai/claude-code > /dev/null
+          tzutil //s "China Standard Time"
+          TZ=America/New_York npx electron .
