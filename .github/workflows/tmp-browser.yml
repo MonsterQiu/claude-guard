@@ -1,0 +1,25 @@
+name: Temporary browser check
+on:
+  push:
+    branches: [claude/furci-v1.6.0]
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 14
+    env:
+      OUT: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+      - run: mkdir -p out && go test -v -run 'TestTmpFront|TestRealBrowser|TestProxyByPolicy' -timeout 8m ./internal/platform/
+      - if: always()
+        run: go test ./internal/platform/ ./internal/core/ ./internal/ui/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: out
