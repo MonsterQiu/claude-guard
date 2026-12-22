@@ -1,8 +1,9 @@
 name: CI
 
+# Once per change: on the pull request, and again on main, where it leads to the release.
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
 
 jobs:
