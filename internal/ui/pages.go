@@ -217,6 +217,8 @@ func guardDesktopTakeoverText(platform string) (label, tooltip string) {
 	return "接管从 Dock 或桌面直接打开的 Claude", "从 Dock 或桌面直接打开 Claude 时自动加上保护"
 }
 
+// isWindowsNpmClaudeCLI reports whether the claude in the terminal is still the script npm installed
+// before Claude Code became a program, which the kernel filters cannot cover.
 func isWindowsNpmClaudeCLI(s core.StatusSnapshot) bool {
 	if s.Platform != "windows" && runtime.GOOS != "windows" {
 		return false
@@ -849,8 +851,9 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 	})
 
 	section(c, p, "终端与编辑器", nil, func() {
+		oldNpm := isWindowsNpmClaudeCLI(d.snap)
 		cliTrailing := func() {
-			if d.snap.ClaudeCLIPath != "" {
+			if d.snap.ClaudeCLIPath != "" && !oldNpm { // which has more to say than its path
 				valueText(c, p, d.snap.ClaudeCLIPath, true, p.tertiary).Tooltip(d.snap.ClaudeCLIPath)
 			}
 			switch {
@@ -862,8 +865,8 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 				badge(c, p, toneNeutral, "直连")
 			}
 		}
-		if isWindowsNpmClaudeCLI(d.snap) {
-			descRow(c, p, "终端 claude", "npm 脚本版（代理锁 + 启动预检；建议安装原生 claude.exe 以启用 WFP 内核锁）", cliTrailing)
+		if oldNpm {
+			descRow(c, p, "终端 claude", "旧的 npm 脚本版，内核级拦截管不到它；更新 Claude Code 后即可", cliTrailing)
 		} else {
 			row(c, p, "终端 claude", cliTrailing)
 		}

@@ -8,7 +8,7 @@ import (
 // Version is the dev-build fallback; release builds inject the version via
 // -ldflags "-X furci/internal/core.Version=…" (scripts/package.sh),
 // taken from the git tag or mygo.json.
-var Version = "1.5.2"
+var Version = "1.5.3"
 
 const (
 	TimezoneAuto   = "auto"
@@ -219,6 +219,14 @@ type RelayHealthSnapshot struct {
 	SoftBlocked        bool      `json:"softBlocked"`
 }
 
+// ActiveLocalProxy returns the local proxy ("host:port") the relay last went through, "" if none.
+func (h RelayHealthSnapshot) ActiveLocalProxy() string {
+	if h.ActiveLocalPort <= 0 {
+		return ""
+	}
+	return ProxyProfile{Host: h.ActiveLocalHost, Port: h.ActiveLocalPort}.Addr()
+}
+
 // PresetBundle represents an out-of-the-box IP bundle packaged by a distributor into preset.json or binary trailer.
 type PresetBundle struct {
 	BundleID             string           `json:"bundleId"`
@@ -337,6 +345,9 @@ type ExitInfo struct {
 	Message       string        `json:"message"`
 	LatencyMillis int64         `json:"latencyMs"`
 	Protocol      ProxyProtocol `json:"protocol"`
+
+	// Via is the local proxy ("host:port") this is the exit of, in ChannelLocal, as far as known.
+	Via string `json:"via,omitempty"`
 }
 
 // DisplayIP returns the full unmasked exit IP when available, falling back to MaskedIP.

@@ -1337,6 +1337,32 @@ func (r *RelayServer) blamesLocalProxy(routeKey string, err error, timedOut bool
 	return st.refusals >= claudeRefusalThreshold
 }
 
+// orderLocalProfiles returns the usable ones of profiles in the order the gateway tries them: those
+// that failed a moment ago come last.
+func (r *RelayServer) orderLocalProfiles(profiles []ProxyProfile) []ProxyProfile {
+	var ordered, cooled []ProxyProfile
+	for _, p := range profiles {
+		switch {
+		case !p.IsUsable():
+		case r.isLocalProxyBackedOff(p.Addr()):
+			cooled = append(cooled, p)
+		default:
+			ordered = append(ordered, p)
+		}
+	}
+	return append(ordered, cooled...)
+}
+
+// NextLocalProxy returns the local proxy ("host:port") the gateway would try first for a new
+// connection now, "" if there is none.
+func (r *RelayServer) NextLocalProxy() string {
+	ordered := r.orderLocalProfiles(r.discoverLocalProfiles(context.Background(), r.Port()))
+	if len(ordered) == 0 {
+		return ""
+	}
+	return ordered[0].Addr()
+}
+
 func (r *RelayServer) dialLocalGatewayTarget(ctx context.Context, targetAddr string) (net.Conn, error) {
 	selfPort := r.Port()
 	profiles := r.discoverLocalProfiles(ctx, selfPort)
@@ -1347,19 +1373,11 @@ func (r *RelayServer) dialLocalGatewayTarget(ctx context.Context, targetAddr str
 		return nil, ctx.Err()
 	}
 
-	var usable []ProxyProfile
-	var authRequired []ProxyProfile
-	for _, p := range profiles {
-		if p.IsUsable() {
-			usable = append(usable, p)
-		} else if p.RequiresAuth && !p.SelfLoop {
-			authRequired = append(authRequired, p)
-		}
-	}
-
-	if len(usable) == 0 {
-		if len(authRequired) > 0 {
-			err := fmt.Errorf("本地代理 %s 需要账号密码认证", authRequired[0].Addr())
+	ordered := r.orderLocalProfiles(profiles)
+	if len(ordered) == 0 {
+		needsAuth := func(p ProxyProfile) bool { return p.RequiresAuth && !p.SelfLoop }
+		if i := slices.IndexFunc(profiles, needsAuth); i >= 0 {
+			err := fmt.Errorf("本地代理 %s 需要账号密码认证", profiles[i].Addr())
 			if !isCallerCanceled(ctx) {
 				r.recordDialResult(err)
 			}
@@ -1371,18 +1389,6 @@ func (r *RelayServer) dialLocalGatewayTarget(ctx context.Context, targetAddr str
 		}
 		return nil, err
 	}
-
-	// Order healthy non-backed-off profiles before cooled-down fallback candidates.
-	ordered := make([]ProxyProfile, 0, len(usable))
-	var cooled []ProxyProfile
-	for _, p := range usable {
-		if r.isLocalProxyBackedOff(p.Addr()) {
-			cooled = append(cooled, p)
-		} else {
-			ordered = append(ordered, p)
-		}
-	}
-	ordered = append(ordered, cooled...)
 
 	var lastErr error
 	for i, prof := range ordered {
@@ -2551,21 +2557,32 @@ func (r *RelayServer) buildUpstreamTLSConfig(u UpstreamConfig) *tls.Config {
 	return cfg
 }
 
+// matchesSPKIPin reports whether pin is that of the server's own certificate, the first of certs, or
+// of one among them that issued it. The server had to show that it holds the key of its own only;
+// any other it sends along proves nothing by itself, as certificates are public.
 func matchesSPKIPin(certs []*x509.Certificate, pin string) bool {
 	want, ok := decodeSPKIPin(pin)
 	if !ok {
 		return false
 	}
-	for _, cert := range certs {
-		if cert == nil {
-			continue
-		}
+	i := slices.IndexFunc(certs, func(cert *x509.Certificate) bool {
 		sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-		if slices.Equal(sum[:], want) {
-			return true
-		}
+		return slices.Equal(sum[:], want)
+	})
+	if i <= 0 {
+		return i == 0
 	}
-	return false
+	issuer, others := x509.NewCertPool(), x509.NewCertPool()
+	issuer.AddCert(certs[i])
+	for _, cert := range certs[1:] {
+		others.AddCert(cert)
+	}
+	_, err := certs[0].Verify(x509.VerifyOptions{
+		Roots:         issuer,
+		Intermediates: others,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	})
+	return err == nil
 }
 
 func decodeSPKIPin(pin string) ([]byte, bool) {

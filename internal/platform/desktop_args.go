@@ -211,7 +211,7 @@ func parseWindowsClaudeRunState(cimOutput string, selfPID int, verifiedPIDs map[
 
 	var procs []winProc
 	for _, rawLine := range strings.Split(cimOutput, "\n") {
-		line := strings.TrimSpace(rawLine)
+		line := strings.Trim(rawLine, " \r") // a command line that cannot be read leaves a tab at the end
 		if line == "" {
 			continue
 		}

@@ -392,12 +392,20 @@ func (w *windowsAdapter) IsKernelAutoTaskInstalled() bool {
 	return installed
 }
 
+// discoverClaudePaths lists the Claude programs on this machine for the kernel filters to name: in
+// the terminal, the desktop app and the editors, each also by its final path.
 func (w *windowsAdapter) discoverClaudePaths() []string {
 	var paths []string
 	if cli := w.FindRealClaudeCLI(core.BinDir()); cli != "" {
 		paths = append(paths, cli)
 	}
 	paths = append(paths, w.discoverClaudeDesktopExePaths()...)
+	paths = append(paths, ideClaudePaths(w.IDEWrapperPath())...)
+	for _, p := range paths[:len(paths):len(paths)] {
+		if final := finalWinPath(p); final != "" {
+			paths = append(paths, final)
+		}
+	}
 	return validWFPExePaths(paths)
 }
 
@@ -545,6 +553,9 @@ func (w *windowsAdapter) StartElevatedFirewall(selfExe string, claudePaths []str
 	merged = append(merged, w.discoverClaudePaths()...)
 	exePaths := validWFPExePaths(merged)
 	if len(exePaths) == 0 {
+		if isWindowsScript(w.FindRealClaudeCLI(core.BinDir())) {
+			return errors.New(scriptCLINote)
+		}
 		return fmt.Errorf("未找到可挂载内核规则的 Claude.exe 程序")
 	}
 	selfClean, err := ValidateWindowsTaskExePath(selfExe)

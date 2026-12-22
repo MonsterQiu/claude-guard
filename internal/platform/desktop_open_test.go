@@ -65,7 +65,8 @@ func TestOpenClaudeDesktopInteractivePromptsAndFocus(t *testing.T) {
 	t.Setenv("FURCI_HOME", t.TempDir())
 	t.Setenv("FURCI_SKIP_RC", "1")
 
-	port := listenLoopback(t)
+	port, _ := startMockHTTPConnectProxy(t)
+	site := startEchoTarget(t)
 	cfg := core.DefaultConfig()
 	cfg.Enabled = true
 	cfg.AutoPort = false
@@ -91,8 +92,14 @@ func TestOpenClaudeDesktopInteractivePromptsAndFocus(t *testing.T) {
 	adapter := &interactiveOpenAdapter{}
 	ctrl := &Controller{
 		adapter: adapter,
-		probeExitFn: func(context.Context, int) core.ExitInfo {
+		probeExitFn: func(_ context.Context, port int) core.ExitInfo {
 			probeHits.Add(1)
+			conn, _, err := dialHTTPConnect(port, site) // a check goes through the gateway
+			if err != nil {
+				t.Error(err)
+				return core.ExitInfo{}
+			}
+			conn.Close()
 			return usExit
 		},
 		domainTraceFn: func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
