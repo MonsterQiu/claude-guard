@@ -41,6 +41,7 @@ Furci：Go + mygo（自绘 GPU 界面，无 WebView）的 macOS / Windows 托盘
 
 - 云端环境：用名为 **furci** 的环境（全网络，启动脚本自动 `go mod download`）。
 - 应用不支持 Linux，但 `scripts/dev/linux.sh` 会临时替换一个平台层桩：
+  - `scripts/dev/linux.sh check`：对着桩做类型检查（CI 也会跑；给平台层 `Adapter` 加方法时，要同步改 `scripts/dev/_linuxstub/stub_linux.go`）；
   - `scripts/dev/linux.sh test`：跑 core / platform / UI 测试；
   - `scripts/dev/linux.sh preview`：把各页面渲染成 PNG 到 `dist/preview/`，改界面后用它截图核对。
 - 发布前检查（与 CI 相同）：`gofmt -l cmd internal` 为空；`darwin/arm64`、`darwin/amd64`、`windows/amd64` 下 `go vet ./...` 与 `go build ./cmd/furci`；`go test -race ./internal/core/...`。

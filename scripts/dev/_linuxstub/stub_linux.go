@@ -22,13 +22,19 @@ func LaunchIsolatedClaudeDesktop(appPath, userDataDir, proxyURL, effectiveTZ str
 }
 func execPassthrough(realClaude string, args []string) int { return 0 }
 
-func (linuxStub) DetectSystemProxyPort() int                                           { return 0 }
-func (linuxStub) DetectTunInterface() (string, bool)                                   { return "", false }
-func (linuxStub) KernelLockMode() string                                               { return "" }
-func (linuxStub) FindRealClaudeCLI(string) string                                      { return "" }
-func (linuxStub) FindClaudeDesktopApp() string                                         { return "" }
-func (linuxStub) IsClaudeDesktopRunning() bool                                         { return false }
-func (linuxStub) IsClaudeDesktopUnprotected() bool                                     { return false }
+func (linuxStub) DetectSystemProxyPort() int              { return 0 }
+func (linuxStub) DetectSystemProxies() []OSProxyCandidate { return nil }
+func (linuxStub) DetectLocalProxyAppName(int) string      { return "" }
+func (linuxStub) IsKernelWFPActive() bool                 { return false }
+func (linuxStub) DetectTunInterface() (string, bool)      { return "", false }
+func (linuxStub) KernelLockMode() string                  { return "" }
+func (linuxStub) FindRealClaudeCLI(string) string         { return "" }
+func (linuxStub) FindClaudeDesktopApp() string            { return "" }
+func (linuxStub) IsClaudeDesktopRunning() bool            { return false }
+func (linuxStub) IsClaudeDesktopUnprotected() bool        { return false }
+func (linuxStub) InspectClaudeDesktop(string, int, string) ClaudeDesktopRunState {
+	return ClaudeDesktopRunState{}
+}
 func (linuxStub) TerminateClaudeDesktop() bool                                         { return false }
 func (linuxStub) IDEWrapperPath() string                                               { return "" }
 func (linuxStub) InstallCLIShim(string) error                                          { return nil }
@@ -41,6 +47,7 @@ func (linuxStub) FreezeClaudeDesktop() bool                                     
 func (linuxStub) ThawClaudeDesktop() bool                                              { return false }
 func (linuxStub) ExecProtectedClaudeCLI(string, []string, int, string, bool, bool) int { return 0 }
 func (linuxStub) LaunchClaudeDesktopSafe(string, int, string, string, bool) error      { return nil }
+func (linuxStub) RestartClaudeDesktopSafe(string, int, string, string, bool) error     { return nil }
 func (linuxStub) WatchNetworkChanges(context.Context, chan<- struct{})                 {}
 func (linuxStub) TestDirectLeakBlocked(context.Context, int) (core.LeakCheck, string) {
 	return core.LeakCheck(0), ""
@@ -53,6 +60,6 @@ func (linuxStub) StartElevatedFirewall(string, []string) error { return nil }
 func (linuxStub) IsKernelAutoTaskInstalled() bool              { return false }
 func (linuxStub) SetKernelAutoTask(bool) error                 { return nil }
 
-func RunWFPHolder([]string) int                  { return 1 }
-func RunWFPDaemon([]string) int                  { return 1 }
+func RunWFPHolder([]string) int                    { return 1 }
+func RunWFPDaemon([]string) int                    { return 1 }
 func RunWFPDaemonIfRequested([]string) (int, bool) { return 0, false }

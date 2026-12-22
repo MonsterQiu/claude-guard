@@ -508,7 +508,7 @@ func TestRelayPerRouteProtocolCacheAndSelfHealingUnderTUN(t *testing.T) {
 	)
 	relay.chainAttemptTimeout = 300 * time.Millisecond
 	relay.lookupIPFn = func(context.Context, string) ([]net.IPAddr, error) {
-		return []net.IPAddr{{IP: net.ParseIP("149.34.251.120")}}, nil // real IP (always-real-ip)
+		return []net.IPAddr{{IP: net.ParseIP("203.0.113.120")}}, nil // real IP (always-real-ip)
 	}
 	relay.dialDirectFn = func(ctx context.Context, _ string) (net.Conn, error) {
 		var d net.Dialer

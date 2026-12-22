@@ -3,6 +3,8 @@
 # Furci does not support: a stub platform adapter is overlaid on
 # internal/platform for these runs only, never for a real build.
 #
+#   scripts/dev/linux.sh check             vet every package against the stub (CI runs this, so
+#                                          that a new Adapter method cannot leave the stub behind)
 #   scripts/dev/linux.sh test              go test the core, platform and UI packages
 #   scripts/dev/linux.sh preview [dir]     render every page to PNG (default dist/preview)
 set -euo pipefail
@@ -16,6 +18,9 @@ JSON
 cd "$root"
 
 case "${1:-test}" in
+check)
+	go vet -overlay "$tmp/overlay.json" ./...
+	;;
 test)
 	go test -overlay "$tmp/overlay.json" ./internal/...
 	;;
@@ -27,7 +32,7 @@ preview)
 	echo "previews in $out"
 	;;
 *)
-	sed -n '2,8p' "$0"
+	sed -n '2,9p' "$0"
 	exit 2
 	;;
 esac
