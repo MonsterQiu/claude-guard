@@ -13,11 +13,18 @@ var (
 	reDiagCGToken    = regexp.MustCompile(`(?i)\bcg1://[^\s,;'"` + "`" + `)\]]+`)
 	reDiagSealed     = regexp.MustCompile(`(?i)\benc1:[^\s,;'"` + "`" + `)\]]+`)
 	reDiagSchemeAuth = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@`)
-	reDiagBareAuth   = regexp.MustCompile(`([^\s/@:]+:[^\s/@]+)@([a-zA-Z0-9.\[\]:-]+)`)
+	reDiagBareAuth   = regexp.MustCompile(`([^\s/@:]+:/?[^\s/]\S*)@([a-zA-Z0-9.\[\]:-]+)`) // not a scheme, whose colon has // after it
 	reDiagAuthHeader = regexp.MustCompile(`(?i)(proxy-authorization|authorization)\s*:\s*(basic|bearer)\s+[^\s,;)\]]+`)
 	reDiagKVSecret   = regexp.MustCompile(`(?i)\b(password|passwd|pwd|pass|secret|token|api[_-]?key)\s*([=:])\s*([^\s,;'"` + "`" + `)\]]+)`)
-	reDiagIPv4       = regexp.MustCompile(`\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b`)
+	reDiagIPv4       = regexp.MustCompile(`\d{1,3}(?:\.\d{1,3}){3}`) // also within a node's name, as in "US_203.0.113.9"
 	reDiagIPv6Cand   = regexp.MustCompile(`[0-9a-fA-F:]{2,}`)
+	reDiagLink       = regexp.MustCompile(`(?i)(https?://)[^\s"'<>，。；、）」]+`)
+	// reDiagColonAuth matches the end of a host:port:user:pass that runs into the text around it.
+	reDiagColonAuth = regexp.MustCompile(`(:\d{2,5}):[^\s:]+:\S+`)
+	reDiagDomain    = regexp.MustCompile(`(?i)(?:[a-z0-9_-]+\.)+[a-z][a-z0-9_-]+`)
+	// reDiagNotDomain matches what only looks like a domain name: files, "Client.Timeout" in Go's
+	// errors, and the network adapter of Clash.Meta.
+	reDiagNotDomain = regexp.MustCompile(`(?i)\.(?:exe|dll|cmd|bat|ps1|js|jsonl?|log|txt|plist|dmg|timeout|meta)$|^(?:claude|furci)\.app$`)
 )
 
 // FormatSupportDiagReport builds a concise 8–12 line redacted plain-text diagnostic summary
@@ -212,7 +219,9 @@ func FormatSupportDiagReport(snap StatusSnapshot, purity *PurityResult, recentEv
 }
 
 // SanitizeDiagText scrubs raw IPv4/IPv6 addresses, proxy lines containing credentials,
-// URL userinfo, cg1:// activation codes, enc1: sealed blobs, and key-value secrets.
+// URL userinfo, cg1:// activation codes, enc1: sealed blobs, key-value secrets, links (that of
+// a subscription hands out its node) and domain names, which may be a node's, but for the
+// well-known ones of Claude and the exit probes.
 func SanitizeDiagText(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
@@ -226,6 +235,7 @@ func SanitizeDiagText(s string) string {
 	s = reDiagCGToken.ReplaceAllString(s, "cg1://[REDACTED]")
 	s = reDiagSealed.ReplaceAllString(s, "enc1:[REDACTED]")
 	s = reDiagAuthHeader.ReplaceAllString(s, "${1}: ${2} [REDACTED]")
+	s = reDiagLink.ReplaceAllString(s, "${1}[REDACTED]")
 
 	// 2. Scrub any proxy delivery token (host:port:user:pass, [ipv6]:port:user:pass, or scheme/bare auth@host:port)
 	// before generic @ regexes so passwords containing '@' are wiped in full.
@@ -248,9 +258,18 @@ func SanitizeDiagText(s string) string {
 	// 3. Scrub any remaining URL userinfo (e.g. non-proxy schemes or URLs without explicit port) and key=secret pairs
 	s = reDiagSchemeAuth.ReplaceAllString(s, "${1}[REDACTED]@")
 	s = reDiagBareAuth.ReplaceAllString(s, "[REDACTED]@${2}")
+	s = reDiagColonAuth.ReplaceAllString(s, "${1}:[REDACTED]")
 	s = reDiagKVSecret.ReplaceAllString(s, "${1}${2}[REDACTED]")
 
-	// 3. Mask any remaining raw IPv4 addresses
+	// 4. Hide the names of nodes
+	s = reDiagDomain.ReplaceAllStringFunc(s, func(m string) string {
+		if IsClaudeEcosystemHost(m) || reDiagNotDomain.MatchString(m) {
+			return m
+		}
+		return "[REDACTED]"
+	})
+
+	// 5. Mask any remaining raw IPv4 addresses
 	s = reDiagIPv4.ReplaceAllStringFunc(s, func(m string) string {
 		ip := net.ParseIP(m)
 		if ip == nil || ip.To4() == nil {
@@ -259,16 +278,18 @@ func SanitizeDiagText(s string) string {
 		return maskAnyIP(ip)
 	})
 
-	// 4. Mask any remaining raw IPv6 addresses (without false-positiving on HH:MM:SS timestamps)
+	// 6. Mask any remaining raw IPv6 addresses (without false-positiving on HH:MM:SS timestamps)
 	s = reDiagIPv6Cand.ReplaceAllStringFunc(s, func(m string) string {
 		if strings.Count(m, ":") < 2 || strings.Contains(m, "*") {
 			return m
 		}
-		ip := net.ParseIP(m)
-		if ip == nil || ip.To4() != nil {
-			return m
+		// A colon before or after it may belong to the text.
+		for _, addr := range []string{m, strings.TrimSuffix(m, ":"), strings.TrimPrefix(m, ":")} {
+			if ip := net.ParseIP(addr); ip != nil && ip.To4() == nil {
+				return strings.Replace(m, addr, maskAnyIP(ip), 1)
+			}
 		}
-		return maskAnyIP(ip)
+		return m
 	})
 
 	return s

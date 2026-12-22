@@ -252,6 +252,7 @@ type RelayServer struct {
 	customPortFn             func() int
 	pinManualPort            int
 	tunActiveFn              func() bool
+	judgeExit                ExitJudge // set before Start, like the other options
 	directDNS                *DirectDNSResolver
 	detectedProto            string // direct route (chainPort == 0) cached protocol for primary
 	chainDetectedProto       string // chained route (chainPort > 0) cached protocol for primary
@@ -274,6 +275,7 @@ type RelayServer struct {
 	// Passive telemetry & Fail-Closed state.
 	lastDialOKAt       atomic.Int64 // UnixNano
 	lastUpstreamRxAt   atomic.Int64 // UnixNano
+	lastClaudeRxAt     atomic.Int64 // UnixNano; from Claude's own sites, without Furci's checks
 	consecDialFails    atomic.Int32
 	zeroByteTunnels    atomic.Int32
 	routeGeneration    atomic.Uint64
@@ -287,6 +289,9 @@ type RelayServer struct {
 	// Per-route EWMA & zero-byte/backoff tracking (protected by mu).
 	routeStats        map[string]*routeHealthState
 	localProxyBackoff map[string]time.Time
+
+	exitChecksMu sync.Mutex
+	exitChecks   map[string]*exitCheck // by local proxy and site
 
 	// Active hijacked connections, for CloseAllTunnels to cut at once when a restricted country is
 	// detected or the user switches to another route.
@@ -600,7 +605,10 @@ func (r *RelayServer) HealthSnapshot() RelayHealthSnapshot {
 	}
 	r.mu.RUnlock()
 
-	var lastDialOK, lastRx time.Time
+	var lastDialOK, lastRx, lastClaudeRx time.Time
+	if ns := r.lastClaudeRxAt.Load(); ns > 0 {
+		lastClaudeRx = time.Unix(0, ns)
+	}
 	if ns := r.lastDialOKAt.Load(); ns > 0 {
 		lastDialOK = time.Unix(0, ns)
 	}
@@ -611,6 +619,7 @@ func (r *RelayServer) HealthSnapshot() RelayHealthSnapshot {
 	return RelayHealthSnapshot{
 		LastDialOKAt:       lastDialOK,
 		LastUpstreamRxAt:   lastRx,
+		LastClaudeRxAt:     lastClaudeRx,
 		ConsecDialFails:    int(r.consecDialFails.Load()),
 		ZeroByteTunnels:    int(r.zeroByteTunnels.Load()),
 		RouteGeneration:    r.routeGeneration.Load(),
@@ -848,7 +857,11 @@ func (r *RelayServer) writeRelayError(w http.ResponseWriter, err error) {
 		http.Error(w, "Furci Relay Auth Error: "+err.Error(), http.StatusProxyAuthRequired)
 		return
 	}
-	http.Error(w, "Furci Relay Error: "+err.Error(), http.StatusBadGateway)
+	code := http.StatusBadGateway
+	if errors.As(err, &exitRefusedError{}) {
+		code = http.StatusServiceUnavailable
+	}
+	http.Error(w, "Furci Relay Error: "+err.Error(), code)
 }
 
 func (r *RelayServer) serveHTTP(w http.ResponseWriter, req *http.Request) {
@@ -884,11 +897,15 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 
 	epoch := r.tunnelEpoch.Load()
 	ctx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
-	upConn, err := r.dialTarget(ctx, target)
+	ownProbe := req.Header.Get(probeHeader) != ""
+	upConn, err := r.dialTarget(ctx, target, !ownProbe)
 	cancel()
 	if err != nil {
 		r.writeRelayError(w, err)
 		return
+	}
+	if tracked, ok := upConn.(*healthTrackedConn); ok {
+		tracked.ownProbe = ownProbe
 	}
 	upConn = r.activeMeter().WrapConn(upConn)
 
@@ -982,7 +999,7 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			epoch := r.tunnelEpoch.Load()
-			conn, err := r.dialTarget(ctx, addr)
+			conn, err := r.dialTarget(ctx, addr, true)
 			if err != nil {
 				return nil, err
 			}
@@ -1040,7 +1057,7 @@ func (r *RelayServer) handlePlainWebSocketUpgrade(w http.ResponseWriter, req *ht
 
 	epoch := r.tunnelEpoch.Load()
 	dialCtx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
-	upConn, err := r.dialTarget(dialCtx, targetAddr)
+	upConn, err := r.dialTarget(dialCtx, targetAddr, true)
 	cancel()
 	if err != nil {
 		r.writeRelayError(w, err)
@@ -1115,9 +1132,11 @@ func copyWithFlush(w http.ResponseWriter, src io.Reader) {
 	}
 }
 
-func (r *RelayServer) dialTarget(ctx context.Context, targetAddr string) (net.Conn, error) {
+// dialTarget opens a connection to targetAddr. With checkExit, one to Claude's sites has to pass the
+// ExitJudge first. A dedicated IP is its own exit, there is nothing to ask.
+func (r *RelayServer) dialTarget(ctx context.Context, targetAddr string, checkExit bool) (net.Conn, error) {
 	if r.BackendMode() == BackendLocalAuto {
-		return r.dialLocalGatewayTarget(ctx, targetAddr)
+		return r.dialLocalGatewayTarget(ctx, targetAddr, checkExit)
 	}
 	return r.dialUpstreamTarget(ctx, targetAddr)
 }
@@ -1143,6 +1162,7 @@ type healthTrackedConn struct {
 	relay      *RelayServer
 	epoch      uint64 // the relay's tunnelEpoch when this was dialed
 	toClaude   bool   // one of Claude's own sites, the only ones that tell on a route
+	ownProbe   bool   // a check of Furci's
 	routeKey   string
 	isBackup   bool
 	isChain    bool
@@ -1157,7 +1177,11 @@ func (c *healthTrackedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		c.upstreamRx.Add(int64(n))
-		c.relay.lastUpstreamRxAt.Store(time.Now().UnixNano())
+		now := time.Now().UnixNano()
+		c.relay.lastUpstreamRxAt.Store(now)
+		if c.toClaude && !c.ownProbe {
+			c.relay.lastClaudeRxAt.Store(now)
+		}
 		c.relay.zeroByteTunnels.Store(0)
 		if c.rxNoted.CompareAndSwap(false, true) && (c.routeKey != "" || c.localAddr != "" || c.isChain) {
 			c.relay.noteRoutePayloadRx(c.routeKey, c.toClaude, c.isBackup, c.isChain, c.localAddr)
@@ -1363,7 +1387,7 @@ func (r *RelayServer) NextLocalProxy() string {
 	return ordered[0].Addr()
 }
 
-func (r *RelayServer) dialLocalGatewayTarget(ctx context.Context, targetAddr string) (net.Conn, error) {
+func (r *RelayServer) dialLocalGatewayTarget(ctx context.Context, targetAddr string, checkExit bool) (net.Conn, error) {
 	selfPort := r.Port()
 	profiles := r.discoverLocalProfiles(ctx, selfPort)
 	if ctx.Err() != nil {
@@ -1399,7 +1423,17 @@ func (r *RelayServer) dialLocalGatewayTarget(ctx context.Context, targetAddr str
 		addr := prof.Addr()
 		rKey := "local:" + addr
 		started := time.Now()
+		var check *exitCheck
+		if checkExit {
+			check = r.checkExit(prof, targetAddr)
+		}
 		conn, err := dialViaLocalProxyProfile(ctx, prof, targetAddr)
+		if err == nil && check != nil {
+			if refusal := check.wait(ctx); refusal != nil {
+				_ = conn.Close()
+				return nil, refusal
+			}
+		}
 		if err == nil {
 			r.clearLocalProxyDialBackoff(rKey, addr)
 			r.lastChainPort.Store(int32(prof.Port))
@@ -1572,7 +1606,7 @@ func (r *RelayServer) notePrimaryReachedClaude() {
 // without the Claude-only domain lock (for the guard's own internal requests like updates).
 // Its signature matches http.Transport's DialContext; network is always TCP.
 func (r *RelayServer) DialUpstream(ctx context.Context, _ string, addr string) (net.Conn, error) {
-	return r.dialTarget(ctx, addr)
+	return r.dialTarget(ctx, addr, false)
 }
 
 func (r *RelayServer) noteRouteZeroByte(routeKey string, isBackup, isChain bool, localAddr string) {

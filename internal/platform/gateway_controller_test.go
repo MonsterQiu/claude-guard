@@ -577,6 +577,9 @@ func TestPureSOCKS5GatewayAndCLIFallback(t *testing.T) {
 		adapter:       adp,
 		selfExe:       "furci",
 		profileRelays: make(map[string]*core.RelayServer),
+		domainTraceFn: func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
+			return core.DomainTraceResult{}
+		},
 	}
 	exitCode := cliCtrl.runProtectedBinary("/bin/echo", []string{"hi"}, false)
 	if exitCode != 0 {
@@ -586,7 +589,8 @@ func TestPureSOCKS5GatewayAndCLIFallback(t *testing.T) {
 		t.Fatalf("expected CLI pure SOCKS5 to use in-process guard relay (keepAlive=true), got port=%d keep=%v", adp.lastExecPort, adp.lastExecKeep)
 	}
 
-	// Part C: CLI SPOF fallback with HTTP/Mixed proxy when GUI is NOT running reuses local proxy directly (no daemon).
+	// Part C: with an HTTP/Mixed proxy, too, the CLI has a gateway of its own when the GUI is NOT running,
+	// which checks the exit of every new connection.
 	httpPort, _ := startMockHTTPConnectProxy(t)
 	adp.mu.Lock()
 	adp.sysProxies = []OSProxyCandidate{{Host: "127.0.0.1", Port: httpPort, Scheme: "http"}}
@@ -598,8 +602,8 @@ func TestPureSOCKS5GatewayAndCLIFallback(t *testing.T) {
 	if exitCode != 0 {
 		t.Fatalf("HTTP local proxy CLI failed with %d", exitCode)
 	}
-	if adp.lastExecKeep || adp.lastExecPort != httpPort {
-		t.Fatalf("expected direct reuse of HTTP local proxy :%d without daemon (keepAlive=false), got port=%d keep=%v", httpPort, adp.lastExecPort, adp.lastExecKeep)
+	if !adp.lastExecKeep || adp.lastExecPort == httpPort {
+		t.Fatalf("expected a gateway in front of the HTTP local proxy :%d, got port=%d keep=%v", httpPort, adp.lastExecPort, adp.lastExecKeep)
 	}
 }
 
@@ -907,6 +911,7 @@ func TestThreeStateClaudeSplitRoutingAndTimezoneAlignment(t *testing.T) {
 		CountryCode: "US",
 		CountryName: "美国",
 		Timezone:    "America/Los_Angeles",
+		NodeLabel:   "ISP 住宅",
 		Protocol:    core.ProtoHTTP,
 		Message:     "出口地区受支持",
 	}
@@ -934,12 +939,20 @@ func TestThreeStateClaudeSplitRoutingAndTimezoneAlignment(t *testing.T) {
 	if snap.ExitCountry != "JP" || snap.EffectiveTimezone != "Asia/Tokyo" {
 		t.Fatalf("expected country/TZ aligned to claude.ai JP/Asia/Tokyo, got country=%q tz=%q", snap.ExitCountry, snap.EffectiveTimezone)
 	}
-	// Cached for 5 min on RefreshStatus: immediate second refresh does not re-probe claude.ai.
+	if snap.ExitIP != "203.0.113.55" || snap.ExitNodeLabel != "" {
+		t.Fatalf("expected the exit of claude.ai, got address %q (%q)", snap.ExitIP, snap.ExitNodeLabel)
+	}
+	// Cached for a moment on RefreshStatus: an immediate second refresh does not ask claude.ai again.
 	callsAfterFirst := traceCalls.Load()
-	now = now.Add(2 * time.Minute)
+	now = now.Add(20 * time.Second)
 	_ = ctrl.RefreshStatus(context.Background())
 	if traceCalls.Load() != callsAfterFirst {
-		t.Fatalf("expected claude.ai trace cached within 5 min: calls %d -> %d", callsAfterFirst, traceCalls.Load())
+		t.Fatalf("expected claude.ai trace cached within 30 s: calls %d -> %d", callsAfterFirst, traceCalls.Load())
+	}
+	now = now.Add(20 * time.Second)
+	_ = ctrl.RefreshStatus(context.Background())
+	if traceCalls.Load() == callsAfterFirst {
+		t.Fatal("claude.ai was not asked again after 40 s, though the node may have changed")
 	}
 	// OpenClaudeDesktop aligns launch TZ to Asia/Tokyo.
 	if err := ctrl.OpenClaudeDesktop(context.Background()); err != nil {

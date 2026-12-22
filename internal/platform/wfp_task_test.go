@@ -326,6 +326,9 @@ func TestFastTerminalLaunchPreflightAndInvalidationHooks(t *testing.T) {
 		adapter:       adp,
 		selfExe:       "/tmp/fake-furci",
 		profileRelays: make(map[string]*core.RelayServer),
+		domainTraceFn: func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
+			return core.DomainTraceResult{}
+		},
 	}
 
 	// 1. Cold start probes once and caches verified_exit.json.
@@ -335,7 +338,7 @@ func TestFastTerminalLaunchPreflightAndInvalidationHooks(t *testing.T) {
 	if got := atomic.LoadInt32(&probeCalls); got != 1 {
 		t.Fatalf("expected 1 probe on cold start, got %d", got)
 	}
-	if adp.lastPort != port || adp.lastTZ != "Asia/Tokyo" {
+	if adp.lastPort == port || adp.lastTZ != "Asia/Tokyo" { // it gets a gateway in front of the proxy
 		t.Fatalf("unexpected exec args: port=%d tz=%q", adp.lastPort, adp.lastTZ)
 	}
 
@@ -486,6 +489,29 @@ func TestDesktopFoundUnderEitherName(t *testing.T) {
 	}
 	if got, want := collectAnthropicClaudeDesktopCandidates(lad, pf, nil), []string{squirrel, stub, msix}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("found %q, want %q", got, want)
+	}
+}
+
+// Seen with 19.39161: Claude Desktop's updater goes online past the gateway, and the kernel filters let
+// it. No other Update.exe is any of Furci's business: that is what most updaters of its kind are called.
+func TestKernelFiltersNameClaudesUpdater(t *testing.T) {
+	lad := t.TempDir()
+	if got := claudeDesktopUpdater(lad); got != "" {
+		t.Errorf("found the updater %q where Claude Desktop is not installed", got)
+	}
+	updater := filepath.Join(lad, "AnthropicClaude", "Update.exe")
+	if err := os.MkdirAll(filepath.Dir(updater), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(updater, []byte("pe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := claudeDesktopUpdater(lad); got != updater {
+		t.Errorf("found the updater %q, want %q", got, updater)
+	}
+	claudes := `C:\Users\alice\AppData\Local\AnthropicClaude\Update.exe`
+	if got := ValidateWindowsClaudeExePaths([]string{claudes, `C:\Users\alice\AppData\Local\Discord\Update.exe`}); !reflect.DeepEqual(got, []string{claudes}) {
+		t.Errorf("the filters would name %q, want %q", got, claudes)
 	}
 }
 

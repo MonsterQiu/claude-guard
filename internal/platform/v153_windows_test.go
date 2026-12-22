@@ -281,6 +281,7 @@ func TestV153Win_KernelFiltersCoverClaude(t *testing.T) {
 	write(filepath.Join(dir, `Roaming\npm\claude.cmd`), "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n"+
 		`"%dp0%\node_modules\@anthropic-ai\claude-code\bin\claude.exe"   %*`+"\r\n")
 
+	updater := copyTestProgram(t, filepath.Join(dir, `Local\AnthropicClaude\Update.exe`))
 	copyTestProgram(t, filepath.Join(dir, `scoop\apps\claude-code\1.0.0\claude.exe`))
 	copyTestProgram(t, filepath.Join(dir, `scoop\shims\claude.exe`))
 	current := filepath.Join(dir, `scoop\apps\claude-code\current`)
@@ -347,6 +348,7 @@ func TestV153Win_KernelFiltersCoverClaude(t *testing.T) {
 		}
 		expect(tc.name, tc.program, outside, false)
 		expect(tc.name, tc.program, loopback, true)
+		expect("Claude Desktop's updater", updater, outside, false)
 		expect("the editor's", editor, outside, false)
 		expect("an editor's that is not protected", unprotected, outside, true)
 		expect("another program", other, outside, true)

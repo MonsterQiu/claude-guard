@@ -752,11 +752,15 @@ func TestV151RunIDEWrapperUsesOptionalIDEExecutor(t *testing.T) {
 		adapter:       adp,
 		selfExe:       "furci",
 		profileRelays: make(map[string]*core.RelayServer),
+		domainTraceFn: func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
+			return core.DomainTraceResult{}
+		},
 	}
 	defer ctrl.Shutdown()
 
+	// It gets a gateway in front of the proxy, as the app is not running.
 	rc := ctrl.RunIDEWrapper([]string{"/usr/local/bin/claude", "--stdio"})
-	if rc != 0 || adp.ideExecCalls != 1 || adp.lastExecPort != httpPort || adp.lastIDEProto != core.ProtoHTTP {
+	if rc != 0 || adp.ideExecCalls != 1 || adp.lastExecPort == httpPort || adp.lastIDEProto != core.ProtoHTTP {
 		t.Fatalf("expected RunIDEWrapper to dispatch to ExecProtectedClaudeIDEWithProto: rc=%d calls=%d port=%d proto=%q",
 			rc, adp.ideExecCalls, adp.lastExecPort, adp.lastIDEProto)
 	}

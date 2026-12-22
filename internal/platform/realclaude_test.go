@@ -28,9 +28,23 @@ import (
 	"furci/internal/core"
 )
 
-// realOut is where the tests leave screenshots and tables. They change settings of the machine and
-// end any Claude they find, so without it they do not run.
+// realOut is where screenshots go. The tests change settings of the machine and end any Claude they
+// find, so they do not run without it.
 var realOut = os.Getenv("REAL_CLAUDE_OUT")
+
+// knownPast are the connections past the gateway that Claude is known to make, by the end of the
+// program's name and the host. Any other fails the test, and so does one that the kernel filters
+// should have stopped.
+var knownPast = []struct {
+	program, host string
+	filtered      bool
+}{
+	// Claude Desktop's updater on Windows heeds neither Furci's argument nor the proxy variables.
+	{`\update.exe`, "api.anthropic.com", true},
+	{`\update.exe`, "downloads.claude.ai", true},
+	// Installed as an MSIX package, Claude has Windows itself fetch its updates.
+	{`\svchost.exe`, "downloads.claude.ai", false},
+}
 
 // realMachine skips the test on anyone's own computer, and hides from Claude that this one is a CI
 // machine, where it behaves differently.
@@ -48,7 +62,7 @@ func realMachine(t *testing.T) {
 }
 
 // recorder is the local proxy in front of Furci's gateway, as Clash would be on a user's machine.
-// It notes where everything that comes through the gateway goes.
+// It notes where everything goes that comes through the gateway.
 type recorder struct {
 	port  int
 	mu    sync.Mutex
@@ -70,11 +84,11 @@ func startRecorder(t *testing.T) *recorder {
 
 func (r *recorder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodConnect {
-		r.note(req.URL.Host + " (http)")
+		r.note(req.URL.Host)
 		(&httputil.ReverseProxy{Rewrite: func(*httputil.ProxyRequest) {}}).ServeHTTP(w, req)
 		return
 	}
-	if !strings.HasPrefix(req.Host, "127.0.0.1:") { // Furci asking whether this is a proxy
+	if !strings.HasPrefix(req.Host, "127.0.0.1:") { // Furci asks whether this is a proxy
 		r.note(req.Host)
 	}
 	up, err := net.DialTimeout("tcp", req.Host, 15*time.Second)
@@ -102,16 +116,13 @@ func (r *recorder) note(host string) {
 	r.mu.Unlock()
 }
 
-// take returns what was asked for since the last call, and forgets it.
-func (r *recorder) take() []string {
+// take returns how often each host was asked for since the last call.
+func (r *recorder) take() map[string]int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var out []string
-	for _, host := range slices.Sorted(maps.Keys(r.hosts)) {
-		out = append(out, fmt.Sprintf("%s ×%d", host, r.hosts[host]))
-	}
-	clear(r.hosts)
-	return out
+	hosts := r.hosts
+	r.hosts = make(map[string]int)
+	return hosts
 }
 
 // startFurci turns protection on, with rec as the user's local proxy.
@@ -127,11 +138,13 @@ func startFurci(t *testing.T, rec *recorder, app string) *Controller {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("Furci is on: gateway at port %d, exit reachable %v in %s", snap.ProxyPort, snap.ExitReachable, snap.ExitCountry)
+	if !snap.ExitReachable {
+		t.Fatalf("Furci cannot go online through the recorder: %s", snap.StatusNote)
+	}
 	return c
 }
 
-// buildFurci builds the app as it is released, for its shim to be the real one.
+// buildFurci builds the app as it is released, for its claude in the PATH to be the real one.
 func buildFurci(t *testing.T, name string, flags ...string) string {
 	t.Helper()
 	app := filepath.Join(t.TempDir(), name)
@@ -149,15 +162,14 @@ type realProc struct {
 	path, args  string
 }
 
-// A realConn is a connection that some process opened to an address outside this machine, or
-// a series of UDP packets it sent there.
+// A realConn is a connection to an address outside this machine, or a series of UDP packets to one.
 type realConn struct {
 	at      time.Time
 	pid     int
 	program string
 	proto   string
 	addr    netip.AddrPort
-	host    string // the name it asked for, if that is known
+	host    string // the name it was opened for, if that is known
 	blocked bool   // by the kernel filters
 }
 
@@ -175,126 +187,172 @@ type realLog struct {
 	queries []realQuery
 }
 
-// started returns the process that had pid at the given time.
-func (l *realLog) started(pid int, at time.Time) (realProc, bool) {
-	var found realProc
-	ok := false
-	for _, p := range l.procs {
-		if p.pid == pid && !p.at.After(at.Add(time.Second)) && (!ok || p.at.After(found.at)) {
-			found, ok = p, true
-		}
-	}
-	return found, ok
-}
-
-// comesFrom reports whether the process that had pid at the given time, or one of those that led to
-// its start, is a program that match says it looks for.
-func (l *realLog) comesFrom(pid int, program string, at time.Time, match func(path string) bool) bool {
-	if match(program) {
-		return true
-	}
+// from reports whether the process that had pid at the given time, or one of those that led to its
+// start, is a program that match says it looks for. What a browser does is not Claude's doing.
+func (l *realLog) from(pid int, program string, at time.Time, match func(path string) bool) bool {
 	for range 20 {
-		p, ok := l.started(pid, at)
-		if !ok {
+		if browserRe.MatchString(program) {
+			return false
+		}
+		if match(program) {
+			return true
+		}
+		var p *realProc
+		for i := range l.procs {
+			if q := &l.procs[i]; q.pid == pid && !q.at.After(at.Add(time.Second)) && (p == nil || q.at.After(p.at)) {
+				p = q
+			}
+		}
+		if p == nil {
+			return false
+		}
+		if browserRe.MatchString(p.path) {
 			return false
 		}
 		if match(p.path) {
 			return true
 		}
-		pid, at = p.parent, p.at
+		pid, program, at = p.parent, "", p.at
 	}
 	return false
 }
 
-// table counts alike rows and puts them in order, with the time of the first after start.
+var (
+	browserRe    = regexp.MustCompile(`(?i)(msedge|chrome|firefox)\.exe$|Safari|com\.apple\.WebKit|Google Chrome|firefox$`)
+	claudeSiteRe = regexp.MustCompile(`(^|\.)(claude\.ai|claude\.com|anthropic\.com)$`)
+	linkRe       = regexp.MustCompile(`https?://[^\s"']+`)
+	queryRe      = regexp.MustCompile(`(https?://[^\s?"']+)\?[^\s"']*`) // may hold what belongs to one sign-in only
+)
+
+// table counts alike rows and orders them by the time of the first, in seconds after start.
 type table struct {
 	start time.Time
-	rows  map[string]*tableRow
+	first map[string]time.Time
+	n     map[string]int
 }
 
-type tableRow struct {
-	first time.Time
-	n     int
-}
-
-func (tb *table) add(at time.Time, format string, args ...any) {
-	if tb.rows == nil {
-		tb.rows = make(map[string]*tableRow)
+func (tb *table) add(at time.Time, row string) {
+	if tb.n == nil {
+		tb.first, tb.n = make(map[string]time.Time), make(map[string]int)
 	}
-	key := fmt.Sprintf(format, args...)
-	if row := tb.rows[key]; row != nil {
-		row.n++
-		if at.Before(row.first) {
-			row.first = at
-		}
-		return
+	if first, ok := tb.first[row]; !ok || at.Before(first) {
+		tb.first[row] = at
 	}
-	tb.rows[key] = &tableRow{first: at, n: 1}
+	tb.n[row]++
 }
 
 func (tb *table) String() string {
-	if len(tb.rows) == 0 {
-		return "  (none)\n"
-	}
-	keys := slices.SortedFunc(maps.Keys(tb.rows), func(a, b string) int {
-		return cmp.Or(tb.rows[a].first.Compare(tb.rows[b].first), strings.Compare(a, b))
-	})
 	var b strings.Builder
-	for _, key := range keys {
-		fmt.Fprintf(&b, "  %6.1fs ×%-3d %s\n", tb.rows[key].first.Sub(tb.start).Seconds(), tb.rows[key].n, key)
+	for _, row := range slices.SortedFunc(maps.Keys(tb.n), func(a, b string) int {
+		return cmp.Or(tb.first[a].Compare(tb.first[b]), strings.Compare(a, b))
+	}) {
+		fmt.Fprintf(&b, "\n  %5.0fs ×%-2d %s", tb.first[row].Sub(tb.start).Seconds(), tb.n[row], row)
+	}
+	if b.Len() == 0 {
+		return " none"
 	}
 	return b.String()
 }
 
-// save keeps text beside the screenshots, and shows it in the log.
-func save(t *testing.T, name, text string) {
+// judge shows where Claude went since start, and fails the test if it went past the gateway in a way
+// that is not among knownPast. It returns how often each host was asked for through the gateway.
+func judge(t *testing.T, start time.Time, l *realLog, rec *recorder, filters bool) map[string]int {
 	t.Helper()
-	t.Logf("%s\n%s", name, text)
-	if err := os.WriteFile(filepath.Join(realOut, name+".txt"), []byte(text), 0o644); err != nil {
-		t.Error(err)
+	past, blocked, queries := table{start: start}, table{start: start}, table{start: start}
+	for _, c := range l.conns {
+		// A service of the system may do Claude's errands.
+		if !l.from(c.pid, c.program, c.at, isClaudeProgram) && (!claudeSiteRe.MatchString(c.host) || browserRe.MatchString(c.program)) || c.pid == os.Getpid() {
+			continue
+		}
+		row := fmt.Sprintf("%s %s %s by %s", c.proto, c.addr, c.host, c.program)
+		if c.blocked {
+			blocked.add(c.at, row)
+			continue
+		}
+		known := false
+		for _, k := range knownPast {
+			known = known || strings.HasSuffix(c.program, k.program) && c.host == k.host && !(filters && k.filtered)
+		}
+		if known {
+			row += " (known)"
+		} else {
+			t.Errorf("Claude went past the gateway: %s", row)
+		}
+		past.add(c.at, row)
+	}
+	for _, q := range l.queries {
+		if l.from(q.pid, q.program, q.at, isClaudeProgram) && q.pid != os.Getpid() {
+			queries.add(q.at, q.name+" by "+q.program)
+		}
+	}
+	hosts := rec.take()
+	through := slices.Sorted(maps.Keys(hosts))
+	for i, host := range through {
+		through[i] = fmt.Sprintf("%s ×%d", host, hosts[host])
+	}
+	t.Logf("past the gateway:%v\nblocked by the kernel filters:%v\nnames looked up by the system for Claude:%v\nthrough the gateway: %s",
+		&past, &blocked, &queries, strings.Join(through, ", "))
+	return hosts
+}
+
+// checkDetector makes sure that what goes past the gateway is seen, by means of two programs that do
+// so on purpose: one opens a connection by name, the other sends its own UDP packets.
+func checkDetector(t *testing.T, null string) {
+	t.Helper()
+	stop := watchMachine(t)
+	if out, err := exec.Command("curl", "--noproxy", "*", "-sS", "-o", null, "https://example.com/").CombinedOutput(); err != nil {
+		t.Fatalf("curl: %v, %s", err, out)
+	}
+	_ = exec.Command("nslookup", "example.org", "1.1.1.1").Run()
+	l := stop()
+	seen := func(program, proto string, port uint16, host string) bool {
+		return slices.ContainsFunc(l.conns, func(c realConn) bool {
+			return strings.Contains(c.program, program) && c.proto == proto && c.addr.Port() == port && c.host == host
+		})
+	}
+	if !seen("curl", "tcp", 443, "example.com") || !seen("nslookup", "udp", 53, "") {
+		t.Errorf("connections made on purpose were not seen among %d", len(l.conns)) // EXP Fatalf
 	}
 }
 
-// protectedShim returns the claude that Furci puts in the PATH.
-func protectedShim(exe string) string { return filepath.Join(core.BinDir(), "claude"+exe) }
-
-// queryRe finds the query of a URL, which may hold what belongs to one sign-in only.
-var queryRe = regexp.MustCompile(`(https?://[^\s?"']+)\?[^\s"']*`)
-
-func writeTables(t *testing.T, name string, start time.Time, l *realLog, rec *recorder, isClaude func(string) bool) (past []realConn) {
+// runClaude runs a command in the PATH of someone who uses Furci for at most 40 seconds. Signing in
+// waits for the browser until then.
+func runClaude(t *testing.T, env []string, cancel func(*exec.Cmd) error, args ...string) string {
 	t.Helper()
-	direct, blocked, others, queries, otherQueries, procs := table{start: start}, table{start: start}, table{start: start}, table{start: start}, table{start: start}, table{start: start}
-	for _, c := range l.conns {
-		row := fmt.Sprintf("%s %s %s by %s", c.proto, c.addr, c.host, c.program)
-		switch {
-		case !l.comesFrom(c.pid, c.program, c.at, isClaude):
-			if c.pid != os.Getpid() {
-				others.add(c.at, "%s blocked=%v", row, c.blocked)
-			}
-		case c.blocked:
-			blocked.add(c.at, "%s", row)
-		default:
-			direct.add(c.at, "%s", row)
-			past = append(past, c)
-		}
+	ctx, stop := context.WithTimeout(t.Context(), 40*time.Second)
+	defer stop()
+	cmd := exec.CommandContext(ctx, filepath.Join(core.BinDir(), "claude"), args...)
+	cmd.Env = append(os.Environ(), env...)
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Cancel = func() error { return cancel(cmd) }
+	out, err := cmd.CombinedOutput()
+	text := queryRe.ReplaceAllString(string(out), "$1?…")
+	t.Logf("claude %s: %v\n%s", strings.Join(args, " "), err, text)
+	return text
+}
+
+// tryTerminal runs claude as people do in a terminal, while the app is running and without it.
+// $BROWSER names a program that ends at once, and opened tells what that was started with.
+func tryTerminal(t *testing.T, rec *recorder, c *Controller, filters bool, browser string, opened func(*realLog) string, cancel func(*exec.Cmd) error) {
+	t.Helper()
+	rec.take()
+	start := time.Now()
+	stop := watchMachine(t)
+	if out := runClaude(t, nil, cancel, "--version"); !strings.Contains(out, "Claude Code") {
+		t.Errorf("this is not Claude: %q", out)
 	}
-	for _, q := range l.queries {
-		tb := &otherQueries
-		if l.comesFrom(q.pid, q.program, q.at, isClaude) {
-			tb = &queries
-		}
-		tb.add(q.at, "%s by %s", q.name, q.program)
+	runClaude(t, nil, cancel, "-p", "hi")
+	runClaude(t, []string{"BROWSER=" + browser}, cancel, "auth", "login")
+	c.Shutdown()
+	runClaude(t, nil, cancel, "-p", "hi")
+
+	l := stop()
+	link := queryRe.ReplaceAllString(opened(l), "$1?…")
+	t.Logf("$BROWSER was started with %q", link)
+	if !strings.HasPrefix(link, "https://claude.") {
+		t.Error("Claude did not open its sign-in page with $BROWSER")
 	}
-	for _, p := range l.procs {
-		if l.comesFrom(p.pid, p.path, p.at, isClaude) {
-			args := queryRe.ReplaceAllString(p.args, "$1?…")
-			if len(args) > 700 {
-				args = args[:700] + "…"
-			}
-			procs.add(p.at, "%d (from %d) %s | %s", p.pid, p.parent, p.path, args)
-		}
+	if hosts := judge(t, start, l, rec, filters); hosts["api.anthropic.com:443"] == 0 {
+		t.Error("Claude did not go through the gateway at all")
 	}
-	save(t, name, fmt.Sprintf("Past the gateway, by Claude's processes:\n%s\nBlocked by the kernel filters:\n%s\nNames Claude's processes looked up:\n%s\nThrough the gateway:\n  %s\n\nProcesses:\n%s\nConnections of others:\n%s\nNames others looked up:\n%s",
-		&direct, &blocked, &queries, strings.Join(rec.take(), "\n  "), &procs, &others, &otherQueries))
-	return past
 }

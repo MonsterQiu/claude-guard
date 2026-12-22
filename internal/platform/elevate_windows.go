@@ -145,8 +145,8 @@ func isLocalDrivePath(p string) bool {
 	return err == nil
 }
 
-// validWFPExePaths filters candidate paths down to clean, local-drive absolute
-// Claude.exe / claude.exe paths, rejecting UNC paths, relative paths, and .cmd scripts.
+// validWFPExePaths filters candidate paths down to clean, local-drive absolute paths of
+// Claude.exe / claude.exe and Claude Desktop's updater, rejecting UNC paths, relative paths, and .cmd scripts.
 func validWFPExePaths(paths []string) []string {
 	return ValidateWindowsClaudeExePaths(paths)
 }
@@ -393,13 +393,16 @@ func (w *windowsAdapter) IsKernelAutoTaskInstalled() bool {
 }
 
 // discoverClaudePaths lists the Claude programs on this machine for the kernel filters to name: in
-// the terminal, the desktop app and the editors, each also by its final path.
+// the terminal, the desktop app with its updater and the editors, each also by its final path.
 func (w *windowsAdapter) discoverClaudePaths() []string {
 	var paths []string
 	if cli := w.FindRealClaudeCLI(core.BinDir()); cli != "" {
 		paths = append(paths, cli)
 	}
 	paths = append(paths, w.discoverClaudeDesktopExePaths()...)
+	if updater := claudeDesktopUpdater(os.Getenv("LOCALAPPDATA")); updater != "" {
+		paths = append(paths, updater)
+	}
 	paths = append(paths, ideClaudePaths(w.IDEWrapperPath())...)
 	for _, p := range paths[:len(paths):len(paths)] {
 		if final := finalWinPath(p); final != "" {

@@ -95,7 +95,7 @@ const (
 	localGatewayRelayKey          = "local-gateway"
 	claudeSplitTraceURL           = "https://claude.ai/cdn-cgi/trace"
 	claudeSplitUnverifiedWarning  = "未能核验 claude.ai 独立分流（边缘受限或超时）"
-	claudeTraceCacheTTL           = 5 * time.Minute
+	claudeTraceCacheTTL           = 30 * time.Second
 	sysProxyCacheTTL              = 2 * time.Second
 	watchdogFreezeStrikeThreshold = 3
 	goodExitSmoothWindow          = 90 * time.Second
@@ -277,6 +277,9 @@ type Controller struct {
 	lastClaudeTraceAt  time.Time
 	lastClaudeTraceKey string
 
+	exits      exitWatch
+	exitAlarms chan exitAlarm // to the watchdog; nil unless it runs
+
 	nowFn          func() time.Time
 	probeExitFn    func(context.Context, int) core.ExitInfo
 	countryProbeFn func(context.Context, int) core.ExitInfo
@@ -445,6 +448,65 @@ func (c *Controller) probeCountryOf(ctx context.Context, port int) core.ExitInfo
 	if c.countryProbeFn != nil {
 		return c.countryProbeFn(ctx, port)
 	}
+	if c.cfg.Get().ChannelMode == core.ChannelUpstream {
+		return c.probeGeneralCountry(ctx, port)
+	}
+	if !c.claudeInUse() {
+		return c.probeGeneralCountry(ctx, port)
+	}
+	claude := c.probeSite(ctx, port, claudeMainSite)
+	general := c.probeGeneralCountry(ctx, port)
+	return strictExit(waitForExit(claude), general)
+}
+
+// claudeInUse reports whether Claude is running or stopped, as far as the app knows. Its site need
+// not be asked every 30 seconds for nothing.
+func (c *Controller) claudeInUse() bool {
+	if c.isFrozen() || c.getWatchdogState() == WatchdogFrozen || c.adapter.IsClaudeDesktopRunning() {
+		return true
+	}
+	last := c.relayHealthSnapshot().LastClaudeRxAt
+	return !last.IsZero() && c.now().Sub(last) < 2*time.Minute
+}
+
+// probeSite asks where site, one of Claude's own, is reached from. A proxy client may have a node of
+// its own for these, so what another site says does not tell.
+func (c *Controller) probeSite(ctx context.Context, port int, site string) <-chan core.ExitInfo {
+	answer := make(chan core.ExitInfo, 1)
+	go func() {
+		proto := core.ProtoHTTP
+		if !core.IsGuardRelayPort(port) {
+			proto = core.DetectProxyProtocol(port)
+		}
+		exit, _ := c.probeDomainTrace(ctx, port, proto, core.ClaudeTraceURL(site)).ExitInfo()
+		exit.Protocol = proto
+		answer <- exit
+	}()
+	return answer
+}
+
+// waitForExit waits a little longer for an answer of probeSite, once everything else is known.
+func waitForExit(answer <-chan core.ExitInfo) core.ExitInfo {
+	select {
+	case exit := <-answer:
+		return exit
+	case <-time.After(1500 * time.Millisecond):
+		return core.ExitInfo{}
+	}
+}
+
+// strictExit returns the exit to go by if a proxy client sends Claude's sites over one route and
+// everything else over another: the restricted one if there is one, else that of Claude's sites. If
+// they agree on the country, that is general, which may tell more of the exit.
+func strictExit(claude, general core.ExitInfo) core.ExitInfo {
+	switch {
+	case !claude.Reachable, general.Restricted, general.Reachable && general.CountryCode == claude.CountryCode:
+		return general
+	}
+	return claude
+}
+
+func (c *Controller) probeGeneralCountry(ctx context.Context, port int) core.ExitInfo {
 	if r := c.softBlockedRelayForPort(port); r != nil {
 		if bypassPort, cleanup, err := serveBypassProbeProxy(r); err == nil {
 			defer cleanup()
@@ -858,6 +920,7 @@ func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
 			core.WithTunActiveFunc(c.isTunActive),
 			core.WithSysEndpointsFunc(c.gatewaySysEndpoints),
 			core.WithCustomPortFunc(c.localCustomPort),
+			core.WithExitJudge(c.judgeExit),
 		)
 		r.SetPinManualPort(0)
 		port, err := r.Start()
@@ -900,6 +963,7 @@ func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
 		c.localCustomPort,
 		core.WithTrafficMeter(core.DefaultTrafficMeter()),
 		core.WithTunActiveFunc(c.isTunActive),
+		core.WithExitJudge(c.judgeExit),
 	)
 	r.SetPinManualPort(pinPort)
 	port, err := r.Start()
@@ -1225,6 +1289,7 @@ func (c *Controller) SetChannelMode(ctx context.Context, mode string) (core.Stat
 	c.clearClaudeTraceCache()
 	c.invalidateLocalDiscoveryCaches()
 	c.setWatchdogSoftWarning("")
+	c.exits.forget()
 
 	if mode == core.ChannelUpstream {
 		cfg.ChannelMode = core.ChannelUpstream
@@ -1410,6 +1475,7 @@ func (c *Controller) UpdatePortPreference(ctx context.Context, customPort int, a
 		return c.RefreshStatus(ctx), err
 	}
 	core.ClearVerifiedExit()
+	c.exits.forget()
 	c.forgetLocalProxies()
 
 	c.mu.RLock()
@@ -1927,7 +1993,7 @@ func (c *Controller) applyClaudeSplitRoutingCheck(
 		traceRes = c.probeDomainTrace(routeCtx, port, proto, claudeSplitTraceURL)
 		cancelRoute()
 
-		// Cache compliant or edge-blocked outcomes for 5 min; never cache restricted results
+		// Cache compliant or edge-blocked outcomes for a moment; never cache restricted results
 		// so fixing a proxy split rule takes effect immediately on the next refresh.
 		cacheable := false
 		if traceRes.Reachable {
@@ -1963,9 +2029,12 @@ func (c *Controller) applyClaudeSplitRoutingCheck(
 		}
 		out.Verified = true
 		if cc != "" && !strings.EqualFold(cc, origCC) {
-			exitInfo.CountryCode = cc
-			exitInfo.CountryName = core.CountryDisplayName(cc)
-			exitInfo.Timezone, _ = core.GuessExitTimezone(cc, traceRes.Colo)
+			// Another node, so nothing known of the first one's address holds for it.
+			claude, _ := traceRes.ExitInfo()
+			exitInfo.CountryCode, exitInfo.CountryName = cc, core.CountryDisplayName(cc)
+			exitInfo.Timezone = claude.Timezone
+			exitInfo.RawIP, exitInfo.MaskedIP = claude.RawIP, claude.MaskedIP
+			exitInfo.Org, exitInfo.NodeType, exitInfo.NodeLabel = claude.Org, claude.NodeType, claude.NodeLabel
 			out.AlignedCountry = true
 		}
 		return out
@@ -2381,6 +2450,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		ExitNodeType:            exitInfo.NodeType,
 		ExitNodeLabel:           exitInfo.NodeLabel,
 		ExitLatencyMs:           exitInfo.LatencyMillis,
+		ExitIPCount:             c.exits.count(c.now()),
 		TimezoneMode:            cfg.TimezoneMode,
 		EffectiveTimezone:       effectiveTZ,
 		LocaleAlign:             cfg.LocaleAlign,
@@ -3086,6 +3156,22 @@ func (c *Controller) execProtectedTarget(targetBin string, args []string, proxyP
 	return c.adapter.ExecProtectedClaudeCLI(targetBin, args, proxyPort, effectiveTZ, localeAlign, keepAliveProcess)
 }
 
+// probeTerminalExit checks where Claude Code would go online from. The gateway would refuse its
+// connections to a site reached from a restricted region, but here that can be explained.
+func (c *Controller) probeTerminalExit(ctx context.Context, cfg core.Config, port int) core.ExitInfo {
+	if cfg.ChannelMode == core.ChannelUpstream {
+		return cliProbeExitFn(ctx, port)
+	}
+	const site = "anthropic.com" // has its API
+	answer := c.probeSite(ctx, port, site)
+	general := cliProbeExitFn(ctx, port)
+	exit := strictExit(waitForExit(answer), general)
+	if exit.Restricted && general.Reachable && !general.Restricted {
+		exit.Message = fmt.Sprintf("%s 走的是%s节点，其他网站走的是%s。请在代理软件的规则里，把 claude.ai、claude.com 和 anthropic.com 分到同一个合规节点", site, exit.CountryName, general.CountryName)
+	}
+	return exit
+}
+
 func (c *Controller) runProtectedBinary(targetBin string, args []string, printBanner bool) int {
 	return c.runProtectedBinaryWithMode(targetBin, args, printBanner, false)
 }
@@ -3121,6 +3207,23 @@ func (c *Controller) runProtectedBinaryWithMode(targetBin string, args []string,
 			core.DefaultTrafficMeter().Flush()
 		}
 	}()
+	// startGateway starts a gateway in this process, for as long as Claude runs.
+	startGateway := func(pinPort int) error {
+		r := core.NewLocalGatewayRelay(
+			c.gatewaySysEndpoints,
+			c.localCustomPort,
+			core.WithTrafficMeter(core.DefaultTrafficMeter()),
+			core.WithTunActiveFunc(c.isTunActive),
+			core.WithExitJudge(c.judgeExit),
+		)
+		r.SetPinManualPort(pinPort)
+		rPort, err := r.Start()
+		if err != nil {
+			return err
+		}
+		inProcRelay, port, portOpen, keepAliveRelay = r, rPort, true, true
+		return nil
+	}
 
 	if cfg.ChannelMode == core.ChannelUpstream && !portOpen && cfg.Upstream.IsValid() {
 		r := core.NewRelayServer(
@@ -3141,26 +3244,14 @@ func (c *Controller) runProtectedBinaryWithMode(targetBin string, args []string,
 			keepAliveRelay = true
 		}
 	} else if cfg.ChannelMode == core.ChannelLocal && portOpen && !core.IsGuardRelayPort(port) {
-		// Furci GUI is not running: use HTTP/Mixed loopback local proxy directly without a daemon;
-		// bridge pure SOCKS5 or non-loopback system proxies through an in-process local gateway relay.
+		// The app is not running. Its exit is checked at the local proxy itself, or through a
+		// gateway where that speaks SOCKS5 only or is on another machine.
 		if !localProxy.Proto.SupportsHTTP() || !isLoopbackProxyHost(localProxy.Host) {
-			r := core.NewLocalGatewayRelay(
-				c.gatewaySysEndpoints,
-				c.localCustomPort,
-				core.WithTrafficMeter(core.DefaultTrafficMeter()),
-				core.WithTunActiveFunc(c.isTunActive),
-			)
-			if pin := pinnedLocalPort(cfg); pin > 0 {
-				r.SetPinManualPort(pin)
-			} else if isLoopbackProxyHost(localProxy.Host) && localProxy.Port > 0 && !core.IsGuardRelayPort(localProxy.Port) {
-				r.SetPinManualPort(localProxy.Port)
+			pin := pinnedLocalPort(cfg)
+			if pin == 0 && isLoopbackProxyHost(localProxy.Host) && localProxy.Port > 0 && !core.IsGuardRelayPort(localProxy.Port) {
+				pin = localProxy.Port
 			}
-			if rPort, err := r.Start(); err == nil {
-				inProcRelay = r
-				port = rPort
-				portOpen = true
-				keepAliveRelay = true
-			}
+			_ = startGateway(pin)
 		}
 	}
 
@@ -3194,7 +3285,7 @@ func (c *Controller) runProtectedBinaryWithMode(targetBin string, args []string,
 	}
 	if !usedFastCache {
 		ctx, cancel := context.WithTimeout(context.Background(), fullExitProbeTimeout(port))
-		exitInfo = cliProbeExitFn(ctx, port)
+		exitInfo = c.probeTerminalExit(ctx, cfg, port)
 		cancel()
 		exitInfo.Via = c.localProxyUsed(port)
 	}
@@ -3213,31 +3304,20 @@ func (c *Controller) runProtectedBinaryWithMode(targetBin string, args []string,
 		return 78
 	}
 
-	// Pure SOCKS5 local proxy (e.g. manual CustomPort=10808 when GUI is closed): transparently
-	// bridge via an in-process HTTP->SOCKS5 local gateway relay instead of rejecting CLI launch.
-	if cfg.ChannelMode == core.ChannelLocal && !exitInfo.Protocol.SupportsHTTP() && inProcRelay == nil && !core.IsGuardRelayPort(port) {
-		r := core.NewLocalGatewayRelay(
-			c.gatewaySysEndpoints,
-			c.localCustomPort,
-			core.WithTrafficMeter(core.DefaultTrafficMeter()),
-			core.WithTunActiveFunc(c.isTunActive),
-		)
-		r.SetPinManualPort(port)
-		if rPort, err := r.Start(); err == nil {
-			inProcRelay = r
-			port = rPort
-			keepAliveRelay = true
-			exitInfo.Protocol = core.ProtoHTTP
-		} else {
-			core.ClearVerifiedExit()
-			core.AppendEvent("block", "启动本地 SOCKS5 桥接网关失败", err.Error())
-			fmt.Fprintf(os.Stderr, "\n⛔ [Furci 防直连拦截] 无法启动本地 SOCKS5 桥接网关: %v\n\n", err)
-			return 78
-		}
-	}
-
 	if !usedFastCache && !keepAliveRelay && !exitInfo.Restricted {
 		_ = core.SaveVerifiedExit(cfg, port, exitInfo)
+	}
+
+	// Claude goes through a gateway without the app, too: it checks the exit of every new
+	// connection, and speaks HTTP to Claude whatever the local proxy does.
+	if cfg.ChannelMode == core.ChannelLocal && inProcRelay == nil && !core.IsGuardRelayPort(port) {
+		if err := startGateway(port); err != nil {
+			core.ClearVerifiedExit()
+			core.AppendEvent("block", "启动本地网关失败", err.Error())
+			fmt.Fprintf(os.Stderr, "\n⛔ [Furci 防直连拦截] 无法启动本地网关: %v\n\n", err)
+			return 78
+		}
+		exitInfo.Protocol = core.ProtoHTTP
 	}
 
 	effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
@@ -3622,13 +3702,18 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 	go c.adapter.WatchNetworkChanges(ctx, netEvents)
 
 	refreshCh := make(chan struct{}, 1)
+	exitAlarms := make(chan exitAlarm, 1)
 	c.mu.Lock()
 	c.watchdogRefreshCh = refreshCh
+	c.exitAlarms = exitAlarms
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
 		if c.watchdogRefreshCh == refreshCh {
 			c.watchdogRefreshCh = nil
+		}
+		if c.exitAlarms == exitAlarms {
+			c.exitAlarms = nil
 		}
 		c.mu.Unlock()
 	}()
@@ -3857,6 +3942,11 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 			c.triggerWatchdogRefresh(ctx)
 		case <-ticker.C:
 			checkNow(false)
+		case alarm := <-exitAlarms:
+			if cfg := c.cfg.Get(); cfg.Enabled && cfg.ChannelMode != core.ChannelUpstream {
+				port, _ := c.resolveActiveChannelPort(cfg)
+				c.followExitAlarm(ctx, port, alarm)
+			}
 		}
 	}
 }

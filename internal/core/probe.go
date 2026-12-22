@@ -858,8 +858,13 @@ func ProbeDomainExitTraceDetailed(ctx context.Context, port int, proto ProxyProt
 		ResponseHeaderTimeout: hdrTimeout,
 	}
 	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: clientTimeout}
+	if IsGuardRelayPort(port) {
+		tr.ProxyConnectHeader = http.Header{probeHeader: {"1"}}
+	}
+	return fetchDomainTrace(ctx, &http.Client{Transport: tr, Timeout: clientTimeout}, traceURL)
+}
 
+func fetchDomainTrace(ctx context.Context, client *http.Client, traceURL string) DomainTraceResult {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
 	if err != nil {
 		return DomainTraceResult{}
@@ -892,6 +897,19 @@ func ProbeDomainExitTraceDetailed(ctx context.Context, port int, proto ProxyProt
 	res.Colo = traceValue(string(body), "colo")
 	res.Reachable = true
 	return res
+}
+
+// ExitInfo returns the exit the trace tells of, and whether it does.
+func (res DomainTraceResult) ExitInfo() (ExitInfo, bool) {
+	if !res.Reachable {
+		return ExitInfo{}, false
+	}
+	tz, _ := GuessExitTimezone(res.Country, res.Colo)
+	org := ""
+	if meta, ok := lookupCachedIPMeta(res.RawIP, currentProbeTime()); ok && strings.EqualFold(res.Country, meta.CountryCode) {
+		tz, org = meta.Timezone, meta.Org
+	}
+	return buildExitInfo(res.RawIP, res.Country, tz, org, 0), true
 }
 
 // ProbeDomainExitTrace checks the actual exit IP & country used when routing to a target domain's

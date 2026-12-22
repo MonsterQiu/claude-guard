@@ -2,9 +2,11 @@ package uiapp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -69,10 +71,12 @@ var navOrder = func() []navEntry {
 	return all
 }()
 
+// logEvent is a line of the event log.
 type logEvent struct {
-	at   string
-	tone tone
-	text string
+	at      time.Time
+	tone    tone
+	blocked bool // the guard recorded that it blocked something
+	text    string
 }
 
 // DesktopUI manages the system tray icon, native context menu, and the control window.
@@ -114,6 +118,9 @@ type DesktopUI struct {
 	noticeShown           int  // the noticeSeq last shown as a toast
 	noticeBusy            bool // the toast showing is a progress one
 	events                []logEvent
+	guardEvents           []logEvent // the guard's records, see allEvents
+	guardReadAt           time.Time
+	eventKind             int // which of eventKinds the diagnostics page shows
 	lastTest              *core.SelfTestResult
 	lastTestAt            string
 	lastTestDuration      time.Duration
@@ -243,6 +250,8 @@ type Preview struct {
 	UpstreamTest          *core.UpstreamTestResult // shown in the node editor, or in the first-use guide
 	OnboardingLine        string                   // a code pasted into the first-use guide
 	Events                [][3]string              // time, tone ("ok"/"warn"/"err"/""), text
+	GuardEvents           []core.GuardEvent        // newest first, listed with Events on the diagnostics page
+	EventKind             int                      // which of eventKinds that page shows
 	History               []core.SelfTestRecord
 	Width                 int
 	Height                int
@@ -347,10 +356,14 @@ func RenderPreview(pv Preview) *image.RGBA {
 	if pv.Test != nil {
 		d.lastTestAt, d.lastTestDuration = pv.Snap.UpdatedAt, 1240*time.Millisecond
 	}
+	now := time.Now()
 	for _, e := range pv.Events {
 		tn := map[string]tone{"ok": toneGood, "warn": toneWarn, "err": toneBad}[e[1]]
-		d.events = append(d.events, logEvent{at: e[0], tone: tn, text: e[2]})
+		at, _ := time.ParseInLocation(time.DateTime, now.Format(time.DateOnly)+" "+e[0], time.Local)
+		d.events = append(d.events, logEvent{at: at, tone: tn, text: e[2]})
 	}
+	d.guardEvents, d.guardReadAt = guardLog(pv.GuardEvents, now), now.Add(time.Hour) // never this computer's
+	d.eventKind = pv.EventKind
 	view := d.View
 	if pv.Dark {
 		view = func(c *ui.Context) {
@@ -675,7 +688,7 @@ func (d *DesktopUI) popTimezoneMenu() {
 }
 
 func (d *DesktopUI) clearAllLogs() {
-	d.events = nil
+	d.events, d.guardEvents = nil, nil
 	_ = os.Remove(eventLogPath())
 	core.ClearEvents()
 }
@@ -901,7 +914,7 @@ func (d *DesktopUI) report(tn tone, text string) {
 
 func (d *DesktopUI) logEvent(tn tone, text string) {
 	now := time.Now()
-	d.events = append(d.events, logEvent{at: now.Format("15:04:05"), tone: tn, text: text})
+	d.events = append(d.events, logEvent{at: now, tone: tn, text: text})
 	if len(d.events) > maxEvents {
 		d.events = d.events[len(d.events)-maxEvents:]
 	}
@@ -1113,6 +1126,7 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 		{Label: "安全打开 Claude", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.triggerOpenClaude()
 		}},
+		profilesMenu(d.profiles, d.busy, d.triggerLaunchProfile),
 		{Label: "运行防漏自检", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.page = pageDiag
 			d.ShowWindow()
@@ -1127,6 +1141,37 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 			d.RequestQuit()
 		}},
 	})
+}
+
+// profilesMenu is the tray's submenu that starts a profile, as its button on the 分身 page does. It
+// is hidden while there are none.
+func profilesMenu(profiles []core.AccountProfile, busy bool, launch func(id string)) *mygo.MenuItem {
+	items := make([]*mygo.MenuItem, 0, len(profiles))
+	for _, prof := range profiles {
+		items = append(items, &mygo.MenuItem{
+			Label:    menuName(prof.Name, runtime.GOOS),
+			Disabled: busy,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				launch(prof.ID)
+			},
+		})
+	}
+	return &mygo.MenuItem{Label: "启动分身", Submenu: items, Hidden: len(items) == 0}
+}
+
+// menuName is a name the user chose as a menu shows it: on one line, a long one without its middle,
+// as names that begin alike differ at the end. Windows would take a single & for the mark of a
+// shortcut key.
+func menuName(name, goos string) string {
+	const longest, tail = 30, 10
+	name = strings.Join(strings.Fields(name), " ")
+	if r := []rune(name); len(r) > longest {
+		name = string(r[:longest-1-tail]) + "…" + string(r[len(r)-tail:])
+	}
+	if goos == "windows" {
+		name = strings.ReplaceAll(name, "&", "&&")
+	}
+	return name
 }
 
 // trayUpdateItem offers the restart into an update installed in the background, and is
@@ -1930,12 +1975,47 @@ func (d *DesktopUI) triggerCopySupportReport() {
 		}
 		var evs []string
 		for i := len(d.events) - 1; i >= 0 && len(evs) < 3; i-- {
-			evs = append(evs, fmt.Sprintf("%s %s", d.events[i].at, d.events[i].text))
+			evs = append(evs, fmt.Sprintf("%s %s", d.events[i].clock(), d.events[i].text))
 		}
 		report = core.FormatSupportDiagReport(d.snap, purity, evs)
 	}
 	mygo.Clipboard.WriteText(report)
 	d.report(toneGood, "诊断单已复制（不含真实 IP 和密钥）")
+}
+
+// triggerExportEvents asks where to save events as a text file and saves them there.
+func (d *DesktopUI) triggerExportEvents(events []logEvent) {
+	now := time.Now()
+	data := exportText(events, runtime.GOOS, now)
+	path := "Furci 事件日志 " + now.Format(time.DateOnly) + ".txt"
+	if dir, err := desktopDir(); err == nil { // a name alone would put it where the process runs, or nowhere
+		path = filepath.Join(dir, path)
+	}
+	win := d.win
+	go func() {
+		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+			Parent:      win,
+			Title:       "导出事件日志",
+			DefaultPath: path,
+			Filters:     []mygo.FileFilter{{Name: "文本文件", Extensions: []string{"txt"}}},
+		})
+		if err == nil && path == "" {
+			return // canceled
+		}
+		if err == nil {
+			err = writeExport(path, data)
+		}
+		if pathErr, ok := errors.AsType[*os.PathError](err); ok {
+			err = pathErr.Err // the path, which the user has just chosen, would push the reason out of the toast
+		}
+		d.dispatchUI(func() {
+			if err != nil {
+				d.report(toneBad, "事件日志导出失败："+err.Error())
+				return
+			}
+			d.report(toneGood, "事件日志已导出")
+		})
+	}()
 }
 
 func (d *DesktopUI) triggerSaveProfileModal() {

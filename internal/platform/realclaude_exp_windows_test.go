@@ -4,76 +4,102 @@ package platform
 
 import (
 	"context"
-	"net"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
 
-// What does Claude do if its updates cannot be fetched directly?
-func TestExpUpdaterBlocked(t *testing.T) {
+func expPage(t *testing.T, hwnd uintptr, press string) string {
+	return powershell(t, fmt.Sprintf(`[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$A = [System.Windows.Automation.AutomationElement]
+$root = $A::FromHandle([IntPtr]%d)
+$S = [System.Windows.Automation.TreeScope]::Descendants
+foreach ($i in 1..4) {
+  $b = $root.FindFirst($S, (New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, '%s')))
+  if ($b) { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); 'pressed'; break }
+  Start-Sleep 3
+}`, hwnd, press))
+}
+
+func expKeys(t *testing.T, keys string) {
+	powershell(t, `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('`+strings.ReplaceAll(keys, "'", "''")+`')`)
+}
+
+func expProcs(t *testing.T, l *realLog, what string) {
+	for _, p := range l.procs {
+		if browserRe.MatchString(p.path) && !strings.Contains(p.args, "--type=") {
+			var parent string
+			for _, q := range l.procs {
+				if q.pid == p.parent && !q.at.After(p.at) {
+					parent = q.path
+				}
+			}
+			t.Logf("%s: %d from %d %s started %s", what, p.pid, p.parent, parent, queryRe.ReplaceAllString(p.args, "$1?…"))
+		}
+	}
+}
+
+// How does the desktop app open the browser, and does WebRTC in its page stay behind the proxy?
+func TestExpDesktopWindows(t *testing.T) {
 	realMachine(t)
 	rec := startRecorder(t)
 	c := startFurci(t, rec, "")
 	w := c.adapter.(*windowsAdapter)
-	w.DisableKernelFirewall()
-	stub := filepath.Join(os.Getenv("LOCALAPPDATA"), "AnthropicClaude", "Update.exe")
-	if _, err := os.Stat(stub); err == nil {
-		realRun(t, "netsh", "advfirewall", "firewall", "add", "rule", "name=exp-updater", "dir=out", "action=block", "program="+stub)
-	} else {
-		addrs, err := net.LookupHost("downloads.claude.ai")
-		t.Logf("downloads.claude.ai is %v, %v", addrs, err)
-		for _, a := range addrs {
-			realRun(t, "netsh", "advfirewall", "firewall", "add", "rule", "name=exp-updater", "dir=out", "action=block", `program=%SystemRoot%\System32\svchost.exe`, "remoteip="+a)
-		}
-	}
-	defer realRun(t, "netsh", "advfirewall", "firewall", "delete", "rule", "name=exp-updater")
+	_ = os.WriteFile(filepath.Join(os.Getenv("APPDATA"), "Claude", "developer_settings.json"), []byte(`{"allowDevTools": true}`), 0o644)
+	t.Setenv("CLAUDE_DEV_TOOLS", "detach")
 	t.Cleanup(func() { w.TerminateClaudeDesktop() })
-	start := time.Now()
-	stop := watchMachine(t)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-	outcome, err := c.OpenClaudeDesktopInteractive(ctx, true)
-	t.Logf("opened Claude: %+v, %v", outcome, err)
-	time.Sleep(60 * time.Second)
-	screenshot(t, "updater-blocked-1")
-	time.Sleep(150 * time.Second)
-	screenshot(t, "updater-blocked-2")
-	writeTables(t, "updater-blocked", start, stop(), rec, isClaudeProgram)
-}
-
-// What does the launcher beside the versions' folders start while a new version is still incomplete?
-func TestExpStub(t *testing.T) {
-	realMachine(t)
-	w := &windowsAdapter{}
-	base := filepath.Join(os.Getenv("LOCALAPPDATA"), "AnthropicClaude")
-	stub := filepath.Join(base, "Claude.exe")
-	if _, err := os.Stat(stub); err != nil {
-		t.Skip("no launcher")
-	}
-	w.TerminateClaudeDesktop()
-	broken := filepath.Join(base, "app-99.0.0")
-	defer os.RemoveAll(broken)
-	try := func(what string) {
-		cmd := exec.Command(stub, "--proxy-server=http://127.0.0.1:9")
-		err := cmd.Start()
-		go cmd.Wait()
-		time.Sleep(6 * time.Second)
-		table, _ := readClaudeProcessTable()
-		t.Logf("%s: %v, now running:\n%.600s", what, err, table)
-		screenshot(t, "stub-"+what)
+	for _, filters := range []bool{false, true} {
+		name := fmt.Sprintf("exp-filters-%v", filters)
+		for range 60 { // an update under way, seen to leave a version that does not start yet
+			if out, _ := exec.Command("tasklist", "/FI", "IMAGENAME eq Update.exe").Output(); !strings.Contains(string(out), "Update.exe") {
+				break
+			}
+			time.Sleep(2 * time.Second)
+		}
+		useFilters(t, c, filters)
+		rec.take()
+		start := time.Now()
+		stop := watchMachine(t)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		_, err := c.OpenClaudeDesktopInteractive(ctx, true)
+		cancel()
+		t.Logf("opened: %v", err)
+		time.Sleep(20 * time.Second)
+		wins := shown(w.InspectClaudeDesktop("", 0, "").MainPIDs)
+		t.Logf("windows %v", wins)
+		if i := slices.IndexFunc(wins, func(w realWindow) bool { return strings.Contains(w.title, "Developer Tools") }); i >= 0 {
+			procSetForegroundWindow.Call(wins[i].hwnd)
+			time.Sleep(time.Second)
+			expKeys(t, "^`")
+			time.Sleep(3 * time.Second)
+			js := `pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.cloudflare.com:3478'}]});pc.createDataChannel('a');pc.onicecandidate=e=>console.log(e.candidate&&e.candidate.type);pc.createOffer().then(o=>pc.setLocalDescription(o));1`
+			expKeys(t, strings.NewReplacer("{", "{{}", "}", "{}}", "(", "{(}", ")", "{)}", "[", "{[}", "]", "{]}", "+", "{+}", "^", "{^}", "%", "{%}", "~", "{~}").Replace(js))
+			time.Sleep(time.Second)
+			expKeys(t, "{ENTER}")
+			time.Sleep(8 * time.Second)
+			screenshot(t, name+"-webrtc")
+		}
+		if i := slices.IndexFunc(wins, func(w realWindow) bool { return w.title == "Claude" }); i >= 0 && !filters {
+			t.Logf("Get started: %s", expPage(t, wins[i].hwnd, "Get started"))
+			time.Sleep(4 * time.Second)
+			t.Logf("Continue with Google: %s", expPage(t, wins[i].hwnd, "Continue with Google"))
+			time.Sleep(12 * time.Second)
+			screenshot(t, name+"-google")
+		}
+		l := stop()
+		expProcs(t, l, name)
+		judge(t, start, l, rec, filters)
+		for _, p := range l.procs { // the browser that this has opened
+			if browserRe.MatchString(p.path) {
+				_ = exec.Command("taskkill", "/F", "/PID", fmt.Sprint(p.pid)).Run()
+			}
+		}
 		w.TerminateClaudeDesktop()
-		time.Sleep(time.Second)
 	}
-	try("as-installed")
-	if err := os.MkdirAll(broken, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	try("newer-folder-empty")
-	if err := os.WriteFile(filepath.Join(broken, "claude.exe"), []byte("MZ and not much else"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	try("newer-program-broken")
 }

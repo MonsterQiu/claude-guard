@@ -1031,6 +1031,13 @@ func renderPreviewFiles(outDir string) int {
 		{"19:16:02", "ok", "已加载加密预置节点（主备容灾就绪 · 凭证已脱敏保护）"},
 		{"19:18:00", "ok", "五合一自检通过 · 原生住宅 96/100 · 经 127.0.0.1:17890 → 美国 (198.51.100.24)"},
 	}
+	today := time.Now().Format("01-02 ")
+	guardEvents := []core.GuardEvent{
+		{Time: today + "19:17:59", Level: "info", Title: "防漏自检完成", Detail: "经 127.0.0.1:17890 → 美国 (198.51.100.24 · ISP 住宅) · America/Los_Angeles"},
+		{Time: today + "19:15:20", Level: "block", Title: "拦截 Claude Code 裸连启动", Detail: "未检测到运行中的本地代理或专属 IP 通道"},
+		{Time: today + "19:14:36", Level: "warn", Title: "通道异常，网关软急停", Detail: "代理通道断开，本地守护网关已暂停新连接"},
+		{Time: "11-28 21:40:12", Level: "block", Title: "地域红线拦截 Claude Code", Detail: "中国香港 (203.0.113.88)"},
+	}
 	okMsg := "自检通过，直连已阻断"
 	history := []core.SelfTestRecord{
 		{Time: "2026-11-29 19:18", Passed: 5, Total: 5, Worst: "ok", Country: "US", LatencyMs: 118, PurityScore: 96},
@@ -1084,6 +1091,8 @@ func renderPreviewFiles(outDir string) int {
 		{"diagnostics_dark", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Test: test, Events: events, Dark: true}},
 		{"diagnostics_unverified", uiapp.Preview{Snap: snapLocal, Page: "diagnostics", Test: unverified, Events: events,
 			Feedback: "裸连阻断未验证 · " + unverified.DirectDetail, Tone: 2}},
+		{"diagnostics_events", uiapp.Preview{Snap: snapLocal, Page: "diagnostics", Events: events, GuardEvents: guardEvents}},
+		{"diagnostics_events_none_dark", uiapp.Preview{Snap: snapLocal, Page: "diagnostics", Events: events[:1], EventKind: 1, Dark: true}},
 		{"system", uiapp.Preview{Snap: snapOn, Page: "system"}},
 		{"system_update", uiapp.Preview{Snap: snapUpdateAvail, Page: "system", Feedback: "发现新版本 v1.5.0（签名校验通过）", Tone: 1}},
 		{"system_update_ready", uiapp.Preview{Snap: snapUpdateReady, Page: "system"}},
