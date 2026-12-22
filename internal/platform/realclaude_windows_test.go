@@ -17,7 +17,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -256,42 +255,14 @@ foreach ($i in 1..3) {
 foreach ($e in $all) { if ($e.Current.Name) { '{0} | {1} | {2}' -f $e.Current.ControlType.ProgrammaticName, $e.Current.Name, $e.Current.BoundingRectangle } }`, hwnd))
 }
 
-func writeTables(t *testing.T, name string, start time.Time, l *realLog, rec *recorder, isClaude func(string) bool) (past []realConn) {
+// press presses the button of that name in the window.
+func press(t *testing.T, hwnd uintptr, name string) {
 	t.Helper()
-	direct, blocked, others, queries, otherQueries, procs := table{start: start}, table{start: start}, table{start: start}, table{start: start}, table{start: start}, table{start: start}
-	for _, c := range l.conns {
-		row := fmt.Sprintf("%s %s %s by %s", c.proto, c.addr, c.host, c.program)
-		switch {
-		case !l.comesFrom(c.pid, c.program, c.at, isClaude):
-			if c.pid != os.Getpid() {
-				others.add(c.at, "%s blocked=%v", row, c.blocked)
-			}
-		case c.blocked:
-			blocked.add(c.at, "%s", row)
-		default:
-			direct.add(c.at, "%s", row)
-			past = append(past, c)
-		}
-	}
-	for _, q := range l.queries {
-		tb := &otherQueries
-		if l.comesFrom(q.pid, q.program, q.at, isClaude) {
-			tb = &queries
-		}
-		tb.add(q.at, "%s by %s", q.name, q.program)
-	}
-	for _, p := range l.procs {
-		if l.comesFrom(p.pid, p.path, p.at, isClaude) {
-			args := p.args
-			if len(args) > 700 {
-				args = args[:700] + "…"
-			}
-			procs.add(p.at, "%d (from %d) %s", p.pid, p.parent, args)
-		}
-	}
-	save(t, name, fmt.Sprintf("Past the gateway, by Claude's processes:\n%s\nBlocked by the kernel filters:\n%s\nNames Claude's processes looked up:\n%s\nThrough the gateway:\n  %s\n\nProcesses:\n%s\nConnections of others:\n%s\nNames others looked up:\n%s",
-		&direct, &blocked, &queries, strings.Join(rec.take(), "\n  "), &procs, &others, &otherQueries))
-	return past
+	t.Logf("pressing %q: %s", name, powershell(t, fmt.Sprintf(`Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$A = [System.Windows.Automation.AutomationElement]
+$root = $A::FromHandle([IntPtr]%d)
+$b = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, '%s')))
+if ($b) { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); 'pressed' } else { 'not found' }`, hwnd, name)))
 }
 
 func isClaudeProgram(path string) bool {
@@ -322,6 +293,9 @@ func TestRealDesktopWindows(t *testing.T) {
 		t.Fatal("Claude Desktop is not installed")
 	}
 	t.Logf("the filters name %q", w.discoverClaudePaths())
+	t.Cleanup(func() {
+		_ = exec.Command("taskkill", "/F", "/IM", "msedge.exe").Run()
+	})
 
 	for _, filters := range []bool{false, true} {
 		name := map[bool]string{false: "desktop-without-filters", true: "desktop-with-filters"}[filters]
@@ -360,10 +334,12 @@ func TestRealDesktopWindows(t *testing.T) {
 			}
 			table, complete := readClaudeProcessTable()
 			t.Logf("process table, complete %v:\n%s", complete, table)
-			if st := w.InspectClaudeDesktop(app, 0, ""); st.MainRunning {
-				if win, ok := shown(st.MainTreePIDs); ok {
-					save(t, name+"-page", pageText(t, win.hwnd))
-				}
+			if win, ok := shown(w.InspectClaudeDesktop(app, 0, "").MainPIDs); ok {
+				save(t, name+"-page", pageText(t, win.hwnd))
+				press(t, win.hwnd, "Get started")
+				time.Sleep(10 * time.Second)
+				screenshot(t, name+"-sign-in")
+				save(t, name+"-page-2", pageText(t, win.hwnd))
 			}
 			if !filters {
 				tryTrayAndFreeze(t, c, w, app)
@@ -421,6 +397,11 @@ func TestRealTerminalWindows(t *testing.T) {
 		t.Fatal("claude is not installed")
 	}
 
+	// A program that ends at once, to see what Claude makes of $BROWSER.
+	browser := filepath.Join(t.TempDir(), "my-browser.exe")
+	if data, err := os.ReadFile(filepath.Join(os.Getenv("SystemRoot"), "System32", "whoami.exe")); err != nil || os.WriteFile(browser, data, 0o755) != nil {
+		t.Fatal("no browser to give Claude")
+	}
 	for _, filters := range []bool{false, true} {
 		name := map[bool]string{false: "terminal-without-filters", true: "terminal-with-filters"}[filters]
 		t.Run(name, func(t *testing.T) {
@@ -432,20 +413,33 @@ func TestRealTerminalWindows(t *testing.T) {
 			rec.take()
 			start := time.Now()
 			stop := watchMachine(t)
-			for _, args := range [][]string{{"--version"}, {"-p", "hi"}, {"auth", "login"}} {
-				ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-				cmd := exec.CommandContext(ctx, protectedShim(".exe"), args...)
+			run := func(what string, env []string, command ...string) {
+				ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, command[0], command[1:]...)
+				cmd.Env = append(os.Environ(), env...)
+				cmd.WaitDelay = 5 * time.Second
 				cmd.Cancel = func() error { // the shim and Claude
+					screenshot(t, name+"-"+what)
 					return exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
 				}
-				cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 				out, err := cmd.CombinedOutput()
-				cancel()
-				t.Logf("claude %s: %v\n%s", strings.Join(args, " "), err, out)
-				if args[0] == "auth" {
-					screenshot(t, name+"-login")
-				}
+				t.Logf("%s (%s): %v\n%s", what, strings.Join(command[1:], " "), err, queryRe.ReplaceAll(out, []byte("$1?…")))
 			}
+			shim := protectedShim(".exe")
+			run("version", nil, shim, "--version")
+			run("ask", nil, shim, "-p", "hi")
+			run("login", nil, shim, "auth", "login")
+			_ = exec.Command("taskkill", "/F", "/IM", "msedge.exe").Run()
+			run("login-browser", []string{"BROWSER=" + browser}, shim, "auth", "login")
+			// In a console window of its own, where Enter takes the first choice of each question.
+			go func() {
+				for range 6 {
+					time.Sleep(5 * time.Second)
+					powershell(t, `$s = New-Object -ComObject WScript.Shell; if ($s.AppActivate('Claude in a console')) { $s.SendKeys('{ENTER}') }`)
+				}
+			}()
+			run("interactive", nil, "cmd", "/c", "start", "Claude in a console", "/wait", shim)
 			writeTables(t, name, start, stop(), rec, isClaudeProgram)
 			_ = exec.Command("taskkill", "/F", "/IM", "msedge.exe").Run()
 			_ = exec.Command("taskkill", "/F", "/IM", "chrome.exe").Run()

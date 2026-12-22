@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -256,3 +257,44 @@ func save(t *testing.T, name, text string) {
 
 // protectedShim returns the claude that Furci puts in the PATH.
 func protectedShim(exe string) string { return filepath.Join(core.BinDir(), "claude"+exe) }
+
+// queryRe finds the query of a URL, which may hold what belongs to one sign-in only.
+var queryRe = regexp.MustCompile(`(https?://[^\s?"']+)\?[^\s"']*`)
+
+func writeTables(t *testing.T, name string, start time.Time, l *realLog, rec *recorder, isClaude func(string) bool) (past []realConn) {
+	t.Helper()
+	direct, blocked, others, queries, otherQueries, procs := table{start: start}, table{start: start}, table{start: start}, table{start: start}, table{start: start}, table{start: start}
+	for _, c := range l.conns {
+		row := fmt.Sprintf("%s %s %s by %s", c.proto, c.addr, c.host, c.program)
+		switch {
+		case !l.comesFrom(c.pid, c.program, c.at, isClaude):
+			if c.pid != os.Getpid() {
+				others.add(c.at, "%s blocked=%v", row, c.blocked)
+			}
+		case c.blocked:
+			blocked.add(c.at, "%s", row)
+		default:
+			direct.add(c.at, "%s", row)
+			past = append(past, c)
+		}
+	}
+	for _, q := range l.queries {
+		tb := &otherQueries
+		if l.comesFrom(q.pid, q.program, q.at, isClaude) {
+			tb = &queries
+		}
+		tb.add(q.at, "%s by %s", q.name, q.program)
+	}
+	for _, p := range l.procs {
+		if l.comesFrom(p.pid, p.path, p.at, isClaude) {
+			args := queryRe.ReplaceAllString(p.args, "$1?…")
+			if len(args) > 700 {
+				args = args[:700] + "…"
+			}
+			procs.add(p.at, "%d (from %d) %s | %s", p.pid, p.parent, p.path, args)
+		}
+	}
+	save(t, name, fmt.Sprintf("Past the gateway, by Claude's processes:\n%s\nBlocked by the kernel filters:\n%s\nNames Claude's processes looked up:\n%s\nThrough the gateway:\n  %s\n\nProcesses:\n%s\nConnections of others:\n%s\nNames others looked up:\n%s",
+		&direct, &blocked, &queries, strings.Join(rec.take(), "\n  "), &procs, &others, &otherQueries))
+	return past
+}

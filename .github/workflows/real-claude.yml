@@ -7,15 +7,16 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: real-claude-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   windows:
-    name: Claude on Windows
+    name: Claude on Windows (${{ matrix.package }})
+    if: contains(github.event.head_commit.message, '[win]')
     runs-on: windows-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [exe, msix]
     env:
       REAL_CLAUDE_OUT: ${{ github.workspace }}\out
     steps:
@@ -23,63 +24,88 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.27.x"
-      - name: Look around
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          New-Item -ItemType Directory -Force $env:REAL_CLAUDE_OUT | Out-Null
-          "user $(whoami), session $([Diagnostics.Process]::GetCurrentProcess().SessionId), interactive $([Environment]::UserInteractive)"
-          Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System | Select EnableLUA, ConsentPromptBehaviorAdmin | Format-List
-          Get-Process explorer, dwm -ErrorAction SilentlyContinue | Format-Table Id, SessionId, Name
-          Get-NetFirewallProfile | Format-Table Name, Enabled
-          Get-NetIPAddress | Format-Table InterfaceAlias, AddressFamily, PrefixOrigin
-          winget --version
-          winget show --id Anthropic.Claude --accept-source-agreements --disable-interactivity
-          winget show --id Anthropic.Claude --versions --disable-interactivity | Select -First 15
-          npm config get prefix
       - name: Install Claude
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force $env:REAL_CLAUDE_OUT | Out-Null
+          $ProgressPreference = 'SilentlyContinue'
           npm i -g @anthropic-ai/claude-code
-          winget install --id Anthropic.Claude --accept-source-agreements --accept-package-agreements --disable-interactivity
-          "winget: $LASTEXITCODE"
-          $global:LASTEXITCODE = 0
+          if ('${{ matrix.package }}' -eq 'exe') {
+            winget install --id Anthropic.Claude --accept-source-agreements --accept-package-agreements --disable-interactivity | Select -Last 3
+          } else {
+            Invoke-WebRequest https://downloads.claude.ai/releases/win32/x64/19.39161.4/Claude-bdcc341237f0c18e7a65968e2f60a781969860d6.msix -OutFile $env:RUNNER_TEMP\Claude.msix
+            Add-AppxPackage $env:RUNNER_TEMP\Claude.msix
+          }
       - name: What was installed
         shell: pwsh
         continue-on-error: true
         run: |
           Get-AppxPackage *Claude* | Format-List Name, PackageFullName, InstallLocation, Version, SignatureKind, Status
-          Get-ChildItem $env:LOCALAPPDATA\AnthropicClaude -ErrorAction SilentlyContinue | Format-Table Name, Length
-          Get-Service *cowork* -ErrorAction SilentlyContinue | Format-List *
-          Get-CimInstance Win32_Process -Filter "Name like '%claude%' or Name like '%cowork%'" | Format-List ProcessId, ParentProcessId, CommandLine
-          Get-ChildItem (npm root -g)\@anthropic-ai -Recurse -Depth 2 | Format-Table FullName, Length
-          Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice' -ErrorAction SilentlyContinue | Format-List ProgId
-      - name: Record in other ways too
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          logman create trace furci-net -ow -o "$env:RUNNER_TEMP\net.etl" -p "Microsoft-Windows-Kernel-Network" 0x30 0x5 -nb 64 256 -bs 256 -ets
-          pktmon filter remove
-          pktmon filter add dns -p 53
-          pktmon filter add https -p 443
-          pktmon start --capture --comp nics --pkt-size 0 --file-name "$env:RUNNER_TEMP\pkt.etl" --file-size 1024
+          Get-ChildItem $env:LOCALAPPDATA\AnthropicClaude, $env:LOCALAPPDATA\AnthropicClaude\app-* -ErrorAction SilentlyContinue | Format-Table FullName, Length
+          Get-Service *cowork* -ErrorAction SilentlyContinue | Format-List Name, Status, StartType, BinaryPathName, UserName
+          Get-ChildItem $env:LOCALAPPDATA\Microsoft\WindowsApps\*laude* | Format-Table FullName, Length
+          reg query "HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages" | Select-String -Pattern claude
+          Get-Acl HKCU:\Software\Policies | Format-List Owner, AccessToString
+          (iwr -UseBasicParsing https://claude.ai/install.ps1 -SkipHttpErrorCheck).StatusCode
       - name: Run it under Furci
         shell: pwsh
-        run: go test -tags realclaude -run TestReal -v -timeout 25m ./internal/platform/
+        run: go test -tags realclaude -run "${{ matrix.package == 'exe' && 'TestReal' || 'TestReal(Detector|Desktop)' }}" -v -timeout 25m ./internal/platform/
       - name: Collect
         if: always()
         shell: pwsh
         continue-on-error: true
         run: |
-          logman stop furci-net -ets
-          pktmon stop
-          pktmon etl2pcap "$env:RUNNER_TEMP\pkt.etl" --out "$env:RUNNER_TEMP\pkt.pcapng"
-          tracerpt "$env:RUNNER_TEMP\net.etl" -o "$env:REAL_CLAUDE_OUT\kernel-network.csv" -of CSV -y | Select -Last 5
-          Get-ChildItem $env:RUNNER_TEMP\*.etl, $env:RUNNER_TEMP\*.pcapng | Format-Table Name, Length
-          Get-ChildItem -Recurse -Filter *.log $env:LOCALAPPDATA\Claude, $env:APPDATA\Claude, $env:LOCALAPPDATA\Packages\Claude_* -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName; Copy-Item $_.FullName (Join-Path $env:REAL_CLAUDE_OUT ("log-" + $_.Name)) }
-          Compress-Archive "$env:REAL_CLAUDE_OUT\kernel-network.csv" "$env:REAL_CLAUDE_OUT\kernel-network.zip"; Remove-Item "$env:REAL_CLAUDE_OUT\kernel-network.csv"
+          Get-ChildItem -Recurse -Filter main*.log $env:LOCALAPPDATA\Claude, $env:APPDATA\Claude, $env:LOCALAPPDATA\Packages\Claude_* -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName; Copy-Item $_.FullName (Join-Path $env:REAL_CLAUDE_OUT ("log-" + $_.Name)) }
+          Get-ChildItem $env:LOCALAPPDATA\AnthropicClaude\*.log -ErrorAction SilentlyContinue | Copy-Item -Destination $env:REAL_CLAUDE_OUT
+          Get-AppxPackage *Claude* | Format-List PackageFullName
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows
+          name: windows-${{ matrix.package }}
+          path: out
+
+  macos:
+    name: Claude on macOS
+    if: contains(github.event.head_commit.message, '[mac]')
+    runs-on: macos-latest
+    timeout-minutes: 35
+    env:
+      REAL_CLAUDE_OUT: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+      - name: Look around
+        continue-on-error: true
+        run: |
+          mkdir -p "$REAL_CLAUDE_OUT"
+          sw_vers; id; csrutil status; spctl --status; launchctl managername
+          scutil --proxy; scutil --dns | head -20; ifconfig -l
+          man tcpdump | col -b | grep -n -A12 -E '^ *-k|pktap' | head -90 || true
+          (sudo -n eslogger exec > /tmp/es.txt 2>&1 & sleep 2; /usr/bin/true; sleep 1; sudo -n pkill -x eslogger); wc /tmp/es.txt; cut -c1-300 /tmp/es.txt | head -3
+          plutil -p ~/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist 2>/dev/null | grep -B3 -A3 -i https || echo "no default browser chosen"
+          osascript -e 'tell application "System Events" to get name of every process whose background only is false' || true
+          sudo -n sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" 'select service, client, auth_value from access' | head -60 || true
+          curl -sSo /dev/null -w 'install.sh %{http_code}\n' https://claude.ai/install.sh
+      - name: Install Claude
+        run: |
+          npm i -g @anthropic-ai/claude-code
+          curl -sSo /tmp/Claude.zip https://downloads.claude.ai/releases/darwin/universal/19.39161.4/Claude-bdcc341237f0c18e7a65968e2f60a781969860d6.zip
+          ditto -x -k /tmp/Claude.zip /Applications
+          defaults read /Applications/Claude.app/Contents/Info CFBundleShortVersionString
+          ls -ld /Applications /Applications/Claude.app
+      - name: Run it under Furci
+        run: go test -tags realclaude -run TestReal -v -timeout 25m ./internal/platform/
+      - name: Collect
+        if: always()
+        continue-on-error: true
+        run: |
+          for f in ~/Library/Logs/Claude/*.log ~/Library/Caches/com.anthropic.claudefordesktop.ShipIt/*.log; do [ -f "$f" ] && cp "$f" "$REAL_CLAUDE_OUT/log-$(basename "$f")"; done
+          ls -la ~/Library/Logs/Claude ~/Library/Caches/com.anthropic.claudefordesktop* "$HOME/Library/Application Support/Claude"
+          defaults read /Applications/Claude.app/Contents/Info CFBundleShortVersionString
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos
           path: out
