@@ -1,7 +1,6 @@
 name: Temporary browser check
 on:
-  push:
-    branches: [claude/furci-v1.6.0]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -30,21 +29,3 @@ jobs:
         with:
           go-version: "1.27.x"
       - run: go test -v -run 'TestRealBrowser' -timeout 8m ./internal/platform/
-  timezone:
-    runs-on: windows-latest
-    timeout-minutes: 8
-    defaults:
-      run:
-        shell: pwsh
-        working-directory: .github/tz-check
-    steps:
-      - uses: actions/checkout@v4
-      - run: npm i --no-audit --no-fund electron@latest
-      - run: |
-          $n = "console.log('RESULT node TZ=' + process.env.TZ, Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(2026,6,1).getTimezoneOffset())"
-          tzutil /s "China Standard Time"
-          npx electron . | Out-String
-          node -e $n
-          $env:TZ = 'America/New_York'
-          npx electron . | Out-String
-          node -e $n

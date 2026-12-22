@@ -1,0 +1,26 @@
+name: Temporary time zone check
+on:
+  push:
+    branches: [claude/furci-v1.6.0]
+permissions:
+  contents: read
+jobs:
+  timezone:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: |
+          tzutil /s "China Standard Time"
+          $page = 'data:text/html,<body><script>document.body.innerText="RESULT "+Intl.DateTimeFormat().resolvedOptions().timeZone+" "+navigator.language+" "+Intl.NumberFormat().resolvedOptions().locale</script>'
+          $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+          $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+          foreach ($tz in '', 'America/New_York') {
+            if ($tz) { $env:TZ = $tz }
+            foreach ($b in $chrome, $edge) {
+              echo "TZ=$env:TZ $b"
+              & $b --headless=new --no-first-run --user-data-dir=$env:RUNNER_TEMP\p$(Get-Random) --dump-dom $page 2>$null | Select-String 'RESULT [A-Z][a-z]' | ForEach-Object { $_.Line -replace '.*(RESULT [^<]*).*', '$1' }
+            }
+          }
