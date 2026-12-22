@@ -52,25 +52,24 @@ func (d *darwinAdapter) RunningBrowser(dataDir string) (int, string) {
 	if err != nil || pid <= 1 {
 		return 0, ""
 	}
-	cmdline := commandLine(pid)
+	_, cmdline := commandLine(pid)
 	if !strings.Contains(cmdline, "--user-data-dir="+dataDir) {
 		return 0, "" // the lock was left behind, and another program has the number now
 	}
 	return pid, cmdline
 }
 
-// commandLine returns the command line of a process of this user. Unlike ps, which is privileged, it
-// also works in the sandbox that Claude Code runs in, and OpenLink with it.
-func commandLine(pid int) string {
-	buf, err := unix.SysctlRaw("kern.procargs2", pid)
-	if err != nil || len(buf) < 4 {
-		return ""
+// commandLine returns the program and the command line of a process of this user. Unlike ps, which is
+// privileged, it also works in the sandbox that Claude Code runs in, and OpenLink with it.
+func commandLine(pid int) (path, args string) {
+	raw, err := unix.SysctlRaw("kern.procargs2", pid)
+	if err != nil || len(raw) < 4 {
+		return "", ""
 	}
-	argc := int(binary.LittleEndian.Uint32(buf))
-	// First the program's path, filled up with zeros, then the arguments, then the environment.
-	_, rest, _ := bytes.Cut(buf[4:], []byte{0})
-	args := strings.Split(string(bytes.TrimLeft(rest, "\x00")), "\x00")
-	return strings.Join(args[:min(argc, len(args))], " ")
+	argc := int(binary.LittleEndian.Uint32(raw))
+	exe, rest, _ := bytes.Cut(raw[4:], []byte{0})
+	list := bytes.SplitN(bytes.TrimLeft(rest, "\x00"), []byte{0}, argc+1) // the environment follows
+	return string(exe), string(bytes.Join(list[:min(argc, len(list))], []byte(" ")))
 }
 
 func (d *darwinAdapter) StartBrowser(b Browser, args []string, effectiveTZ string) error {
