@@ -1113,6 +1113,7 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 		{Label: "安全打开 Claude", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.triggerOpenClaude()
 		}},
+		profilesMenu(d.profiles, d.busy, d.triggerLaunchProfile),
 		{Label: "运行防漏自检", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.page = pageDiag
 			d.ShowWindow()
@@ -1127,6 +1128,37 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 			d.RequestQuit()
 		}},
 	})
+}
+
+// profilesMenu is the tray's submenu that starts a profile, as its button on the 分身 page does. It
+// is hidden while there are none.
+func profilesMenu(profiles []core.AccountProfile, busy bool, launch func(id string)) *mygo.MenuItem {
+	items := make([]*mygo.MenuItem, 0, len(profiles))
+	for _, prof := range profiles {
+		items = append(items, &mygo.MenuItem{
+			Label:    menuName(prof.Name, runtime.GOOS),
+			Disabled: busy,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				launch(prof.ID)
+			},
+		})
+	}
+	return &mygo.MenuItem{Label: "启动分身", Submenu: items, Hidden: len(items) == 0}
+}
+
+// menuName is a name the user chose as a menu shows it: on one line, a long one without its middle,
+// as names that begin alike differ at the end. Windows would take a single & for the mark of a
+// shortcut key.
+func menuName(name, goos string) string {
+	const longest, tail = 30, 10
+	name = strings.Join(strings.Fields(name), " ")
+	if r := []rune(name); len(r) > longest {
+		name = string(r[:longest-1-tail]) + "…" + string(r[len(r)-tail:])
+	}
+	if goos == "windows" {
+		name = strings.ReplaceAll(name, "&", "&&")
+	}
+	return name
 }
 
 // trayUpdateItem offers the restart into an update installed in the background, and is
