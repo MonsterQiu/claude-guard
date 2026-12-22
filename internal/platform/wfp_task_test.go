@@ -492,6 +492,29 @@ func TestDesktopFoundUnderEitherName(t *testing.T) {
 	}
 }
 
+// Seen with 19.39161: Claude Desktop's updater goes online past the gateway, and the kernel filters let
+// it. No other Update.exe is any of Furci's business: that is what most updaters of its kind are called.
+func TestKernelFiltersNameClaudesUpdater(t *testing.T) {
+	lad := t.TempDir()
+	if got := claudeDesktopUpdater(lad); got != "" {
+		t.Errorf("found the updater %q where Claude Desktop is not installed", got)
+	}
+	updater := filepath.Join(lad, "AnthropicClaude", "Update.exe")
+	if err := os.MkdirAll(filepath.Dir(updater), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(updater, []byte("pe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := claudeDesktopUpdater(lad); got != updater {
+		t.Errorf("found the updater %q, want %q", got, updater)
+	}
+	claudes := `C:\Users\alice\AppData\Local\AnthropicClaude\Update.exe`
+	if got := ValidateWindowsClaudeExePaths([]string{claudes, `C:\Users\alice\AppData\Local\Discord\Update.exe`}); !reflect.DeepEqual(got, []string{claudes}) {
+		t.Errorf("the filters would name %q, want %q", got, claudes)
+	}
+}
+
 func TestWFPDaemonActionLifecycleAndVersionUpdate(t *testing.T) {
 	// 1. Clean GUI quit writes desired.Enabled=false even while config.Enabled=true -> drop filters (no lockout!).
 	if got := decideWFPDaemonAction(true, true, WFPDesiredState{Enabled: false, BinaryVersion: "1.5.1"}, true, true, "1.5.1"); got != wfpDaemonDrop {

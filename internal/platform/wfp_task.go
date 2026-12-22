@@ -94,7 +94,8 @@ func cleanWindowsPath(raw string) (string, error) {
 }
 
 // ValidateWindowsClaudeExePaths filters candidate paths down to deduplicated, normalized
-// Windows local-drive Claude.exe / claude.exe binaries (rejecting UNC, relative, .cmd, and non-Claude binaries).
+// Windows local-drive Claude.exe / claude.exe binaries and Claude Desktop's updater (rejecting UNC,
+// relative, .cmd, and non-Claude binaries).
 func ValidateWindowsClaudeExePaths(paths []string) []string {
 	var out []string
 	seen := make(map[string]bool, len(paths))
@@ -108,16 +109,28 @@ func ValidateWindowsClaudeExePaths(paths []string) []string {
 		if idx >= 0 {
 			base = clean[idx+1:]
 		}
-		if !strings.EqualFold(base, "claude.exe") {
+		key := strings.ToLower(clean)
+		if !strings.EqualFold(base, "claude.exe") && !strings.HasSuffix(key, `\anthropicclaude\update.exe`) {
 			continue
 		}
-		key := strings.ToLower(clean)
 		if !seen[key] {
 			seen[key] = true
 			out = append(out, clean)
 		}
 	}
 	return out
+}
+
+// claudeDesktopUpdater returns the updater of Claude Desktop, "" if there is none. Claude starts it
+// half a minute after its own start and every few hours. It heeds neither the proxy that Claude was
+// started with nor the proxy variables: it tells api.anthropic.com the id of this device, and fetches
+// new versions, past the gateway.
+func claudeDesktopUpdater(localAppData string) string {
+	path := filepath.Join(localAppData, "AnthropicClaude", "Update.exe")
+	if localAppData == "" || !statDesktopCandidate(path) {
+		return ""
+	}
+	return path
 }
 
 // isAnthropicDesktopImagePath reports whether a Windows full executable path belongs
