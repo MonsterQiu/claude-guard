@@ -451,9 +451,22 @@ func (c *Controller) probeCountryOf(ctx context.Context, port int) core.ExitInfo
 	if c.cfg.Get().ChannelMode == core.ChannelUpstream {
 		return c.probeGeneralCountry(ctx, port)
 	}
+	if !c.claudeInUse() {
+		return c.probeGeneralCountry(ctx, port)
+	}
 	claude := c.probeSite(ctx, port, claudeMainSite)
 	general := c.probeGeneralCountry(ctx, port)
-	return strictExit(<-claude, general)
+	return strictExit(waitForExit(claude), general)
+}
+
+// claudeInUse reports whether Claude is running or stopped, as far as the app knows. Its site need
+// not be asked every 30 seconds for nothing.
+func (c *Controller) claudeInUse() bool {
+	if c.isFrozen() || c.getWatchdogState() == WatchdogFrozen || c.adapter.IsClaudeDesktopRunning() {
+		return true
+	}
+	last := c.relayHealthSnapshot().LastClaudeRxAt
+	return !last.IsZero() && c.now().Sub(last) < 2*time.Minute
 }
 
 // probeSite asks where site, one of Claude's own, is reached from. A proxy client may have a node of
@@ -470,6 +483,16 @@ func (c *Controller) probeSite(ctx context.Context, port int, site string) <-cha
 		answer <- exit
 	}()
 	return answer
+}
+
+// waitForExit waits a little longer for an answer of probeSite, once everything else is known.
+func waitForExit(answer <-chan core.ExitInfo) core.ExitInfo {
+	select {
+	case exit := <-answer:
+		return exit
+	case <-time.After(1500 * time.Millisecond):
+		return core.ExitInfo{}
+	}
 }
 
 // strictExit returns the exit to go by if a proxy client sends Claude's sites over one route and
@@ -1452,6 +1475,7 @@ func (c *Controller) UpdatePortPreference(ctx context.Context, customPort int, a
 		return c.RefreshStatus(ctx), err
 	}
 	core.ClearVerifiedExit()
+	c.exits.forget()
 	c.forgetLocalProxies()
 
 	c.mu.RLock()
@@ -3141,12 +3165,7 @@ func (c *Controller) probeTerminalExit(ctx context.Context, cfg core.Config, por
 	const site = "anthropic.com" // has its API
 	answer := c.probeSite(ctx, port, site)
 	general := cliProbeExitFn(ctx, port)
-	var claude core.ExitInfo
-	select {
-	case claude = <-answer:
-	case <-time.After(1500 * time.Millisecond):
-	}
-	exit := strictExit(claude, general)
+	exit := strictExit(waitForExit(answer), general)
 	if exit.Restricted && general.Reachable && !general.Restricted {
 		exit.Message = fmt.Sprintf("%s 走的是%s节点，其他网站走的是%s。请在代理软件的规则里，把 claude.ai、claude.com 和 anthropic.com 分到同一个合规节点", site, exit.CountryName, general.CountryName)
 	}

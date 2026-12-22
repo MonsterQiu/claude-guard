@@ -209,6 +209,7 @@ type LocalProxyEndpoint struct {
 type RelayHealthSnapshot struct {
 	LastDialOKAt       time.Time `json:"lastDialOkAt,omitempty"`
 	LastUpstreamRxAt   time.Time `json:"lastUpstreamRxAt,omitempty"`
+	LastClaudeRxAt     time.Time `json:"lastClaudeRxAt,omitempty"` // from Claude's own sites, without Furci's checks
 	ConsecDialFails    int       `json:"consecDialFails"`
 	ZeroByteTunnels    int       `json:"zeroByteTunnels"`
 	RouteGeneration    uint64    `json:"routeGeneration"`

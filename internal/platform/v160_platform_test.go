@@ -173,6 +173,8 @@ func TestV160_WatchdogAsksClaudesOwnSiteToo(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := testController()
+	adapter := &gatewayTestAdapter{appRunning: true}
+	c.adapter = adapter
 	c.countryProbeFn = nil
 	asked := ""
 	c.domainTraceFn = func(_ context.Context, _ int, _ core.ProxyProtocol, url string) core.DomainTraceResult {
@@ -185,6 +187,13 @@ func TestV160_WatchdogAsksClaudesOwnSiteToo(t *testing.T) {
 	if count("www.cloudflare.com:443") == 0 {
 		t.Error("the route of everything else was not checked any more")
 	}
+
+	adapter.appRunning, asked = false, ""
+	c.probeCountry(t.Context(), proxy)
+	if asked != "" {
+		t.Errorf("asked %q while nobody uses Claude", asked)
+	}
+	adapter.appRunning = true
 
 	// A dedicated IP is the exit of all sites alike.
 	asked, cfg.ChannelMode = "", core.ChannelUpstream

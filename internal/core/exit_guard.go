@@ -101,15 +101,22 @@ func (r *RelayServer) checkExit(prof ProxyProfile, targetAddr string) *exitCheck
 	r.exitChecks[key] = c
 	go func() {
 		defer close(c.done)
-		exit, known := exitThroughProfile(prof, site)
+		started := time.Now()
+		trace := traceThroughProfile(prof, site)
+		exit, known := trace.ExitInfo()
 		// If nobody tells, Claude goes on as before: the watchdog keeps looking. But then do
 		// not hold up every connection to ask again.
-		hold := exitUnknownFresh
-		if known {
+		var hold time.Duration
+		switch {
+		case known:
 			hold = exitCheckFresh
 			if err := r.judgeExit(site, exit); err != nil {
 				c.refusal = exitRefusedError{err}
 			}
+		case trace.StatusCode != 0: // the site answers, only not this
+			hold = exitUnknownFresh
+		default: // no connection, as while the proxy client restarts, perhaps on another node
+			hold = 3 * time.Since(started)
 		}
 		c.until = time.Now().Add(hold)
 	}()
@@ -127,7 +134,7 @@ func (c *exitCheck) wait(ctx context.Context) error {
 	}
 }
 
-func exitThroughProfile(prof ProxyProfile, site string) (ExitInfo, bool) {
+func traceThroughProfile(prof ProxyProfile, site string) DomainTraceResult {
 	ctx, cancel := context.WithTimeout(context.Background(), exitCheckTimeout)
 	defer cancel()
 	tr := &http.Transport{
@@ -137,5 +144,5 @@ func exitThroughProfile(prof ProxyProfile, site string) (ExitInfo, bool) {
 		DisableKeepAlives: true,
 	}
 	defer tr.CloseIdleConnections()
-	return fetchDomainTrace(ctx, &http.Client{Transport: tr}, ClaudeTraceURL(site)).ExitInfo()
+	return fetchDomainTrace(ctx, &http.Client{Transport: tr}, ClaudeTraceURL(site))
 }

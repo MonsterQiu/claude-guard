@@ -18,6 +18,7 @@ type nodeProxy struct {
 	port int
 
 	mu     sync.Mutex
+	down   bool
 	nodes  map[string]string // the country of the node, by domain; "" where nobody tells
 	traces map[string]int    // how often each domain was asked for the exit
 }
@@ -41,9 +42,9 @@ func (p *nodeProxy) serve(w http.ResponseWriter, req *http.Request) {
 	}
 	site := claudeSiteOf(req.Host)
 	p.mu.Lock()
-	country := p.nodes[site]
+	country, down := p.nodes[site], p.down
 	p.mu.Unlock()
-	if site == "" && country == "" {
+	if down || site == "" {
 		http.Error(w, "no such site", http.StatusBadGateway)
 		return
 	}
@@ -75,6 +76,12 @@ func (p *nodeProxy) serve(w http.ResponseWriter, req *http.Request) {
 func (p *nodeProxy) move(site, country string) {
 	p.mu.Lock()
 	p.nodes[site] = country
+	p.mu.Unlock()
+}
+
+func (p *nodeProxy) setDown(down bool) {
+	p.mu.Lock()
+	p.down = down
 	p.mu.Unlock()
 }
 
@@ -168,6 +175,55 @@ func TestV160_NewConnectionsWaitForTheExit(t *testing.T) {
 	}
 	if n := p.asked("claude.com") - before; n != 1 {
 		t.Errorf("without an answer, claude.com was asked %d times for 3 connections, want 1", n)
+	}
+}
+
+// While the proxy client restarts nobody tells, and it may come back on another node. That must not
+// count as "does not tell" for a while.
+func TestV160_ProxyClientRestartsOnAnotherNode(t *testing.T) {
+	p := startNodeProxy(t, map[string]string{"claude.ai": "US"})
+	gateway := startJudgedGateway(t, p)
+	p.setDown(true)
+	if code, _ := connectClaude(t, gateway, "claude.ai"); code == 200 {
+		t.Fatal("connected through a proxy client that is down")
+	}
+	p.move("claude.ai", "HK")
+	p.setDown(false)
+	time.Sleep(200 * time.Millisecond)
+	if code, from := connectClaude(t, gateway, "claude.ai"); code != http.StatusServiceUnavailable {
+		t.Errorf("after the restart, claude.ai answered %d %q", code, from)
+	}
+}
+
+// Whether Claude is in use shows in what comes back from its sites, but not to Furci's own checks.
+func TestV160_ClaudeInUse(t *testing.T) {
+	p := startNodeProxy(t, map[string]string{"claude.ai": "US"})
+	gw := NewLocalGatewayRelay(nil, nil)
+	gw.SetPinManualPort(p.port)
+	port, err := gw.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Stop()
+	open := func(header string) {
+		t.Helper()
+		conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		fmt.Fprintf(conn, "CONNECT claude.ai:443 HTTP/1.1\r\nHost: claude.ai:443\r\n%s\r\nhello\n", header)
+		if _, err := io.ReadAll(conn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open(probeHeader + ": 1\r\n")
+	if at := gw.HealthSnapshot().LastClaudeRxAt; !at.IsZero() {
+		t.Error("a check of Furci's own counts as use of Claude")
+	}
+	open("")
+	if at := gw.HealthSnapshot().LastClaudeRxAt; time.Since(at) > time.Minute {
+		t.Errorf("Claude was last in use at %v", at)
 	}
 }
 

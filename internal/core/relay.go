@@ -275,6 +275,7 @@ type RelayServer struct {
 	// Passive telemetry & Fail-Closed state.
 	lastDialOKAt       atomic.Int64 // UnixNano
 	lastUpstreamRxAt   atomic.Int64 // UnixNano
+	lastClaudeRxAt     atomic.Int64 // UnixNano; from Claude's own sites, without Furci's checks
 	consecDialFails    atomic.Int32
 	zeroByteTunnels    atomic.Int32
 	routeGeneration    atomic.Uint64
@@ -604,7 +605,10 @@ func (r *RelayServer) HealthSnapshot() RelayHealthSnapshot {
 	}
 	r.mu.RUnlock()
 
-	var lastDialOK, lastRx time.Time
+	var lastDialOK, lastRx, lastClaudeRx time.Time
+	if ns := r.lastClaudeRxAt.Load(); ns > 0 {
+		lastClaudeRx = time.Unix(0, ns)
+	}
 	if ns := r.lastDialOKAt.Load(); ns > 0 {
 		lastDialOK = time.Unix(0, ns)
 	}
@@ -615,6 +619,7 @@ func (r *RelayServer) HealthSnapshot() RelayHealthSnapshot {
 	return RelayHealthSnapshot{
 		LastDialOKAt:       lastDialOK,
 		LastUpstreamRxAt:   lastRx,
+		LastClaudeRxAt:     lastClaudeRx,
 		ConsecDialFails:    int(r.consecDialFails.Load()),
 		ZeroByteTunnels:    int(r.zeroByteTunnels.Load()),
 		RouteGeneration:    r.routeGeneration.Load(),
@@ -899,6 +904,9 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 		r.writeRelayError(w, err)
 		return
 	}
+	if tracked, ok := upConn.(*healthTrackedConn); ok {
+		tracked.ownProbe = ownProbe
+	}
 	upConn = r.activeMeter().WrapConn(upConn)
 
 	hj, ok := w.(http.Hijacker)
@@ -1154,6 +1162,7 @@ type healthTrackedConn struct {
 	relay      *RelayServer
 	epoch      uint64 // the relay's tunnelEpoch when this was dialed
 	toClaude   bool   // one of Claude's own sites, the only ones that tell on a route
+	ownProbe   bool   // a check of Furci's
 	routeKey   string
 	isBackup   bool
 	isChain    bool
@@ -1168,7 +1177,11 @@ func (c *healthTrackedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		c.upstreamRx.Add(int64(n))
-		c.relay.lastUpstreamRxAt.Store(time.Now().UnixNano())
+		now := time.Now().UnixNano()
+		c.relay.lastUpstreamRxAt.Store(now)
+		if c.toClaude && !c.ownProbe {
+			c.relay.lastClaudeRxAt.Store(now)
+		}
 		c.relay.zeroByteTunnels.Store(0)
 		if c.rxNoted.CompareAndSwap(false, true) && (c.routeKey != "" || c.localAddr != "" || c.isChain) {
 			c.relay.noteRoutePayloadRx(c.routeKey, c.toClaude, c.isBackup, c.isChain, c.localAddr)
