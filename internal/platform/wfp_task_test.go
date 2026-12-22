@@ -326,6 +326,9 @@ func TestFastTerminalLaunchPreflightAndInvalidationHooks(t *testing.T) {
 		adapter:       adp,
 		selfExe:       "/tmp/fake-furci",
 		profileRelays: make(map[string]*core.RelayServer),
+		domainTraceFn: func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
+			return core.DomainTraceResult{}
+		},
 	}
 
 	// 1. Cold start probes once and caches verified_exit.json.
@@ -335,7 +338,7 @@ func TestFastTerminalLaunchPreflightAndInvalidationHooks(t *testing.T) {
 	if got := atomic.LoadInt32(&probeCalls); got != 1 {
 		t.Fatalf("expected 1 probe on cold start, got %d", got)
 	}
-	if adp.lastPort != port || adp.lastTZ != "Asia/Tokyo" {
+	if adp.lastPort == port || adp.lastTZ != "Asia/Tokyo" { // it gets a gateway in front of the proxy
 		t.Fatalf("unexpected exec args: port=%d tz=%q", adp.lastPort, adp.lastTZ)
 	}
 

@@ -398,6 +398,7 @@ type StatusSnapshot struct {
 	ExitNodeType            string   `json:"exitNodeType,omitempty"`
 	ExitNodeLabel           string   `json:"exitNodeLabel,omitempty"`
 	ExitLatencyMs           int64    `json:"exitLatencyMs"`
+	ExitIPCount             int      `json:"exitIpCount,omitempty"` // addresses Claude was seen from in the last 24 hours, in ChannelLocal
 	TimezoneMode            string   `json:"timezoneMode"`
 	EffectiveTimezone       string   `json:"effectiveTimezone"`
 	LocaleAlign             bool     `json:"localeAlign"`

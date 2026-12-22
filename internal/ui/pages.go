@@ -542,7 +542,7 @@ func (d *DesktopUI) networkPage(c *ui.Context, p palette) {
 	})
 
 	section(c, p, "出口", nil, func() {
-		row(c, p, "出口 IP", func() {
+		exitIP := func() {
 			switch {
 			case !d.snap.ExitReachable:
 				valueText(c, p, "未探测", false, p.tertiary)
@@ -558,7 +558,12 @@ func (d *DesktopUI) networkPage(c *ui.Context, p palette) {
 					badge(c, p, nt, d.snap.ExitNodeLabel)
 				}
 			}
-		})
+		}
+		if n := d.snap.ExitIPCount; n > 1 && d.snap.ChannelMode != core.ChannelUpstream {
+			descRow(c, p, "出口 IP", fmt.Sprintf("24 小时内用过 %d 个，建议在代理软件里固定一个节点", n), exitIP)
+		} else {
+			row(c, p, "出口 IP", exitIP)
+		}
 		rowSeparator(c, p)
 		latency := "—"
 		if d.snap.ExitReachable && d.snap.ExitLatencyMs > 0 {
