@@ -34,6 +34,10 @@ def pac(c, name):
     path = c.recv(4096).split(b' ')[1].decode(); log(name, path)
     body = open(sys.argv[1] + path).read().encode()
     c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: %d\r\nConnection: close\r\n\r\n' % len(body) + body); c.close()
+def refuse(c, name):
+    line = c.recv(4096).split(b'\r\n')[0].decode(); log(name, line); c.sendall(b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'); c.close()
+def mute(c, name):
+    line = c.recv(4096).split(b'\r\n')[0].decode(errors='replace'); log(name, line); time.sleep(60); c.close()
 def serve(port, f, name):
     s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', port)); s.listen(50)
     def one(c):
@@ -41,6 +45,6 @@ def serve(port, f, name):
         except Exception as e: log(name, 'error', e)
     while True:
         c, _ = s.accept(); threading.Thread(target=one, args=(c,), daemon=True).start()
-for p, f, n in ((17001, http, 'HTTP-A'), (17002, http, 'HTTP-B'), (17003, socks, 'SOCKS'), (17004, pac, 'PAC')):
+for p, f, n in ((17001, http, 'HTTP-A'), (17002, http, 'HTTP-B'), (17003, socks, 'SOCKS'), (17004, pac, 'PAC'), (17005, refuse, 'REFUSES'), (17006, mute, 'MUTE')):
     threading.Thread(target=serve, args=(p, f, n), daemon=True).start()
 log('ready'); time.sleep(3600)

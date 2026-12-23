@@ -81,16 +81,6 @@ type desktopGapAdapter interface {
 	DesktopGapCovered() bool
 }
 
-// duetGuardAdapter is an optional adapter hook for companion protection of
-// Claude Duet (macOS), which relies on the OS system proxy / TUN rather than
-// CLI/Electron proxy flags.
-type duetGuardAdapter interface {
-	FindClaudeDuetApp() string
-	IsClaudeDuetRunning() bool
-	FreezeClaudeDuet() bool
-	ThawClaudeDuet() bool
-}
-
 type idePassthroughExecutor interface {
 	ExecPassthroughClaudeIDE(realClaude string, args []string) int
 }
@@ -131,11 +121,6 @@ const (
 	watchdogSettlingWindow        = 6 * time.Second
 	watchdogUpstreamRxQuietWindow = 30 * time.Second
 	watchdogUpstreamRxSoftWindow  = 15 * time.Second
-	duetTraceProbeTimeout         = 5 * time.Second
-	duetNormalProbeInterval       = 30 * time.Second
-	duetThawProbeInterval         = 10 * time.Second
-	duetAlertQuietWindow          = 5 * time.Minute
-	duetMismatchQuietWindow       = 45 * time.Minute
 )
 
 func watchdogCountryProbeTimeout(port int) time.Duration {
@@ -306,18 +291,14 @@ type Controller struct {
 	lastClaudeTraceAt  time.Time
 	lastClaudeTraceKey string
 
-	lastMainClaudeExit   core.ExitInfo
-	lastMainClaudeExitAt time.Time
+	lastMainClaudeExit core.ExitInfo // as claude.ai saw it last
 
-	duetSigMu           sync.Mutex // serializes FreezeClaudeDuet/ThawClaudeDuet; lock order: duetSigMu -> c.mu
-	duetThawGen         uint64     // guarded by duetSigMu
-	duetFrozen          bool
-	duetFreezeReason    string
-	duetLastAlertAt     time.Time
-	duetLastAlertKey    string
-	duetLastMismatchAt  time.Time
-	duetLastMismatchKey string
-	duetLastProbeAt     time.Time
+	duetSigMu   sync.Mutex // held while Claude Duet is stopped or resumed. mu may be taken then, but not the other way round.
+	duetThawGen uint64     // how often it was resumed; duetSigMu guards it
+	duet        duetState
+	duetKick    chan struct{} // to duetLoop; nil unless it runs
+	channelLost bool          // Claude's channel is gone, and there is no gateway to stand in for it
+	restarting  bool          // see RestartIntoUpdate
 
 	exits      exitWatch
 	exitAlarms chan exitAlarm // to the watchdog; nil unless it runs
@@ -594,21 +575,12 @@ func (c *Controller) probeDomainTrace(ctx context.Context, port int, proto core.
 	return core.ProbeDomainExitTraceDetailed(ctx, port, proto, traceURL)
 }
 
-func (c *Controller) probeDuetTrace(ctx context.Context, ep core.LocalProxyEndpoint, traceURL string) core.DomainTraceResult {
-	if c.probeDuetTraceFn != nil {
-		return c.probeDuetTraceFn(ctx, ep, traceURL)
-	}
-	return core.ProbeDomainExitTraceViaEndpoint(ctx, ep, traceURL)
-}
-
 func (c *Controller) recordMainClaudeExit(exit core.ExitInfo) {
 	if !exit.Reachable || strings.TrimSpace(exit.RawIP) == "" {
 		return
 	}
-	now := c.now()
 	c.mu.Lock()
 	c.lastMainClaudeExit = exit
-	c.lastMainClaudeExitAt = now
 	c.mu.Unlock()
 }
 
@@ -650,7 +622,6 @@ func (c *Controller) clearClaudeTraceCache() {
 	c.lastClaudeTraceAt = time.Time{}
 	c.lastClaudeTraceKey = ""
 	c.lastMainClaudeExit = core.ExitInfo{}
-	c.lastMainClaudeExitAt = time.Time{}
 	c.mu.Unlock()
 }
 
@@ -753,6 +724,7 @@ func (c *Controller) standDown(cfg core.Config) {
 	c.wfpLocked = false
 	c.mu.Unlock()
 	c.adapter.ThawClaudeDesktop()
+	c.setChannelLost(false)
 	c.thawClaudeDuet()
 	c.clearFrozen()
 }
@@ -1626,9 +1598,6 @@ func (c *Controller) UpdateGuardPolicy(ctx context.Context, policyKey string, en
 		}
 	case "guardDesktop":
 		cfg.GuardDesktopLaunch = enabled
-		if !enabled {
-			c.thawClaudeDuet()
-		}
 	case "protectIDE":
 		cfg.ProtectIDEExtensions = enabled
 		if cfg.Enabled {
@@ -1665,6 +1634,12 @@ func (c *Controller) UpdateGuardPolicy(ctx context.Context, policyKey string, en
 		return c.RefreshStatus(ctx), nil
 	}
 	err := core.SaveConfig(cfg)
+	if policyKey == "guardDesktop" {
+		if !enabled {
+			c.thawClaudeDuet()
+		}
+		c.kickDuet()
+	}
 	c.syncIDEProtection(cfg)
 	return c.RefreshStatus(ctx), err
 }
@@ -1868,6 +1843,14 @@ func (c *Controller) UninstallAll() error {
 	return os.RemoveAll(core.HomeDir())
 }
 
+// RestartIntoUpdate has Shutdown leave Claude Duet stopped if it is. The new version is up within
+// seconds, and finds out whether Duet may go on.
+func (c *Controller) RestartIntoUpdate() {
+	c.mu.Lock()
+	c.restarting = true
+	c.mu.Unlock()
+}
+
 func (c *Controller) Shutdown() {
 	c.stopUpkeep()
 	c.stopUpdateLoop()
@@ -1878,7 +1861,12 @@ func (c *Controller) Shutdown() {
 	c.stopAllProfileRelays()
 	c.adapter.DisableKernelFirewall()
 	c.adapter.ThawClaudeDesktop()
-	c.thawClaudeDuet()
+	c.mu.RLock()
+	restarting := c.restarting
+	c.mu.RUnlock()
+	if !restarting || !c.DuetStopped() {
+		c.thawClaudeDuet()
+	}
 	core.ClearClaudeFrozen()
 	core.ClearVerifiedExit()
 }
@@ -2041,15 +2029,13 @@ func (c *Controller) triggerWatchdogRefresh(ctx context.Context) {
 // than thaw blindly, and the watchdog thaws Claude once a compliant exit is
 // back, as it does for its own freezes.
 func (c *Controller) recoverFreeze(cfg core.Config) {
+	c.recoverDuet(cfg)
 	reason, ok := core.ClaudeFrozenMark()
 	if !ok {
-		// Unconditionally clear any orphaned Claude Duet freeze left by an earlier crash.
-		c.thawClaudeDuet()
 		return
 	}
 	if !cfg.Enabled {
 		c.adapter.ThawClaudeDesktop()
-		c.thawClaudeDuet()
 		c.clearFrozen()
 		core.AppendEvent("info", "已解冻上次遗留的 Claude 暂停", reason)
 		return
@@ -2641,12 +2627,9 @@ func (c *Controller) LastSnapshot() core.StatusSnapshot {
 //  5. Deep IP purity, native-vs-broadcast consistency, and RTT jitter score
 func (c *Controller) RunSelfTest(ctx context.Context) (res core.SelfTestResult) {
 	cfg := core.LoadConfig()
-	var duetMainExit core.ExitInfo
+	var duetMainExit core.ExitInfo // as claude.ai sees it: a local proxy may send other sites another way
 	defer func() {
-		if duet, ok := c.duetAdapter(); ok && (duet.FindClaudeDuetApp() != "" || duet.IsClaudeDuetRunning()) {
-			c.detectSystemProxies(true)
-			res.DuetStatus, res.DuetDetail, _ = c.checkClaudeDuetExit(ctx, cfg, duetMainExit)
-		}
+		res.DuetStatus, res.DuetDetail, _ = c.checkClaudeDuetExit(ctx, cfg, duetMainExit)
 	}()
 	localProxy := c.detectLocalProxy(cfg, true)
 	if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
@@ -2752,7 +2735,9 @@ func (c *Controller) RunSelfTest(ctx context.Context) (res core.SelfTestResult) 
 	res.ExitNodeLabel = exitInfo.NodeLabel
 	res.EffectiveTimezone = core.ResolveEffectiveTimezone(cfg, exitInfo)
 	res.ExitRestricted = exitInfo.Restricted
-	duetMainExit = exitInfo
+	if cfg.ChannelMode == core.ChannelUpstream {
+		duetMainExit = exitInfo
+	}
 
 	if exitInfo.Restricted {
 		core.ClearVerifiedExit()
@@ -2773,7 +2758,6 @@ func (c *Controller) RunSelfTest(ctx context.Context) (res core.SelfTestResult) 
 			duetMainExit = claudeExit
 		}
 		if exitInfo.Restricted {
-			duetMainExit = exitInfo
 			core.ClearVerifiedExit()
 			c.mu.Lock()
 			c.lastSnapshot.RouteConsistentVerified = false
@@ -3238,8 +3222,8 @@ func (c *Controller) verifyExit(ctx context.Context, cfg core.Config, what openi
 func (c *Controller) resumeOnGoodExit() {
 	if c.isFrozen() {
 		c.adapter.ThawClaudeDesktop()
-		c.thawClaudeDuet()
 		c.clearFrozen()
+		c.kickDuet() // which has an exit of its own
 	}
 	c.clearGatewaySoftBlock()
 }
@@ -3571,9 +3555,15 @@ func (c *Controller) ensureWatchdogRunning() {
 	if !c.frozen && c.watchdogState == "" {
 		c.watchdogState = WatchdogHealthy
 	}
+	kick := make(chan struct{}, 1)
+	c.duetKick = kick
 	c.mu.Unlock()
 
 	go c.watchdogLoop(ctx)
+	if _, ok := c.duetAdapter(); ok {
+		go c.duetLoop(ctx, kick)
+		c.kickDuet()
+	}
 }
 
 func (c *Controller) stopWatchdog() {
@@ -3582,6 +3572,7 @@ func (c *Controller) stopWatchdog() {
 	c.cancelWatch = nil
 	c.watchdogRun = false
 	c.watchdogRefreshCh = nil
+	c.duetKick = nil
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -3628,441 +3619,7 @@ func (c *Controller) enterDegraded(ctx context.Context, reason string) {
 	}
 }
 
-func (c *Controller) duetAdapter() (duetGuardAdapter, bool) {
-	if c == nil || c.adapter == nil {
-		return nil, false
-	}
-	a, ok := c.adapter.(duetGuardAdapter)
-	return a, ok
-}
-
-func (c *Controller) isDuetRunning() bool {
-	duet, ok := c.duetAdapter()
-	if !ok {
-		return false
-	}
-	return duet.IsClaudeDuetRunning()
-}
-
-func (c *Controller) isDuetFrozen() bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.duetFrozen
-}
-
-func (c *Controller) currentDuetThawGen() uint64 {
-	c.duetSigMu.Lock()
-	gen := c.duetThawGen
-	c.duetSigMu.Unlock()
-	return gen
-}
-
-// freezeClaudeDuet freezes Claude Duet (SIGSTOP on macOS) if the adapter supports it
-// and Claude Duet is currently running. Never holds c.mu during adapter calls.
-func (c *Controller) freezeClaudeDuet(reason string) bool {
-	return c.freezeClaudeDuetWithGuard(nil, 0, false, reason)
-}
-
-func (c *Controller) freezeClaudeDuetCtx(ctx context.Context, reason string) bool {
-	return c.freezeClaudeDuetWithGuard(ctx, 0, false, reason)
-}
-
-func (c *Controller) freezeClaudeDuetWithGuard(ctx context.Context, expectedThawGen uint64, checkThawGen bool, reason string) bool {
-	duet, ok := c.duetAdapter()
-	if !ok {
-		return false
-	}
-	c.duetSigMu.Lock()
-	defer c.duetSigMu.Unlock()
-	if ctx != nil && ctx.Err() != nil {
-		return false
-	}
-	if checkThawGen && c.duetThawGen != expectedThawGen {
-		return false
-	}
-	if !duet.IsClaudeDuetRunning() {
-		return false
-	}
-	if !duet.FreezeClaudeDuet() {
-		return false
-	}
-	c.mu.Lock()
-	c.duetFrozen = true
-	c.duetFreezeReason = strings.TrimSpace(reason)
-	c.mu.Unlock()
-	return true
-}
-
-// syncFreezeClaudeDuet freezes Claude Duet alongside Claude Desktop when desktop launch
-// guard protection is enabled.
-func (c *Controller) syncFreezeClaudeDuet(ctx context.Context, cfg core.Config, reason string) bool {
-	if !cfg.Enabled || !cfg.GuardDesktopLaunch {
-		return false
-	}
-	return c.freezeClaudeDuetCtx(ctx, reason)
-}
-
-// thawClaudeDuet unconditionally thaws Claude Duet whenever the adapter supports it
-// and clears in-memory duet freeze tracking. Never holds c.mu during adapter calls.
-func (c *Controller) thawClaudeDuet() bool {
-	duet, ok := c.duetAdapter()
-	c.duetSigMu.Lock()
-	defer c.duetSigMu.Unlock()
-	var thawed bool
-	if ok {
-		thawed = duet.ThawClaudeDuet()
-	}
-	c.duetThawGen++
-	c.mu.Lock()
-	c.duetFrozen = false
-	c.duetFreezeReason = ""
-	c.mu.Unlock()
-	return thawed
-}
-
-func (c *Controller) duetSystemProxyEndpoints() []core.LocalProxyEndpoint {
-	raw := c.systemProxyEndpoints()
-	if len(raw) == 0 {
-		return nil
-	}
-	out := make([]core.LocalProxyEndpoint, 0, len(raw))
-	for _, ep := range raw {
-		if ep.Port <= 0 || ep.Port > 65535 || core.IsGuardRelayPort(ep.Port) {
-			continue
-		}
-		out = append(out, ep)
-	}
-	return out
-}
-
-func formatDuetProxyEndpoint(ep core.LocalProxyEndpoint) string {
-	host := strings.TrimSpace(ep.Host)
-	if host != "" && !isLoopbackProxyHost(host) {
-		return fmt.Sprintf("%s:%d", host, ep.Port)
-	}
-	return fmt.Sprintf(":%d", ep.Port)
-}
-
-func (c *Controller) checkClaudeDuetExit(ctx context.Context, cfg core.Config, mainExit core.ExitInfo) (status, detail string, duetExit core.ExitInfo) {
-	status, detail, duetExit, _ = c.checkClaudeDuetExitDetailed(ctx, cfg, mainExit)
-	return status, detail, duetExit
-}
-
-func (c *Controller) checkClaudeDuetExitDetailed(ctx context.Context, cfg core.Config, mainExit core.ExitInfo) (status, detail string, duetExit core.ExitInfo, trace core.DomainTraceResult) {
-	duet, ok := c.duetAdapter()
-	if !ok || (duet.FindClaudeDuetApp() == "" && !duet.IsClaudeDuetRunning()) {
-		return "", "", core.ExitInfo{}, core.DomainTraceResult{}
-	}
-
-	endpoints := c.duetSystemProxyEndpoints()
-	tunActive := c.isTunActive()
-	if len(endpoints) == 0 {
-		if !tunActive {
-			return core.DuetStatusUnprotected,
-				"Claude Duet 只认系统代理；当前无系统代理且无虚拟网卡，会用本机真实 IP 直连。请在代理软件里打开「系统代理」或「虚拟网卡」",
-				core.ExitInfo{},
-				core.DomainTraceResult{}
-		}
-		return core.DuetStatusUnverified,
-			"Claude Duet 当前经虚拟网卡路由，无系统代理端口可供 Furci 核验同 IP，请确保代理软件已把 Claude 域名固定到与 Furci 相同的合规节点",
-			core.ExitInfo{},
-			core.DomainTraceResult{}
-	}
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, duetTraceProbeTimeout)
-	defer cancel()
-
-	traceURL := core.ClaudeTraceURL(claudeMainSite)
-	usedEP := endpoints[0]
-	for _, ep := range endpoints {
-		res := c.probeDuetTrace(probeCtx, ep, traceURL)
-		if res.Reachable {
-			usedEP = ep
-			trace = res
-			break
-		}
-		if trace.StatusCode == 0 && (res.StatusCode != 0 || res.BlockedByEdge) {
-			usedEP = ep
-			trace = res
-		}
-	}
-
-	epLabel := formatDuetProxyEndpoint(usedEP)
-	exit, known := trace.ExitInfo()
-	if !known || !exit.Reachable {
-		if trace.BlockedByEdge && trace.StatusCode > 0 {
-			return core.DuetStatusUnverified,
-				fmt.Sprintf("未能核验 Claude Duet 经系统代理 %s 的 claude.ai 出口（边缘返回 HTTP %d）", epLabel, trace.StatusCode),
-				core.ExitInfo{},
-				trace
-		}
-		return core.DuetStatusUnverified,
-			fmt.Sprintf("未能核验 Claude Duet 经系统代理 %s 的 claude.ai 出口（连接超时或不可达）", epLabel),
-			core.ExitInfo{},
-			trace
-	}
-
-	if exit.Restricted {
-		ipOrCC := exit.DisplayIP()
-		if ipOrCC == "" {
-			ipOrCC = exit.CountryCode
-		}
-		return core.DuetStatusRestricted,
-			fmt.Sprintf("经系统代理 %s 出口位于受限区：%s (%s)", epLabel, exit.CountryName, ipOrCC),
-			exit,
-			trace
-	}
-
-	mainIP := strings.TrimSpace(mainExit.RawIP)
-	duetIP := strings.TrimSpace(exit.RawIP)
-	if mainExit.Reachable && mainIP != "" && duetIP != "" {
-		if strings.EqualFold(mainIP, duetIP) {
-			return core.DuetStatusMatched,
-				fmt.Sprintf("经系统代理 %s → %s (%s)，与 Furci 出口一致", epLabel, exit.CountryName, exit.DisplayIP()),
-				exit,
-				trace
-		}
-		return core.DuetStatusMismatch,
-			fmt.Sprintf("串 IP 风险：经系统代理 %s 出口为 %s (%s)，但 Furci 主出口是 %s (%s)；请同步代理软件的 Claude 规则节点",
-				epLabel, exit.CountryName, exit.DisplayIP(), mainExit.CountryName, mainExit.DisplayIP()),
-			exit,
-			trace
-	}
-
-	return core.DuetStatusUnverified,
-		fmt.Sprintf("经系统代理 %s → %s (%s)（合规），但 Furci 主出口暂不可用，无法比对是否同 IP",
-			epLabel, exit.CountryName, exit.DisplayIP()),
-		exit,
-		trace
-}
-
-func (c *Controller) shouldNotifyDuetAlert(key string, now time.Time) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if key != c.duetLastAlertKey || c.duetLastAlertAt.IsZero() || now.Sub(c.duetLastAlertAt) >= duetAlertQuietWindow {
-		c.duetLastAlertKey = key
-		c.duetLastAlertAt = now
-		return true
-	}
-	return false
-}
-
-func (c *Controller) shouldWarnDuetMismatch(pairKey string, now time.Time) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if pairKey != c.duetLastMismatchKey || c.duetLastMismatchAt.IsZero() || now.Sub(c.duetLastMismatchAt) >= duetMismatchQuietWindow {
-		c.duetLastMismatchKey = pairKey
-		c.duetLastMismatchAt = now
-		return true
-	}
-	return false
-}
-
-func (c *Controller) clearDuetAlertHistory() {
-	c.mu.Lock()
-	c.duetLastAlertKey = ""
-	c.duetLastAlertAt = time.Time{}
-	c.mu.Unlock()
-}
-
-func (c *Controller) clearDuetMismatchHistory() {
-	c.mu.Lock()
-	c.duetLastMismatchKey = ""
-	c.duetLastMismatchAt = time.Time{}
-	c.mu.Unlock()
-}
-
-func (c *Controller) evaluateDuetWatchdog(ctx context.Context, cfg core.Config, mainExit core.ExitInfo, full bool) (probed bool) {
-	if ctx != nil && ctx.Err() != nil {
-		return false
-	}
-	duet, ok := c.duetAdapter()
-	if !ok {
-		return false
-	}
-	wasFrozen := c.isDuetFrozen()
-	if !cfg.Enabled || !cfg.GuardDesktopLaunch {
-		if wasFrozen {
-			c.thawClaudeDuet()
-		}
-		return false
-	}
-
-	if !duet.IsClaudeDuetRunning() {
-		if wasFrozen {
-			c.thawClaudeDuet()
-			c.clearDuetAlertHistory()
-		}
-		return false
-	}
-
-	startThawGen := c.currentDuetThawGen()
-	mainFrozen := c.isFrozen() || c.getWatchdogState() == WatchdogFrozen
-	if mainFrozen {
-		if !wasFrozen {
-			c.freezeClaudeDuetWithGuard(ctx, startThawGen, true, "跟随主守护急停")
-		}
-		return false
-	}
-
-	now := c.now()
-	if full {
-		c.detectSystemProxies(true)
-	}
-	endpoints := c.duetSystemProxyEndpoints()
-	tunActive := c.isTunActive()
-
-	// Fast local path (zero network I/O): catch disappearing system proxy within one 2s tick,
-	// or fast-recover if TUN is restored when frozen.
-	if len(endpoints) == 0 {
-		if !tunActive {
-			if ctx != nil && ctx.Err() != nil {
-				return false
-			}
-			c.mu.Lock()
-			c.duetLastProbeAt = time.Time{}
-			c.mu.Unlock()
-
-			detail := "Claude Duet 只认系统代理；当前无系统代理且无虚拟网卡，会用本机真实 IP 直连。请在代理软件里打开「系统代理」或「虚拟网卡」"
-			if c.freezeClaudeDuetWithGuard(ctx, startThawGen, true, detail) && !wasFrozen {
-				core.AppendEvent("block", "Claude Duet 无代理触发急停", detail)
-				if c.shouldNotifyDuetAlert(core.DuetStatusUnprotected, now) && c.notify != nil {
-					c.notify("Claude Duet 防直连急停已触发", "检测到系统代理与虚拟网卡均已关闭，已暂停 Claude Duet 防止本机真实 IP 直连。")
-				}
-			}
-			return false
-		}
-		if wasFrozen {
-			c.thawClaudeDuet()
-			c.clearDuetAlertHistory()
-			detail := "Claude Duet 当前经虚拟网卡路由，已恢复运行"
-			core.AppendEvent("info", "Claude Duet 已恢复运行", detail)
-			if c.notify != nil {
-				c.notify("Claude Duet 已恢复", "检测到虚拟网卡已接管路由，已自动解除 Claude Duet 暂停。")
-			}
-		}
-		return false
-	}
-
-	// System proxy exists: respect probe cadence so we never spam claude.ai every 2s.
-	c.mu.RLock()
-	lastProbe := c.duetLastProbeAt
-	c.mu.RUnlock()
-	interval := duetNormalProbeInterval
-	if wasFrozen {
-		interval = duetThawProbeInterval
-	}
-	if !full && !lastProbe.IsZero() && now.Sub(lastProbe) < interval {
-		return false
-	}
-
-	status, detail, duetExit, trace := c.checkClaudeDuetExitDetailed(ctx, cfg, mainExit)
-	if ctx != nil && ctx.Err() != nil {
-		return false
-	}
-	c.mu.Lock()
-	c.duetLastProbeAt = now
-	c.mu.Unlock()
-
-	switch status {
-	case core.DuetStatusUnprotected:
-		c.mu.Lock()
-		c.duetLastProbeAt = time.Time{}
-		c.mu.Unlock()
-		if c.freezeClaudeDuetWithGuard(ctx, startThawGen, true, detail) && !wasFrozen {
-			core.AppendEvent("block", "Claude Duet 无代理触发急停", detail)
-			if c.shouldNotifyDuetAlert(core.DuetStatusUnprotected, now) && c.notify != nil {
-				c.notify("Claude Duet 防直连急停已触发", "检测到系统代理与虚拟网卡均已关闭，已暂停 Claude Duet 防止本机真实 IP 直连。")
-			}
-		}
-		return true
-
-	case core.DuetStatusRestricted:
-		if cfg.BlockRestrictedRegions {
-			if c.freezeClaudeDuetWithGuard(ctx, startThawGen, true, detail) {
-				alertKey := core.DuetStatusRestricted + "|" + strings.ToUpper(strings.TrimSpace(duetExit.CountryCode))
-				if !wasFrozen {
-					core.AppendEvent("block", "Claude Duet 受限区节点触发急停", detail)
-					if c.shouldNotifyDuetAlert(alertKey, now) && c.notify != nil {
-						c.notify("Claude Duet 误切受限地区急停", fmt.Sprintf("检测到 Claude Duet 出口位于 %s (%s)，已紧急冻结，切回合规节点后自动恢复。", duetExit.CountryName, duetExit.DisplayIP()))
-					}
-				} else {
-					c.mu.RLock()
-					prevKey := c.duetLastAlertKey
-					c.mu.RUnlock()
-					if alertKey != prevKey && c.shouldNotifyDuetAlert(alertKey, now) {
-						core.AppendEvent("block", "Claude Duet 受限区节点触发急停", detail)
-						if c.notify != nil {
-							c.notify("Claude Duet 误切受限地区急停", fmt.Sprintf("检测到 Claude Duet 出口位于 %s (%s)，已紧急冻结，切回合规节点后自动恢复。", duetExit.CountryName, duetExit.DisplayIP()))
-						}
-					}
-				}
-			}
-			return true
-		}
-		if wasFrozen {
-			c.thawClaudeDuet()
-			c.clearDuetAlertHistory()
-			core.AppendEvent("info", "Claude Duet 已恢复运行", detail)
-			if c.notify != nil {
-				c.notify("Claude Duet 已恢复", "检测到系统代理已恢复，已自动解除 Claude Duet 暂停。")
-			}
-		}
-		return true
-
-	case core.DuetStatusMismatch:
-		// Never freeze on IP mismatch — warn with per-IP-pair deduplication, and thaw if recovering from an earlier freeze.
-		if wasFrozen {
-			c.thawClaudeDuet()
-			c.clearDuetAlertHistory()
-			core.AppendEvent("info", "Claude Duet 已恢复运行", detail)
-			if c.notify != nil {
-				c.notify("Claude Duet 已恢复", fmt.Sprintf("检测到 Claude Duet 已切回合规节点 (%s)，已自动解除暂停。", duetExit.CountryName))
-			}
-		}
-		pairKey := strings.ToLower(strings.TrimSpace(mainExit.RawIP)) + "|" + strings.ToLower(strings.TrimSpace(duetExit.RawIP))
-		if c.shouldWarnDuetMismatch(pairKey, now) {
-			core.AppendEvent("warn", "Claude Duet 出口 IP 不一致", detail)
-			if c.notify != nil {
-				c.notify("Claude Duet 串 IP 风险", detail)
-			}
-		}
-		return true
-
-	case core.DuetStatusMatched:
-		c.clearDuetMismatchHistory()
-		if wasFrozen {
-			c.thawClaudeDuet()
-			c.clearDuetAlertHistory()
-			core.AppendEvent("info", "Claude Duet 已恢复运行", detail)
-			if c.notify != nil {
-				c.notify("Claude Duet 已恢复", fmt.Sprintf("检测到 Claude Duet 出口已恢复与 Furci 一致 (%s)，已自动解除暂停。", duetExit.CountryName))
-			}
-		}
-		return true
-
-	case core.DuetStatusUnverified:
-		if wasFrozen && ((duetExit.Reachable && !duetExit.Restricted) || trace.BlockedByEdge) {
-			c.thawClaudeDuet()
-			c.clearDuetAlertHistory()
-			core.AppendEvent("info", "Claude Duet 已恢复运行", detail)
-			if c.notify != nil {
-				c.notify("Claude Duet 已恢复", "检测到安全代理出口已恢复，已自动解除 Claude Duet 暂停。")
-			}
-		}
-		return true
-	}
-	return true
-}
-
 func (c *Controller) freezeOnWatchdogExit(ctx context.Context, exitInfo core.ExitInfo) {
-	c.freezeOnWatchdogExitWithConfig(ctx, c.cfg.Get(), exitInfo)
-}
-
-func (c *Controller) freezeOnWatchdogExitWithConfig(ctx context.Context, cfg core.Config, exitInfo core.ExitInfo) {
 	core.ClearVerifiedExit()
 	c.clearSettling()
 	if exitInfo.Restricted {
@@ -4082,18 +3639,7 @@ func (c *Controller) freezeOnWatchdogExitWithConfig(ctx context.Context, cfg cor
 			r.CloseAllTunnels()
 		}
 	}
-	duetReason := strings.TrimSpace(exitInfo.Message)
-	if duetReason == "" {
-		if exitInfo.Restricted {
-			duetReason = fmt.Sprintf("出口位于受限区：%s (%s)", exitInfo.CountryName, exitInfo.CountryCode)
-		} else {
-			duetReason = "代理出口不可达急停"
-		}
-	}
-	desktopFroze := c.adapter.FreezeClaudeDesktop()
-	wasDuetFrozen := c.isDuetFrozen()
-	duetFroze := c.syncFreezeClaudeDuet(ctx, cfg, duetReason)
-	if desktopFroze {
+	if c.adapter.FreezeClaudeDesktop() {
 		c.markFrozen(exitInfo.Message)
 		title := "节点异常触发急停"
 		body := "检测到代理出口不可达，已暂停 Claude 桌面端。"
@@ -4113,12 +3659,6 @@ func (c *Controller) freezeOnWatchdogExitWithConfig(ctx context.Context, cfg cor
 		core.AppendEvent("block", title, body)
 		if c.notify != nil {
 			c.notify(title, body)
-		}
-		c.triggerWatchdogRefresh(ctx)
-	} else if duetFroze && !wasDuetFrozen {
-		core.AppendEvent("block", "节点异常触发 Claude Duet 急停", "检测到代理出口不可达，已暂停 Claude Duet。")
-		if c.notify != nil {
-			c.notify("Claude Duet 节点异常急停", "检测到代理出口不可达，已暂停 Claude Duet，恢复合规节点后自动解除。")
 		}
 		c.triggerWatchdogRefresh(ctx)
 	}
@@ -4155,6 +3695,7 @@ func (c *Controller) evaluateWatchdogProbe(
 		}
 		*consecutiveProbeFails = 0
 		core.ClearVerifiedExit()
+		c.setChannelLost(!hasGateway)
 		if hasGateway {
 			if !currentlyFrozen {
 				c.enterDegraded(ctx, "代理通道断开，本地守护网关已暂停新连接")
@@ -4162,26 +3703,18 @@ func (c *Controller) evaluateWatchdogProbe(
 			return false
 		}
 		if !currentlyFrozen {
-			desktopFroze := c.adapter.FreezeClaudeDesktop()
-			wasDuetFrozen := c.isDuetFrozen()
-			duetFroze := c.syncFreezeClaudeDuet(ctx, cfg, "代理断开急停")
-			if desktopFroze {
+			if c.adapter.FreezeClaudeDesktop() {
 				c.markFrozen("代理断开急停")
 				core.AppendEvent("block", "代理断开触发急停", "已暂停 Claude 桌面端发包，恢复代理后自动解冻")
 				if c.notify != nil {
 					c.notify("Claude 防直连急停已触发", "检测到代理通道断开，已暂停 Claude 桌面端发包防止真实 IP 暴露。")
 				}
 				c.triggerWatchdogRefresh(ctx)
-			} else if duetFroze && !wasDuetFrozen {
-				core.AppendEvent("block", "代理断开触发 Claude Duet 急停", "已暂停 Claude Duet 发包，恢复代理后自动解冻")
-				if c.notify != nil {
-					c.notify("Claude Duet 防直连急停已触发", "检测到代理通道断开，已暂停 Claude Duet 发包防止真实 IP 暴露。")
-				}
-				c.triggerWatchdogRefresh(ctx)
 			}
 		}
 		return false
 	}
+	c.setChannelLost(false)
 
 	// 2. Automatic thaw from Frozen once a compliant non-restricted exit is restored (throttled via probeDue)
 	if currentlyFrozen || wdState == WatchdogFrozen {
@@ -4197,8 +3730,6 @@ func (c *Controller) evaluateWatchdogProbe(
 				c.adapter.ThawClaudeDesktop()
 				c.clearFrozen()
 			}
-			c.thawClaudeDuet()
-			c.clearDuetAlertHistory()
 			c.clearGatewaySoftBlock()
 			c.setWatchdogState(WatchdogHealthy, "")
 			c.setWatchdogSoftWarning("")
@@ -4229,7 +3760,7 @@ func (c *Controller) evaluateWatchdogProbe(
 		cancel()
 		if cfg.BlockRestrictedRegions && exitInfo.Restricted {
 			*consecutiveProbeFails = 0
-			c.freezeOnWatchdogExitWithConfig(ctx, cfg, exitInfo)
+			c.freezeOnWatchdogExit(ctx, exitInfo)
 			return true
 		}
 		if exitInfo.Reachable {
@@ -4269,7 +3800,7 @@ func (c *Controller) evaluateWatchdogProbe(
 
 	if cfg.BlockRestrictedRegions && exitInfo.Restricted {
 		*consecutiveProbeFails = 0
-		c.freezeOnWatchdogExitWithConfig(ctx, cfg, exitInfo)
+		c.freezeOnWatchdogExit(ctx, exitInfo)
 		return true
 	}
 
@@ -4312,7 +3843,7 @@ func (c *Controller) evaluateWatchdogProbe(
 
 	if cfg.BlockRestrictedRegions && retryInfo.Restricted {
 		*consecutiveProbeFails = 0
-		c.freezeOnWatchdogExitWithConfig(ctx, cfg, retryInfo)
+		c.freezeOnWatchdogExit(ctx, retryInfo)
 		return true
 	}
 	if retryInfo.Reachable {
@@ -4343,7 +3874,7 @@ func (c *Controller) evaluateWatchdogProbe(
 		c.enterDegraded(ctx, exitInfo.Message)
 		return true
 	}
-	c.freezeOnWatchdogExitWithConfig(ctx, cfg, exitInfo)
+	c.freezeOnWatchdogExit(ctx, exitInfo)
 	return true
 }
 
@@ -4401,18 +3932,13 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 	var consecutiveProbeFails int
 	var lastObservedRouteGen uint64
 	var hasObservedRouteGen bool
+	var duetHeld bool
 
 	checkNow := func(full bool) {
 		cfg := c.cfg.Get()
 		if !cfg.Enabled {
-			if c.isDuetFrozen() {
-				c.thawClaudeDuet()
-			}
 			consecutiveProbeFails = 0
 			return
-		}
-		if !cfg.GuardDesktopLaunch && c.isDuetFrozen() {
-			c.thawClaudeDuet()
 		}
 		if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
 			_, _ = c.ensureRelayRunning(cfg)
@@ -4434,14 +3960,10 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		c.mu.Unlock()
 
 		appRunning := c.adapter.IsClaudeDesktopRunning()
-		duetRunning := c.isDuetRunning()
-		duetFrozen := c.isDuetFrozen()
 		gatewayActive := c.hasActiveGatewayTraffic(now)
 		health := c.relayHealthSnapshot()
 		if !currentlyFrozen && wdState != WatchdogFrozen && wdState != WatchdogDegraded && wdState != WatchdogSettling && !health.SoftBlocked && !appRunning && !gatewayActive {
-			if cfg.GuardDesktopLaunch && (duetRunning || duetFrozen) {
-				c.evaluateDuetWatchdog(ctx, cfg, c.currentMainExitForDuet(cfg), full)
-			}
+			c.setChannelLost(false) // for all that is known: nobody uses it
 			st = netState{}
 			consecutiveProbeFails = 0
 			if settlingExpired {
@@ -4508,20 +4030,11 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 				c.mu.Unlock()
 
 				if !channelHealthy {
-					desktopFroze := c.adapter.FreezeClaudeDesktop()
-					wasDuetFrozen := c.isDuetFrozen()
-					duetFroze := c.syncFreezeClaudeDuet(ctx, cfg, "无代理裸开急停")
-					if desktopFroze {
+					if c.adapter.FreezeClaudeDesktop() {
 						c.markFrozen("无代理裸开急停")
 						core.AppendEvent("block", "阻止桌面端裸开直连", "检测到未开代理直接打开 Claude，已紧急冻结进程")
 						if c.notify != nil {
 							c.notify("已阻止 Claude 裸奔发包", "检测到代理未就绪时直接打开了 Claude，已自动暂停进程防止真实 IP 暴露。")
-						}
-						c.triggerWatchdogRefresh(ctx)
-					} else if duetFroze && !wasDuetFrozen {
-						core.AppendEvent("block", "阻止 Claude Duet 裸连", "检测到代理未就绪，已紧急冻结 Claude Duet")
-						if c.notify != nil {
-							c.notify("已阻止 Claude Duet 裸连", "检测到代理未就绪，已自动暂停 Claude Duet 防止真实 IP 暴露。")
 						}
 						c.triggerWatchdogRefresh(ctx)
 					}
@@ -4569,7 +4082,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 						}
 					}
 				} else if exitInfo.Restricted {
-					c.freezeOnWatchdogExitWithConfig(ctx, cfg, exitInfo)
+					c.freezeOnWatchdogExit(ctx, exitInfo)
 					return
 				} else {
 					core.ClearVerifiedExit()
@@ -4590,9 +4103,6 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		if c.evaluateWatchdogProbe(ctx, cfg, st.port, channelHealthy, probeDue, &consecutiveProbeFails) {
 			lastRegionProbe = now
 		}
-		if cfg.GuardDesktopLaunch && (duetRunning || c.isDuetFrozen()) {
-			c.evaluateDuetWatchdog(ctx, cfg, c.currentMainExitForDuet(cfg), full)
-		}
 		if settlingExpired && c.getWatchdogState() == WatchdogHealthy {
 			c.triggerWatchdogRefresh(ctx)
 		}
@@ -4612,6 +4122,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 			c.enterSettling(c.now())
 			consecutiveProbeFails = 0
 			checkNow(true)
+			c.kickDuet()
 			c.triggerWatchdogRefresh(ctx)
 		case <-ticker.C:
 			checkNow(false)
@@ -4620,6 +4131,10 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 				port, _ := c.resolveActiveChannelPort(cfg)
 				c.followExitAlarm(ctx, port, alarm)
 			}
+		}
+		if _, held := c.duetHold(); held != duetHeld {
+			duetHeld = held
+			c.kickDuet()
 		}
 	}
 }

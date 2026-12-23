@@ -222,10 +222,14 @@ func FrozenStatePath() string {
 // MarkClaudeFrozen records why the guard froze Claude Desktop. It never
 // recreates ~/.furci after "还原并卸载" removed it.
 func MarkClaudeFrozen(reason string) {
+	markFrozen(FrozenStatePath(), reason)
+}
+
+func markFrozen(path, reason string) {
 	if st, err := os.Stat(HomeDir()); err != nil || !st.IsDir() {
 		return
 	}
-	_ = WriteFileAtomic(FrozenStatePath(), []byte(reason), 0o600)
+	_ = WriteFileAtomic(path, []byte(reason), 0o600)
 }
 
 // ClearClaudeFrozen records that Claude Desktop runs again.
@@ -235,9 +239,33 @@ func ClearClaudeFrozen() {
 
 // ClaudeFrozenMark reports whether a freeze is on record, and its reason.
 func ClaudeFrozenMark() (reason string, ok bool) {
-	data, err := os.ReadFile(FrozenStatePath())
+	return readFrozenMark(FrozenStatePath())
+}
+
+func readFrozenMark(path string) (reason string, ok bool) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", false
 	}
 	return string(data), true
+}
+
+// DuetFrozenStatePath is where the guard notes that it stopped Claude Duet, see FrozenStatePath.
+func DuetFrozenStatePath() string {
+	return filepath.Join(HomeDir(), "frozen-duet")
+}
+
+// MarkDuetFrozen records why the guard stopped Claude Duet.
+func MarkDuetFrozen(reason string) {
+	markFrozen(DuetFrozenStatePath(), reason)
+}
+
+// ClearDuetFrozen records that Claude Duet runs again.
+func ClearDuetFrozen() {
+	_ = os.Remove(DuetFrozenStatePath())
+}
+
+// DuetFrozenMark reports whether a stop of Claude Duet is on record, and its reason.
+func DuetFrozenMark() (reason string, ok bool) {
+	return readFrozenMark(DuetFrozenStatePath())
 }

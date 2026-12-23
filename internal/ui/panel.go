@@ -132,6 +132,7 @@ type DesktopUI struct {
 	confirmQuitWithClaude bool
 	confirmRestartUpdate  bool
 	cutOff                string // whom the quit or restart being confirmed cuts off, see cutOffByQuit
+	duetStopped           bool   // the quit being confirmed lets Claude Duet go on, which Furci has stopped
 	openedLink            string // the copied link that triggerOpenBrowser opened last
 	restartPromptTitle    string
 	restartPromptBody     string
@@ -246,6 +247,7 @@ type Preview struct {
 	ConfirmQuitWithClaude bool
 	ConfirmRestartUpdate  bool
 	CutOff                string
+	DuetStopped           bool
 	Profiles              []core.AccountProfile
 	Test                  *core.SelfTestResult
 	UpstreamTest          *core.UpstreamTestResult // shown in the node editor, or in the first-use guide
@@ -313,6 +315,7 @@ func RenderPreview(pv Preview) *image.RGBA {
 		confirmQuitWithClaude: pv.ConfirmQuitWithClaude,
 		confirmRestartUpdate:  pv.ConfirmRestartUpdate,
 		cutOff:                pv.CutOff,
+		duetStopped:           pv.DuetStopped,
 		restartPromptTitle:    "重启 Claude 以切换代理？",
 		restartPromptBody:     "当前打开的 Claude 仍在使用 http://127.0.0.1:7890，需要重启才能切换到 http://127.0.0.1:17890（独立账号分身不受影响）。",
 		restartPromptConfirm:  "重启并切换",
@@ -982,14 +985,31 @@ func (d *DesktopUI) cutOffByQuit() string {
 	return strings.Join(who, "、")
 }
 
-// ShouldConfirmQuit reports whether quitting Furci right now would cut off a running Claude, in
-// its desktop app, a terminal or an editor, and requires user confirmation.
-func (d *DesktopUI) ShouldConfirmQuit() bool {
-	return d.cutOffByQuit() != ""
+// quitResumesDuet reports whether Claude Duet, which Furci has stopped, would go on if Furci quit.
+func (d *DesktopUI) quitResumesDuet() bool {
+	return d.ctrl != nil && d.ctrl.DuetStopped()
 }
 
-// quitWarning is the text of the dialogs that confirm a quit, or a restart into an update.
+// ShouldConfirmQuit reports whether quitting Furci right now would cut off a running Claude, in
+// its desktop app, a terminal or an editor, or let a stopped one go on, and requires user confirmation.
+func (d *DesktopUI) ShouldConfirmQuit() bool {
+	return d.cutOffByQuit() != "" || d.quitResumesDuet()
+}
+
+// quitWarning is the text of the dialogs that confirm a quit, or a restart into an update. The new
+// version takes over a stopped Claude Duet, so that this concerns a quit alone.
 func (d *DesktopUI) quitWarning(restart bool) string {
+	const duet = "Claude Duet 正被 Furci 暂停。退出后它会恢复联网，可能用真实 IP 或受限地区的节点访问 Claude。要避免这样，请先按 Option + Command + Esc 强制退出 Claude Duet。"
+	switch {
+	case restart || !d.duetStopped:
+		return d.cutOffWarning(restart)
+	case d.cutOff == "":
+		return duet
+	}
+	return d.cutOffWarning(false) + "\n\n" + duet
+}
+
+func (d *DesktopUI) cutOffWarning(restart bool) string {
 	who := d.cutOff
 	if who == "" {
 		who = "Claude"
@@ -1016,7 +1036,7 @@ func (d *DesktopUI) hasOpenModal() bool {
 }
 
 func (d *DesktopUI) requestQuit() {
-	if d.cutOff = d.cutOffByQuit(); d.cutOff != "" {
+	if d.cutOff, d.duetStopped = d.cutOffByQuit(), d.quitResumesDuet(); d.cutOff != "" || d.duetStopped {
 		d.confirmQuitWithClaude = true
 		if mygo.App.IsReady() {
 			if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
@@ -2294,6 +2314,10 @@ func (d *DesktopUI) selfTestReport(res core.SelfTestResult) (tone, string) {
 		return toneBad, res.RouteDetail
 	case res.ExitRestricted:
 		return toneBad, "裸连已阻断 · " + res.ProxyDetail
+	case res.DuetStatus == core.DuetStatusUnprotected:
+		return toneBad, "Claude Duet 会用真实 IP 直连，办法见「诊断」页"
+	case res.DuetStatus == core.DuetStatusRestricted:
+		return toneBad, "Claude Duet 的出口在受限地区，见「诊断」页"
 	case !res.DirectVerified:
 		return toneWarn, "裸连阻断未验证 · " + res.DirectDetail
 	case routeTone == toneWarn:
@@ -2303,6 +2327,10 @@ func (d *DesktopUI) selfTestReport(res core.SelfTestResult) (tone, string) {
 		return toneWarn, "裸连已阻断 · " + res.ProxyDetail
 	case res.ProxyPassOK && res.DesktopDetail != "" && !res.DesktopCovered:
 		return toneWarn, "终端的直连已阻断，但 Claude 桌面端更新时会直连，办法见「诊断」页"
+	case res.ProxyPassOK && res.DuetStatus == core.DuetStatusMismatch:
+		return toneWarn, "终端的直连已阻断，但 Claude Duet 用的是另一个 IP，见「诊断」页"
+	case res.ProxyPassOK && res.DuetStatus == core.DuetStatusUnverified:
+		return toneWarn, "终端的直连已阻断，但没能核对 Claude Duet 的出口，见「诊断」页"
 	case res.ProxyPassOK && d.snap.Platform == "darwin":
 		return toneGood, "自检通过，终端的直连已阻断"
 	case res.ProxyPassOK:
@@ -2671,6 +2699,9 @@ func (d *DesktopUI) triggerRestartToUpdate() {
 
 func (d *DesktopUI) performRestartToUpdate() {
 	d.quitting = true
+	if d.ctrl != nil {
+		d.ctrl.RestartIntoUpdate()
+	}
 	if core.RequestUpdateRelaunch() {
 		// macOS: the helper that swaps the app bundle once this process has exited opens the
 		// new version; mygo's Relaunch would open the old bundle before the swap.
