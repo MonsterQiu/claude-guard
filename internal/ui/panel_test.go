@@ -1060,8 +1060,9 @@ func TestCheckItemsClaudeDuetVerdicts(t *testing.T) {
 		wantResult string
 		wantTone   tone
 	}{
-		{"matched", core.DuetStatusMatched, "经系统代理 :7890 → 美国 (9.249.125.89)，与 Furci 出口一致", "同 IP 一致", toneGood},
-		{"mismatch", core.DuetStatusMismatch, "串 IP 风险：经系统代理 :7890 出口为 日本 (198.51.100.2)，但 Furci 主出口是 美国 (9.249.125.89)", "串 IP 风险", toneWarn},
+		{"matched", core.DuetStatusMatched, "经系统代理 :7890 → 美国 (198.51.100.89)，与 Furci 出口一致", "同一出口", toneGood},
+		{"mismatch", core.DuetStatusMismatch, "串 IP 风险：经系统代理 :7890 出口为 日本 (198.51.100.2)，但 Furci 主出口是 美国 (198.51.100.89)", "串 IP 风险", toneWarn},
+		{"fallback", core.DuetStatusFallback, "经自动代理（PAC）:7890 → 美国 (198.51.100.89)，与 Furci 出口一致；但代理连不上节点时，macOS 可能让它改用真实 IP 直连", "断线时可能直连", toneWarn},
 		{"restricted", core.DuetStatusRestricted, "经系统代理 :7890 出口位于受限区：中国香港 (203.0.113.10)", "受限地区", toneBad},
 		{"unprotected", core.DuetStatusUnprotected, "Claude Duet 只认系统代理；当前无系统代理且无虚拟网卡，会用本机真实 IP 直连", "可能直连", toneBad},
 		{"unverified", core.DuetStatusUnverified, "Claude Duet 当前经虚拟网卡路由，无系统代理端口可供 Furci 核验同 IP", "未能核验", toneWarn},
@@ -1097,5 +1098,67 @@ func TestCheckItemsClaudeDuetVerdicts(t *testing.T) {
 				t.Fatalf("%s dark=%v render failed: %v", tc.name, dark, b)
 			}
 		}
+	}
+}
+
+// Review of v1.6.1, finding 14: the self-test passed although Claude Duet goes online directly.
+func TestV162_SelfTestReportsDuet(t *testing.T) {
+	good := core.SelfTestResult{DirectVerified: true, DirectLeakBlocked: true, IPv6LeakBlocked: true, IPv6Verified: true, RouteConsistent: true, ProxyPassOK: true}
+	for status, want := range map[string]struct {
+		tone tone
+		text string
+	}{
+		"":                         {toneGood, "自检通过"},
+		core.DuetStatusMatched:     {toneGood, "自检通过"},
+		core.DuetStatusMismatch:    {toneWarn, "Claude Duet 用的是另一个 IP"},
+		core.DuetStatusFallback:    {toneWarn, "代理断线时 Claude Duet 可能直连"},
+		core.DuetStatusUnverified:  {toneWarn, "没能核对 Claude Duet 的出口"},
+		core.DuetStatusRestricted:  {toneBad, "Claude Duet 的出口在受限地区"},
+		core.DuetStatusUnprotected: {toneBad, "Claude Duet 没走代理"},
+	} {
+		res := good
+		res.DuetStatus = status
+		d := &DesktopUI{snap: core.StatusSnapshot{Platform: "darwin"}}
+		if tn, text := d.selfTestReport(res); tn != want.tone || !strings.Contains(text, want.text) {
+			t.Errorf("%q: %v %q", status, tn, text)
+		}
+	}
+	// What is worse comes first.
+	leak := good
+	leak.DirectLeakBlocked, leak.DuetStatus = false, core.DuetStatusMismatch
+	if tn, text := (&DesktopUI{}).selfTestReport(leak); tn != toneBad || !strings.Contains(text, "自检未通过") {
+		t.Errorf("%v %q", tn, text)
+	}
+}
+
+// Finding 4: quitting lets a stopped Claude Duet go on, so the user has to know. A restart into an
+// update does not.
+func TestV162_QuitWarnsOfAStoppedDuet(t *testing.T) {
+	for _, tc := range []struct {
+		cutOff  string
+		stopped bool
+		restart bool
+		want    []string
+		not     string
+	}{
+		{"", true, false, []string{"Claude Duet 正被 Furci 暂停", "真实 IP", "强制退出"}, "断网"},
+		{"Claude 桌面端", true, false, []string{"Claude 桌面端正在通过 Furci 联网", "Claude Duet 正被 Furci 暂停"}, "几秒"},
+		{"Claude 桌面端", false, false, []string{"退出后会立即断网"}, "Duet"},
+		{"Claude 桌面端", true, true, []string{"断网几秒"}, "Duet"},
+	} {
+		d := &DesktopUI{cutOff: tc.cutOff, duetStopped: tc.stopped}
+		got := d.quitWarning(tc.restart)
+		for _, part := range tc.want {
+			if !strings.Contains(got, part) {
+				t.Errorf("%+v: %q", tc, got)
+			}
+		}
+		if strings.Contains(got, tc.not) {
+			t.Errorf("%+v: %q", tc, got)
+		}
+	}
+	mac := core.StatusSnapshot{Platform: "darwin", Enabled: true}
+	for _, dark := range []bool{false, true} {
+		RenderPreview(Preview{Snap: mac, Page: pageOverview, Dark: dark, ConfirmQuitWithClaude: true, DuetStopped: true, Width: minPanelWidth, Height: minPanelHeight})
 	}
 }

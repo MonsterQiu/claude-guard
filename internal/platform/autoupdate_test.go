@@ -279,7 +279,7 @@ func TestUpdateLoop_KickChecksNow(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	rig.ctrl.stopUpdateLoop()
+	<-rig.ctrl.stopUpdateLoop()
 	rig.ctrl.kickUpdates() // a stopped loop ignores kicks
 }
 

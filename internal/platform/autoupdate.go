@@ -49,11 +49,12 @@ func (c *Controller) startUpdateLoop() {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	kick := make(chan struct{}, 1)
-	c.cancelUpdates, c.updateKick, c.updateCtx = cancel, kick, ctx
+	kick, ended := make(chan struct{}, 1), make(chan struct{})
+	c.cancelUpdates, c.updateKick, c.updateCtx, c.updatesEnded = cancel, kick, ctx, ended
 	c.mu.Unlock()
 
 	go func() {
+		defer close(ended)
 		timer := time.NewTimer(updateFirstCheck)
 		defer timer.Stop()
 		for {
@@ -69,14 +70,22 @@ func (c *Controller) startUpdateLoop() {
 	}()
 }
 
-func (c *Controller) stopUpdateLoop() {
+// stopUpdateLoop ends the update loop. What it is doing may go on for a moment, and write to ~/.furci,
+// until the channel returned is closed.
+func (c *Controller) stopUpdateLoop() (ended <-chan struct{}) {
 	c.mu.Lock()
-	cancel := c.cancelUpdates
+	cancel, ended := c.cancelUpdates, c.updatesEnded
 	c.cancelUpdates, c.updateKick, c.updateCtx = nil, nil, nil
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	if ended == nil { // it never ran
+		closed := make(chan struct{})
+		close(closed)
+		return closed
+	}
+	return ended
 }
 
 // kickUpdates has the update loop check now, if it runs.

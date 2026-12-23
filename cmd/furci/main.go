@@ -477,6 +477,9 @@ func runCLI(selfExe, sub string, args []string) int {
 			if res.DesktopDetail != "" {
 				fmt.Printf("Claude 桌面端: %s — %s\n", statusLabel(true, res.DesktopCovered), res.DesktopDetail)
 			}
+			if res.DuetDetail != "" {
+				fmt.Printf("Claude Duet: %s — %s\n", duetLabel(res.DuetStatus), res.DuetDetail)
+			}
 		}
 	case "uninstall":
 		if err := ctrl.UninstallAll(); err != nil {
@@ -488,6 +491,18 @@ func runCLI(selfExe, sub string, args []string) int {
 		fmt.Println("用法: furci [on|off|status|test|uninstall|gen-preset|gen-token|import-token|gen-update-key|sign-release] [--proxy LINE] [--backup-proxy LINE] [--pool-proxy LINE]... [--expires YYYY-MM-DD] [--sub-url URL] [--update-url URL] [--update-pubkey KEY] [--port PORT] [--tz MODE] [--json]")
 	}
 	return 0
+}
+
+func duetLabel(status string) string {
+	switch status {
+	case core.DuetStatusMatched:
+		return "PASS"
+	case core.DuetStatusMismatch, core.DuetStatusFallback:
+		return "WARN"
+	case core.DuetStatusUnverified:
+		return "UNVERIFIED"
+	}
+	return "FAIL"
 }
 
 func parseBundledPoolArgs(primary core.UpstreamConfig, backup *core.UpstreamConfig, poolLines []string, dialMode string) ([]core.UpstreamConfig, error) {
@@ -1003,6 +1018,8 @@ func renderPreviewFiles(outDir string) int {
 	}
 	macTest := *test
 	macTest.DesktopDetail = "它检查更新时只认系统代理，会用真实 IP 直连，macOS 拦不住。请在代理软件里打开「系统代理」或「虚拟网卡」"
+	macTest.DuetStatus = core.DuetStatusUnprotected
+	macTest.DuetDetail = "Claude Duet 只认系统代理；当前无系统代理且无虚拟网卡，会用本机真实 IP 直连。请在代理软件里打开「系统代理」或「虚拟网卡」"
 	snapMac := snapLocal
 	snapMac.Platform = "darwin"
 	unverified := &core.SelfTestResult{
@@ -1095,6 +1112,8 @@ func renderPreviewFiles(outDir string) int {
 		{"overview_update_ready", uiapp.Preview{Snap: snapUpdateReady, Page: "overview", Events: events}},
 		{"overview_update_ready_dark", uiapp.Preview{Snap: snapUpdateReady, Page: "overview", Events: events, Dark: true}},
 		{"quit_confirm", uiapp.Preview{Snap: snapOn, Page: "overview", Events: events, ConfirmQuitWithClaude: true, CutOff: "Claude 桌面端、终端里的 2 个 Claude、编辑器里的 1 个 Claude"}},
+		{"quit_confirm_duet", uiapp.Preview{Snap: snapMac, Page: "overview", Events: events, ConfirmQuitWithClaude: true, DuetStopped: true}},
+		{"quit_confirm_both_dark", uiapp.Preview{Snap: snapMac, Page: "overview", Events: events, ConfirmQuitWithClaude: true, CutOff: "Claude 桌面端、终端里的 2 个 Claude", DuetStopped: true, Dark: true}},
 		{"update_confirm_dark", uiapp.Preview{Snap: snapUpdateReady, Page: "overview", Events: events, ConfirmRestartUpdate: true, CutOff: "终端里的 1 个 Claude", Dark: true}},
 		{"network", uiapp.Preview{Snap: snapLocal, Page: "network", Events: events}},
 		{"network_upstream", uiapp.Preview{Snap: snapOn, Page: "network", Feedback: "择优完成：主用 美西原生独享 · 预置加密节点（US · 原生住宅 · 96分 · 118ms） · 同国备用 美西备选 · 预置加密节点", Tone: 1, Events: events}},

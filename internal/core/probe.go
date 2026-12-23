@@ -899,6 +899,18 @@ func ProbeDomainExitTraceViaEndpoint(ctx context.Context, ep LocalProxyEndpoint,
 	return fetchDomainTrace(ctx, &http.Client{Transport: tr, Timeout: 5 * time.Second}, traceURL)
 }
 
+// ProbeDomainExitTraceWithoutProxy queries traceURL as programs do that use no proxy. That is only for
+// a computer whose virtual network card takes such connections to a node.
+func ProbeDomainExitTraceWithoutProxy(ctx context.Context, traceURL string) DomainTraceResult {
+	tr := &http.Transport{
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   4 * time.Second,
+		ResponseHeaderTimeout: 4500 * time.Millisecond,
+	}
+	defer tr.CloseIdleConnections()
+	return fetchDomainTrace(ctx, &http.Client{Transport: tr, Timeout: 5 * time.Second}, traceURL)
+}
+
 func fetchDomainTrace(ctx context.Context, client *http.Client, traceURL string) DomainTraceResult {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
 	if err != nil {
