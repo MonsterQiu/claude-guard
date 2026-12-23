@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -862,6 +863,40 @@ func ProbeDomainExitTraceDetailed(ctx context.Context, port int, proto ProxyProt
 		tr.ProxyConnectHeader = http.Header{probeHeader: {"1"}}
 	}
 	return fetchDomainTrace(ctx, &http.Client{Transport: tr, Timeout: clientTimeout}, traceURL)
+}
+
+// ProbeDomainExitTraceViaEndpoint queries traceURL through an explicit HTTP or SOCKS5
+// LocalProxyEndpoint (loopback or LAN host) and returns the parsed DomainTraceResult.
+func ProbeDomainExitTraceViaEndpoint(ctx context.Context, ep LocalProxyEndpoint, traceURL string) DomainTraceResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ep.Port <= 0 || ep.Port > 65535 || strings.TrimSpace(traceURL) == "" {
+		return DomainTraceResult{}
+	}
+	host := strings.TrimSpace(ep.Host)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	scheme := "http"
+	if ep.Proto == ProtoSOCKS5 || strings.EqualFold(string(ep.Proto), "socks5h") {
+		scheme = "socks5h"
+	}
+	proxyURL, err := url.Parse(scheme + "://" + net.JoinHostPort(host, strconv.Itoa(ep.Port)))
+	if err != nil {
+		return DomainTraceResult{}
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyURL(proxyURL),
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   4 * time.Second,
+		ResponseHeaderTimeout: 4500 * time.Millisecond,
+	}
+	defer tr.CloseIdleConnections()
+	return fetchDomainTrace(ctx, &http.Client{Transport: tr, Timeout: 5 * time.Second}, traceURL)
 }
 
 func fetchDomainTrace(ctx context.Context, client *http.Client, traceURL string) DomainTraceResult {

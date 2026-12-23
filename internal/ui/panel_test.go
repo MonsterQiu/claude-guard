@@ -1030,3 +1030,72 @@ func TestRestartToUpdateConfirmsWhenClaudeRunning(t *testing.T) {
 		RenderPreview(Preview{Snap: s, Page: pageOverview, Dark: dark, ConfirmRestartUpdate: true, Width: minPanelWidth, Height: minPanelHeight})
 	}
 }
+
+func TestCheckItemsClaudeDuetVerdicts(t *testing.T) {
+	baseRes := func(status, detail string) *core.SelfTestResult {
+		return &core.SelfTestResult{
+			DirectVerified: true, DirectLeakBlocked: true,
+			IPv6Verified: true, IPv6LeakBlocked: true,
+			ProxyPassOK: true, RouteConsistent: true,
+			DirectDetail: "ok", IPv6Detail: "ok", ProxyDetail: "ok", RouteDetail: "ok",
+			DesktopDetail: "desktop ok", DesktopCovered: true,
+			DuetStatus: status, DuetDetail: detail,
+		}
+	}
+
+	// Hidden when DuetDetail is empty, regardless of DuetStatus.
+	for _, st := range []string{"", core.DuetStatusMatched, core.DuetStatusUnprotected} {
+		d := &DesktopUI{snap: sampleSnapshot(), lastTest: baseRes(st, "")}
+		for _, it := range d.checkItems() {
+			if it.name == "Claude Duet" {
+				t.Fatalf("DuetStatus=%q with empty DuetDetail must hide Claude Duet row, got %+v", st, it)
+			}
+		}
+	}
+
+	cases := []struct {
+		name       string
+		status     string
+		detail     string
+		wantResult string
+		wantTone   tone
+	}{
+		{"matched", core.DuetStatusMatched, "经系统代理 :7890 → 美国 (9.249.125.89)，与 Furci 出口一致", "同 IP 一致", toneGood},
+		{"mismatch", core.DuetStatusMismatch, "串 IP 风险：经系统代理 :7890 出口为 日本 (198.51.100.2)，但 Furci 主出口是 美国 (9.249.125.89)", "串 IP 风险", toneWarn},
+		{"restricted", core.DuetStatusRestricted, "经系统代理 :7890 出口位于受限区：中国香港 (203.0.113.10)", "受限地区", toneBad},
+		{"unprotected", core.DuetStatusUnprotected, "Claude Duet 只认系统代理；当前无系统代理且无虚拟网卡，会用本机真实 IP 直连", "可能直连", toneBad},
+		{"unverified", core.DuetStatusUnverified, "Claude Duet 当前经虚拟网卡路由，无系统代理端口可供 Furci 核验同 IP", "未能核验", toneWarn},
+		{"unknown default", "other", "未知核验状态", "未能核验", toneWarn},
+	}
+
+	snap := sampleSnapshot()
+	for _, tc := range cases {
+		res := baseRes(tc.status, tc.detail)
+		d := &DesktopUI{snap: snap, lastTest: res}
+		items := d.checkItems()
+
+		deskIdx, duetIdx := -1, -1
+		for i, it := range items {
+			switch it.name {
+			case "Claude 桌面端":
+				deskIdx = i
+			case "Claude Duet":
+				duetIdx = i
+			}
+		}
+		if deskIdx < 0 || duetIdx != deskIdx+1 {
+			t.Fatalf("%s: expected Claude Duet immediately after Claude 桌面端, got deskIdx=%d duetIdx=%d items=%+v", tc.name, deskIdx, duetIdx, items)
+		}
+		got := items[duetIdx]
+		if got.result != tc.wantResult || got.tone != tc.wantTone || got.detail != tc.detail {
+			t.Fatalf("%s: got %+v, want result=%q tone=%v detail=%q", tc.name, got, tc.wantResult, tc.wantTone, tc.detail)
+		}
+
+		// Ensure diagnostics page renders cleanly with every Duet state in light & dark modes.
+		for _, dark := range []bool{false, true} {
+			if b := RenderPreview(Preview{Snap: snap, Page: pageDiag, Dark: dark, Test: res}).Bounds(); b.Dx() != PanelWidth*2 {
+				t.Fatalf("%s dark=%v render failed: %v", tc.name, dark, b)
+			}
+		}
+	}
+}

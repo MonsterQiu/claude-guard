@@ -52,12 +52,17 @@ type darwinAdapter struct {
 	// The verdict of IsClaudeDesktopUnprotected for the main Claude
 	// processes it last saw: their command lines cannot change, so ps runs
 	// again only once Claude has restarted.
-	mu        sync.Mutex
-	unprotFor string
-	unprotIs  bool
+	mu         sync.Mutex
+	unprotFor  string
+	unprotIs   bool
+	duetRunFor string
+	duetRunIs  bool
 	// pidPattern overrides `/Claude\.app/Contents/` in tests so real SIGSTOP /
 	// SIGCONT crash-recovery drills never touch a user's running Claude.app.
 	pidPattern string
+	// duetPIDPattern overrides `/Claude Duet.app/Contents/` in tests so real SIGSTOP /
+	// SIGCONT drills never touch a user's running Claude Duet.app.
+	duetPIDPattern string
 
 	tunMu        sync.Mutex
 	tunCheckedAt time.Time
@@ -66,6 +71,7 @@ type darwinAdapter struct {
 
 	// Optional test seams (nil/zero in production).
 	psOutputFn       func() (string, error)
+	duetAppPathFn    func() string
 	openCmdFn        func(args []string) ([]byte, error)
 	runningCheckFn   func() bool
 	killPIDsFn       func(pids []int)
@@ -326,6 +332,70 @@ func (d *darwinAdapter) FindClaudeDesktopApp() string {
 	return ""
 }
 
+func (d *darwinAdapter) FindClaudeDuetApp() string {
+	if d.duetAppPathFn != nil {
+		return d.duetAppPathFn()
+	}
+	candidates := []string{"/Applications/Claude Duet.app"}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, "Applications", "Claude Duet.app"))
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func (d *darwinAdapter) duetCandidatePIDs() (pids []int, ok bool) {
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return nil, false
+	}
+	self := os.Getpid()
+	for i := range procs {
+		p := &procs[i].Proc
+		if int(p.P_pid) == self {
+			continue
+		}
+		comm := unix.ByteSliceToString(p.P_comm[:])
+		if comm == "Aibo" || strings.HasPrefix(comm, "Aibo") || strings.HasPrefix(comm, "Claude Duet") {
+			pids = append(pids, int(p.P_pid))
+		}
+	}
+	sort.Ints(pids)
+	return pids, true
+}
+
+func (d *darwinAdapter) IsClaudeDuetRunning() bool {
+	if d.psOutputFn != nil || d.duetPIDPattern != "" {
+		return len(d.claudeDuetPIDs()) > 0
+	}
+	pids, ok := d.duetCandidatePIDs()
+	if !ok {
+		return len(d.claudeDuetPIDs()) > 0
+	}
+	if len(pids) == 0 {
+		return false
+	}
+	key := fmt.Sprint(pids)
+	d.mu.Lock()
+	cached, hit := d.duetRunIs, d.duetRunFor == key
+	d.mu.Unlock()
+	if hit {
+		return cached
+	}
+	matched, scanned := d.claudeDuetPIDsRaw()
+	running := len(matched) > 0
+	if scanned {
+		d.mu.Lock()
+		d.duetRunFor, d.duetRunIs = key, running
+		d.mu.Unlock()
+	}
+	return running
+}
+
 // IsClaudeDesktopRunning queries kern.proc.all via sysctl instead of spawning pgrep,
 // so 2-second watchdog checks cost zero subprocesses.
 func (d *darwinAdapter) IsClaudeDesktopRunning() bool {
@@ -564,6 +634,120 @@ func (d *darwinAdapter) ThawClaudeDesktop() bool {
 	pids := d.claudeDesktopPIDs()
 	thawedAny := false
 	for _, pid := range pids {
+		if syscall.Kill(pid, syscall.SIGCONT) == nil {
+			thawedAny = true
+		}
+	}
+	return thawedAny
+}
+
+func isDarwinClaudeDuetExecutable(cmdStr string) bool {
+	const (
+		mainMarker    = "/Claude Duet.app/Contents/MacOS/Aibo"
+		helpersMarker = "/Claude Duet.app/Contents/Helpers/"
+	)
+	if isDarwinBundleExecutableMatch(cmdStr, mainMarker) {
+		idx := strings.Index(cmdStr, mainMarker)
+		after := cmdStr[idx+len(mainMarker):]
+		return after == "" || after[0] == ' ' || after[0] == '\t'
+	}
+	if isDarwinBundleExecutableMatch(cmdStr, helpersMarker) {
+		idx := strings.Index(cmdStr, helpersMarker)
+		after := cmdStr[idx+len(helpersMarker):]
+		return after != "" && after[0] != ' ' && after[0] != '\t'
+	}
+	return false
+}
+
+func parseDarwinClaudeDuetPIDs(psOutput string, selfPID int, overridePattern string) []int {
+	var customRe *regexp.Regexp
+	if overridePattern != "" {
+		var err error
+		customRe, err = regexp.Compile(overridePattern)
+		if err != nil {
+			return nil
+		}
+	}
+	var pids []int
+	for _, rawLine := range strings.Split(psOutput, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil || pid <= 1 || pid == selfPID {
+			continue
+		}
+		cmdStr := strings.TrimSpace(line[len(fields[0]):])
+		if customRe != nil {
+			if customRe.MatchString(cmdStr) {
+				pids = append(pids, pid)
+			}
+			continue
+		}
+		if isDarwinClaudeDuetExecutable(cmdStr) {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+func (d *darwinAdapter) claudeDuetPIDsRaw() ([]int, bool) {
+	var raw string
+	if d.psOutputFn != nil {
+		out, err := d.psOutputFn()
+		if err != nil {
+			return nil, false
+		}
+		raw = out
+	} else {
+		out, err := exec.Command("/bin/ps", "-ax", "-o", "pid=,command=").Output()
+		if err != nil {
+			return nil, false
+		}
+		raw = string(out)
+	}
+	return parseDarwinClaudeDuetPIDs(raw, os.Getpid(), d.duetPIDPattern), true
+}
+
+func (d *darwinAdapter) claudeDuetPIDs() []int {
+	pids, _ := d.claudeDuetPIDsRaw()
+	return pids
+}
+
+func (d *darwinAdapter) FreezeClaudeDuet() bool {
+	pids := d.claudeDuetPIDs()
+	if len(pids) == 0 {
+		return false
+	}
+	selfPID := os.Getpid()
+	frozeAny := false
+	for _, pid := range pids {
+		if pid <= 1 || pid == selfPID {
+			continue
+		}
+		if syscall.Kill(pid, syscall.SIGSTOP) == nil {
+			frozeAny = true
+		}
+	}
+	return frozeAny
+}
+
+func (d *darwinAdapter) ThawClaudeDuet() bool {
+	pids := d.claudeDuetPIDs()
+	if len(pids) == 0 {
+		return false
+	}
+	selfPID := os.Getpid()
+	thawedAny := false
+	for _, pid := range pids {
+		if pid <= 1 || pid == selfPID {
+			continue
+		}
 		if syscall.Kill(pid, syscall.SIGCONT) == nil {
 			thawedAny = true
 		}

@@ -3,6 +3,7 @@ package core
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -376,5 +378,163 @@ func TestProbeTimeoutsScaleForGuardRelayPort(t *testing.T) {
 	}
 	if relay.ipwho < 5000*time.Millisecond || relay.ipwhoReserve < 3500*time.Millisecond {
 		t.Fatalf("2-hop relay ipwho fallback budget too tight after ipinfo 429: %+v", relay)
+	}
+}
+
+func newSOCKS5ForwardProxy(t *testing.T, hits *atomic.Int32) int {
+	t.Helper()
+	return listen(t, func(conn net.Conn) {
+		var hdr [2]byte
+		if _, err := io.ReadFull(conn, hdr[:]); err != nil || hdr[0] != 0x05 {
+			return
+		}
+		methods := make([]byte, int(hdr[1]))
+		if _, err := io.ReadFull(conn, methods); err != nil {
+			return
+		}
+		if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
+			return
+		}
+		var req [4]byte
+		if _, err := io.ReadFull(conn, req[:]); err != nil || req[0] != 0x05 || req[1] != 0x01 {
+			return
+		}
+		var host string
+		switch req[3] {
+		case 0x01:
+			var ip [4]byte
+			if _, err := io.ReadFull(conn, ip[:]); err != nil {
+				return
+			}
+			host = net.IP(ip[:]).String()
+		case 0x03:
+			var l [1]byte
+			if _, err := io.ReadFull(conn, l[:]); err != nil {
+				return
+			}
+			dom := make([]byte, int(l[0]))
+			if _, err := io.ReadFull(conn, dom); err != nil {
+				return
+			}
+			host = string(dom)
+		case 0x04:
+			var ip [16]byte
+			if _, err := io.ReadFull(conn, ip[:]); err != nil {
+				return
+			}
+			host = net.IP(ip[:]).String()
+		default:
+			return
+		}
+		var portBuf [2]byte
+		if _, err := io.ReadFull(conn, portBuf[:]); err != nil {
+			return
+		}
+		port := int(binary.BigEndian.Uint16(portBuf[:]))
+		upstream, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 2*time.Second)
+		if err != nil {
+			_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		defer upstream.Close()
+		if hits != nil {
+			hits.Add(1)
+		}
+		if _, err := conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0}); err != nil {
+			return
+		}
+		done := make(chan struct{}, 2)
+		go func() { _, _ = io.Copy(upstream, conn); done <- struct{}{} }()
+		go func() { _, _ = io.Copy(conn, upstream); done <- struct{}{} }()
+		<-done
+	})
+}
+
+func TestProbeDomainExitTraceViaEndpoint(t *testing.T) {
+	traceSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/trace-us":
+			_, _ = io.WriteString(w, "fl=29f1\nip=198.51.100.77\nloc=US\ncolo=SJC\n")
+		case "/trace-jp":
+			_, _ = io.WriteString(w, "fl=91a2\nip=203.0.113.88\nloc=JP\ncolo=NRT\n")
+		case "/blocked":
+			w.Header().Set("Cf-Mitigated", "challenge")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "blocked")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer traceSrv.Close()
+
+	var httpHits atomic.Int32
+	httpProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		outReq, err := http.NewRequestWithContext(r.Context(), r.Method, r.RequestURI, nil)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		resp, err := http.DefaultClient.Do(outReq)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer httpProxy.Close()
+	httpPort := httpProxy.Listener.Addr().(*net.TCPAddr).Port
+
+	var socksHits atomic.Int32
+	socksPort := newSOCKS5ForwardProxy(t, &socksHits)
+
+	// 1. HTTP endpoint (explicit loopback host).
+	resHTTP := ProbeDomainExitTraceViaEndpoint(context.Background(), LocalProxyEndpoint{
+		Host:  "127.0.0.1",
+		Port:  httpPort,
+		Proto: ProtoHTTP,
+	}, traceSrv.URL+"/trace-us")
+	if !resHTTP.Reachable || resHTTP.RawIP != "198.51.100.77" || resHTTP.Country != "US" || resHTTP.Colo != "SJC" || resHTTP.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP endpoint trace unexpected: %+v", resHTTP)
+	}
+	if httpHits.Load() != 1 {
+		t.Fatalf("expected HTTP proxy to handle 1 request, got %d", httpHits.Load())
+	}
+
+	// 2. HTTP endpoint with empty host defaults to 127.0.0.1 and preserves edge-block detection.
+	resBlocked := ProbeDomainExitTraceViaEndpoint(context.Background(), LocalProxyEndpoint{
+		Port:  httpPort,
+		Proto: ProtoHTTP,
+	}, traceSrv.URL+"/blocked")
+	if resBlocked.Reachable || !resBlocked.BlockedByEdge || resBlocked.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected BlockedByEdge=true status=403, got %+v", resBlocked)
+	}
+
+	// 3. SOCKS5 endpoint (uses socks5h scheme).
+	resSOCKS := ProbeDomainExitTraceViaEndpoint(context.Background(), LocalProxyEndpoint{
+		Host:  "127.0.0.1",
+		Port:  socksPort,
+		Proto: ProtoSOCKS5,
+	}, traceSrv.URL+"/trace-jp")
+	if !resSOCKS.Reachable || resSOCKS.RawIP != "203.0.113.88" || resSOCKS.Country != "JP" || resSOCKS.Colo != "NRT" || resSOCKS.StatusCode != http.StatusOK {
+		t.Fatalf("SOCKS5 endpoint trace unexpected: %+v", resSOCKS)
+	}
+	if socksHits.Load() != 1 {
+		t.Fatalf("expected SOCKS5 proxy to handle 1 tunnel, got %d", socksHits.Load())
+	}
+
+	// 4. Invalid / closed endpoints fail cleanly without panicking.
+	if got := ProbeDomainExitTraceViaEndpoint(context.Background(), LocalProxyEndpoint{Host: "127.0.0.1", Port: 0, Proto: ProtoHTTP}, traceSrv.URL+"/trace-us"); got.Reachable {
+		t.Fatalf("expected port 0 to fail: %+v", got)
+	}
+	if got := ProbeDomainExitTraceViaEndpoint(context.Background(), LocalProxyEndpoint{Host: "127.0.0.1", Port: closedPort(t), Proto: ProtoHTTP}, traceSrv.URL+"/trace-us"); got.Reachable {
+		t.Fatalf("expected closed port to fail: %+v", got)
 	}
 }

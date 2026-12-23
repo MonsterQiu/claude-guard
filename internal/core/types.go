@@ -451,6 +451,15 @@ func (s StatusSnapshot) DisplayExitIP() string {
 	return strings.TrimSpace(s.ExitIPMasked)
 }
 
+// Claude Duet consistency check statuses reported in SelfTestResult.DuetStatus.
+const (
+	DuetStatusMatched     = "matched"
+	DuetStatusMismatch    = "mismatch"
+	DuetStatusRestricted  = "restricted"
+	DuetStatusUnprotected = "unprotected"
+	DuetStatusUnverified  = "unverified"
+)
+
 // SelfTestResult holds the result of a comprehensive 5-point anti-leak and IP purity drill.
 type SelfTestResult struct {
 	// DirectLeakBlocked is true only when the kernel was seen refusing a
@@ -481,4 +490,6 @@ type SelfTestResult struct {
 	// goes through the system's proxy or a TUN.
 	DesktopDetail  string `json:"desktopDetail,omitempty"`
 	DesktopCovered bool   `json:"desktopCovered,omitempty"`
+	DuetStatus     string `json:"duetStatus,omitempty"`
+	DuetDetail     string `json:"duetDetail,omitempty"`
 }
