@@ -1153,6 +1153,9 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 		{Label: "登录 / 网页版", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.triggerOpenBrowser()
 		}},
+		{Label: "打开 Duet（网页版）", Click: func(*mygo.MenuItem, *mygo.Window) {
+			d.triggerOpenDuet()
+		}},
 		profilesMenu(d.profiles, d.busy, d.triggerLaunchProfile),
 		{Label: "运行防漏自检", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.page = pageDiag
@@ -1588,17 +1591,21 @@ func (d *DesktopUI) headerUpdateButton(c *ui.Context, p palette) {
 	}
 }
 
-// headerBrowserButton is only an icon while there is an update: a small window has no room for both.
-func (d *DesktopUI) headerBrowserButton(c *ui.Context, p palette) {
-	const label = "登录 / 网页版"
-	var b ui.Element
-	if update, _ := d.updateButtonLabel(); update != "" {
-		b = iconButton(c, p, GlobeSVG, label, false, d.busy).Tooltip(label + "\n" + browserTip)
-	} else {
-		b = button(c, p, buttonPlain, GlobeSVG, label, d.busy).Tooltip(browserTip)
+// headerBrowserButtons open the protected browser. They are only icons while there is an update: a small
+// window has no room for all three.
+func (d *DesktopUI) headerBrowserButtons(c *ui.Context, p palette) {
+	update, _ := d.updateButtonLabel()
+	clicked := func(icon *ui.SVG, label, tip string) bool {
+		if update != "" {
+			return iconButton(c, p, icon, label, false, d.busy).Tooltip(label + "\n" + tip).Clicked()
+		}
+		return button(c, p, buttonPlain, icon, label, d.busy).Tooltip(tip).Clicked()
 	}
-	if b.Clicked() {
+	if clicked(GlobeSVG, "登录 / 网页版", browserTip) {
 		d.triggerOpenBrowser()
+	}
+	if clicked(ChatSVG, "打开 Duet", duetTip) {
+		d.triggerOpenDuet()
 	}
 }
 
@@ -1617,7 +1624,7 @@ func (d *DesktopUI) pageHeader(c *ui.Context, p palette) {
 				d.triggerRefresh()
 			}
 			if d.page == pageOverview {
-				d.headerBrowserButton(c, p)
+				d.headerBrowserButtons(c, p)
 				if button(c, p, buttonPrimary, LaunchSVG, "打开 Claude", d.busy).Clicked() {
 					d.triggerOpenClaude()
 				}
@@ -2455,6 +2462,11 @@ func (d *DesktopUI) handleOpenClaudeResult(outcome platform.OpenClaudeOutcome, e
 
 const browserTip = "在单独的浏览器窗口里打开 claude.ai，和 Claude 走同一个出口。先复制 Claude 的登录链接再点，会直接打开那个链接"
 
+const duetTip = "在单独的浏览器窗口里打开网页版 Claude Duet，和 Claude 走同一个出口"
+
+// openBrowser is what the buttons for the protected browser do. Tests replace it.
+var openBrowser = (*platform.Controller).OpenBrowser
+
 // triggerOpenBrowser opens claude.ai in the protected browser, or the link to Claude that the user has
 // copied, as the one Claude Code shows to sign in. Each is opened once: the next click is for claude.ai.
 func (d *DesktopUI) triggerOpenBrowser() {
@@ -2462,26 +2474,40 @@ func (d *DesktopUI) triggerOpenBrowser() {
 		return
 	}
 	link := core.ClaudeLink(mygo.Clipboard.ReadText())
-	if link == d.openedLink {
-		link = ""
+	if link == "" || link == d.openedLink {
+		d.openInBrowser("", "打开 claude.ai", nil)
+		return
 	}
+	d.openInBrowser(link, "打开你复制的链接", func() { d.openedLink = link })
+}
+
+// triggerOpenDuet opens Claude Duet in the protected browser, whatever the user has copied.
+func (d *DesktopUI) triggerOpenDuet() {
+	if d.busy {
+		return
+	}
+	d.openInBrowser(platform.DuetWebURL, "打开网页版 Duet", nil)
+}
+
+// openInBrowser opens link in the protected browser. Then it tells the user what it did there, and calls
+// opened unless that is nil.
+func (d *DesktopUI) openInBrowser(link, did string, opened func()) {
 	d.busy = true
 	d.progress("正在核验出口并打开浏览器…")
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		name, err := d.ctrl.OpenBrowser(ctx, link)
+		name, err := openBrowser(d.ctrl, ctx, link)
 		d.dispatchUI(func() {
 			d.busy = false
-			switch {
-			case err != nil:
+			if err != nil {
 				d.report(toneBad, err.Error())
-			case link != "":
-				d.openedLink = link
-				d.report(toneGood, "已在单独的 "+name+" 窗口里打开你复制的链接")
-			default:
-				d.report(toneGood, "已在单独的 "+name+" 窗口里打开 claude.ai")
+				return
 			}
+			if opened != nil {
+				opened()
+			}
+			d.report(toneGood, "已在单独的 "+name+" 窗口里"+did)
 		})
 	}()
 }

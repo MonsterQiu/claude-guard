@@ -551,7 +551,7 @@ func TestV162_DuetAndTheDedicatedIP(t *testing.T) {
 	t.Cleanup(b.c.stopRelay)
 	b.main = trace("US", "192.0.2.30")
 	b.pass(3 * time.Hour)
-	b.want("for three hours", false, "Claude Duet 串 IP 风险|…198.51.100.20…专属 IP…192.0.2.30…https://claude.ai/duet…「登录 / 网页版」")
+	b.want("for three hours", false, "Claude Duet 串 IP 风险|…198.51.100.20…专属 IP…192.0.2.30…「打开 Duet」…网页版")
 	b.sees(trace("US", "198.51.100.21")) // the user picks another node, which does not help
 	b.pass(time.Hour)
 	b.want("another node", false, "Claude Duet 串 IP 风险|")

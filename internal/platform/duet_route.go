@@ -80,7 +80,7 @@ func (r duetRoute) problem() string {
 	case duetHostExcepted:
 		return fmt.Sprintf("系统代理的忽略名单里有 %s，Claude Duet 会用本机真实 IP 直连。请在「系统设置 → 网络 → 详细信息 → 代理」里把它从忽略名单中删掉，或在代理软件里打开「虚拟网卡」", r.Host)
 	}
-	return "Claude Duet 只认系统代理；当前无系统代理且无虚拟网卡，会用本机真实 IP 直连。请在代理软件里打开「系统代理」或「虚拟网卡」"
+	return "Claude Duet 只认系统代理；当前无系统代理且无虚拟网卡，会用本机真实 IP 直连。请在代理软件里打开「系统代理」或「虚拟网卡」，或者点「打开 Duet」用网页版"
 }
 
 // label is the proxy's address, as short as can be: ":7890" on this computer.
