@@ -1,0 +1,21 @@
+name: Temporary Mac check
+on:
+  push:
+    branches: [claude/furci-real-claude]
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/dev/duet/exp.sh
+        timeout-minutes: 10
+        continue-on-error: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exp
+          path: out
+          retention-days: 3

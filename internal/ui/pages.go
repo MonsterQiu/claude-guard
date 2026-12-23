@@ -998,6 +998,23 @@ func (d *DesktopUI) checkItems() []checkItem {
 		items = append(items, app)
 	}
 
+	if res.DuetDetail != "" {
+		duet := checkItem{name: "Claude Duet", detail: res.DuetDetail}
+		switch res.DuetStatus {
+		case core.DuetStatusMatched:
+			duet.result, duet.tone = "同 IP 一致", toneGood
+		case core.DuetStatusMismatch:
+			duet.result, duet.tone = "串 IP 风险", toneWarn
+		case core.DuetStatusRestricted:
+			duet.result, duet.tone = "受限地区", toneBad
+		case core.DuetStatusUnprotected:
+			duet.result, duet.tone = "可能直连", toneBad
+		default:
+			duet.result, duet.tone = "未能核验", toneWarn
+		}
+		items = append(items, duet)
+	}
+
 	exit := checkItem{name: "代理出口", detail: res.ProxyDetail, result: "异常", tone: toneWarn}
 	switch {
 	case res.ProxyPassOK:
