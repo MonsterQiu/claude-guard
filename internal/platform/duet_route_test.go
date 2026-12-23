@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -16,6 +17,14 @@ func scutilProxies(settings ...string) string {
 	return "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n    1 : 169.254/16\n  }\n  FTPPassive : 1\n  " +
 		strings.Join(settings, "\n  ") +
 		"\n  __SCOPED__ : <dictionary> {\n    en0 : <dictionary> {\n      HTTPSEnable : 1\n      HTTPSPort : 9\n      HTTPSProxy : 192.0.2.9\n    }\n  }\n}\n"
+}
+
+// ways links routes: macOS takes the next one if a proxy refuses.
+func ways(routes ...duetRoute) duetRoute {
+	for i := len(routes) - 1; i > 0; i-- {
+		routes[i-1].Next = &routes[i]
+	}
+	return routes[0]
 }
 
 // The way to an https site is the one macOS took when each of these settings was tried out on it.
@@ -35,6 +44,10 @@ func TestDuetRouteFollowsMacOS(t *testing.T) {
 	excepting := func(hosts string, settings ...string) string {
 		return strings.Replace(scutilProxies(settings...), "0 : *.local", "0 : "+hosts, 1)
 	}
+	fixed := func(p OSProxyCandidate) duetRoute { return duetRoute{Kind: duetRouteProxy, Proxy: p} }
+	named := func(p OSProxyCandidate) duetRoute { return duetRoute{Kind: duetRouteProxy, Proxy: p, PAC: true} }
+	pacDirect := duetRoute{Kind: duetRouteDirect, Cause: duetPACDirect, Host: "claude.ai"}
+	excepted := duetRoute{Kind: duetRouteDirect, Cause: duetHostExcepted, Host: "claude.ai"}
 	for name, tc := range map[string]struct {
 		settings string
 		pac      [][]OSProxyCandidate
@@ -42,39 +55,44 @@ func TestDuetRouteFollowsMacOS(t *testing.T) {
 	}{
 		"nothing":                       {scutilProxies(), nil, duetRoute{Kind: duetRouteDirect}},
 		"HTTP alone":                    {scutilProxies(http), nil, duetRoute{Kind: duetRouteDirect, Cause: duetHTTPProxyOnly}},
-		"HTTPS":                         {scutilProxies(http, https), nil, duetRoute{Kind: duetRouteProxy, Proxy: on("https", 7891)}},
-		"SOCKS":                         {scutilProxies(socks), nil, duetRoute{Kind: duetRouteProxy, Proxy: on("socks5", 7892)}},
-		"HTTPS before SOCKS":            {scutilProxies(socks, https), nil, duetRoute{Kind: duetRouteProxy, Proxy: on("https", 7891)}},
-		"SOCKS after a closed HTTPS":    {scutilProxies(closed, socks), nil, duetRoute{Kind: duetRouteProxy, Proxy: on("socks5", 7892)}},
+		"HTTPS":                         {scutilProxies(http, https), nil, fixed(on("https", 7891))},
+		"SOCKS":                         {scutilProxies(socks), nil, fixed(on("socks5", 7892))},
+		"HTTPS before SOCKS":            {scutilProxies(socks, https), nil, ways(fixed(on("https", 7891)), fixed(on("socks5", 7892)))},
+		"SOCKS after a closed HTTPS":    {scutilProxies(closed, socks), nil, fixed(on("socks5", 7892))},
 		"closed, which is never direct": {scutilProxies(closed), nil, duetRoute{Kind: duetRouteNone, Proxy: dead}},
 		"switched off":                  {scutilProxies(strings.Replace(https, "Enable : 1", "Enable : 0", 1)), nil, duetRoute{Kind: duetRouteDirect}},
 
-		"PAC with a proxy":              {scutilProxies(pac), both(on("https", 7893), direct), duetRoute{Kind: duetRouteProxy, Proxy: on("https", 7893), PAC: true}},
-		"PAC with SOCKS":                {scutilProxies(pac), both(on("socks5", 7893)), duetRoute{Kind: duetRouteProxy, Proxy: on("socks5", 7893), PAC: true}},
-		"PAC, second proxy":             {scutilProxies(pac), both(dead, on("https", 7893)), duetRoute{Kind: duetRouteProxy, Proxy: on("https", 7893), PAC: true}},
-		"PAC says direct":               {scutilProxies(pac), both(direct), duetRoute{Kind: duetRouteDirect, Cause: duetPACDirect, Host: "claude.ai"}},
-		"PAC, closed, then direct":      {scutilProxies(pac), both(dead, direct), duetRoute{Kind: duetRouteDirect, Cause: duetPACDirect, Host: "claude.ai"}},
-		"PAC, closed, and nothing else": {scutilProxies(pac), both(dead), duetRoute{Kind: duetRouteDirect, Cause: duetPACDirect, Host: "claude.ai"}},
-		"PAC of no use":                 {scutilProxies(pac), nil, duetRoute{Kind: duetRouteDirect, Cause: duetPACDirect, Host: "claude.ai"}},
-		"PAC of no use, and HTTPS":      {scutilProxies(pac, https), nil, duetRoute{Kind: duetRouteProxy, Proxy: on("https", 7891)}},
-		"PAC closed, and HTTPS":         {scutilProxies(pac, https), both(dead), duetRoute{Kind: duetRouteProxy, Proxy: on("https", 7891)}},
-		"PAC before HTTPS":              {scutilProxies(pac, https), both(on("https", 7893)), duetRoute{Kind: duetRouteProxy, Proxy: on("https", 7893), PAC: true}},
+		"PAC with a proxy":              {scutilProxies(pac), both(on("https", 7893), direct), ways(named(on("https", 7893)), pacDirect)},
+		"PAC with a proxy alone":        {scutilProxies(pac), both(on("https", 7893)), ways(named(on("https", 7893)), pacDirect)},
+		"PAC with SOCKS":                {scutilProxies(pac), both(on("socks5", 7893)), ways(named(on("socks5", 7893)), pacDirect)},
+		"PAC, second proxy":             {scutilProxies(pac), both(dead, on("https", 7893)), ways(named(on("https", 7893)), pacDirect)},
+		"PAC says direct":               {scutilProxies(pac), both(direct, on("https", 7893)), pacDirect},
+		"PAC, closed, then direct":      {scutilProxies(pac), both(dead, direct), pacDirect},
+		"PAC, closed, and nothing else": {scutilProxies(pac), both(dead), pacDirect},
+		"PAC of no use":                 {scutilProxies(pac), nil, pacDirect},
+		"PAC of no use, and HTTPS":      {scutilProxies(pac, https), nil, fixed(on("https", 7891))},
+		"PAC closed, and HTTPS":         {scutilProxies(pac, https), both(dead), fixed(on("https", 7891))},
+		"PAC before HTTPS":              {scutilProxies(pac, https), both(on("https", 7893)), ways(named(on("https", 7893)), fixed(on("https", 7891)))},
+		"PAC with direct before HTTPS":  {scutilProxies(pac, https), both(on("https", 7893), direct), ways(named(on("https", 7893)), pacDirect)},
 		"PAC direct for the API alone":  {scutilProxies(pac), [][]OSProxyCandidate{{on("https", 7893)}, {direct}}, duetRoute{Kind: duetRouteDirect, Cause: duetPACDirect, Host: "api.anthropic.com"}},
 
-		"claude.ai excepted":            {excepting("claude.ai", https), nil, duetRoute{Kind: duetRouteDirect, Cause: duetHostExcepted, Host: "claude.ai"}},
-		"all of .ai excepted":           {excepting("*.ai", https), nil, duetRoute{Kind: duetRouteDirect, Cause: duetHostExcepted, Host: "claude.ai"}},
+		"claude.ai excepted":            {excepting("claude.ai", https), nil, excepted},
+		"all of .ai excepted":           {excepting("*.ai", https), nil, excepted},
 		"the API excepted":              {excepting("*.anthropic.com", https), nil, duetRoute{Kind: duetRouteDirect, Cause: duetHostExcepted, Host: "api.anthropic.com"}},
-		"excepted from a PAC file, too": {excepting("claude.ai", pac), both(on("https", 7893)), duetRoute{Kind: duetRouteDirect, Cause: duetHostExcepted, Host: "claude.ai"}},
-		"subdomains excepted":           {excepting("*.claude.ai", https), nil, duetRoute{Kind: duetRouteProxy, Proxy: on("https", 7891)}},
-		"subdomains, written otherwise": {excepting(".claude.ai", https), nil, duetRoute{Kind: duetRouteProxy, Proxy: on("https", 7891)}},
-		"no such patterns: ai":          {excepting("ai", https), nil, duetRoute{Kind: duetRouteProxy, Proxy: on("https", 7891)}},
-		"no such patterns: *claude*":    {excepting("*claude*", https), nil, duetRoute{Kind: duetRouteProxy, Proxy: on("https", 7891)}},
-		"no such patterns: *":           {excepting("*", https), nil, duetRoute{Kind: duetRouteProxy, Proxy: on("https", 7891)}},
+		"excepted from a PAC file, too": {excepting("claude.ai", pac), both(on("https", 7893)), excepted},
+		"subdomains excepted":           {excepting("*.claude.ai", https), nil, fixed(on("https", 7891))},
+		"subdomains, written otherwise": {excepting(".claude.ai", https), nil, fixed(on("https", 7891))},
+		"no such patterns: ai":          {excepting("ai", https), nil, fixed(on("https", 7891))},
+		"no such patterns: *claude*":    {excepting("*claude*", https), nil, fixed(on("https", 7891))},
+		"no such patterns: *":           {excepting("*", https), nil, fixed(on("https", 7891))},
 	} {
 		s := parseDarwinProxySettings(tc.settings)
 		got := s.route(tc.pac, func(p OSProxyCandidate) bool { return p.Port != 9999 })
-		if got != tc.want {
-			t.Errorf("%s: %+v, want %+v", name, got, tc.want)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: %+v, then %+v, want %+v, then %+v", name, got, got.Next, tc.want, tc.want.Next)
+		}
+		if got.fallsBack() != (strings.HasPrefix(name, "PAC") && !strings.Contains(name, "and HTTPS") && name != "PAC before HTTPS" || got.Kind == duetRouteDirect) {
+			t.Errorf("%s: falls back is %v", name, got.fallsBack())
 		}
 	}
 

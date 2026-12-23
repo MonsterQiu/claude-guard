@@ -88,3 +88,17 @@ jobs:
           name: screenshots-macos
           path: out
           retention-days: 7
+
+  duet:
+    name: Claude Duet's guard (macOS)
+    runs-on: macos-15-intel # Duet itself needs a newer macOS and a sign-in, so a stand-in takes its place
+    timeout-minutes: 15
+    env:
+      REAL_CLAUDE_OUT: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+      - name: Change the proxy settings under the stand-in
+        run: go test -tags realclaude -run TestRealDuet -v -timeout 12m ./internal/platform/
