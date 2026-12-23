@@ -136,10 +136,13 @@ func claudeDesktopUpdater(localAppData string) string {
 // isAnthropicDesktopImagePath reports whether a Windows full executable path belongs
 // to an Anthropic Claude Desktop installation (stub, Squirrel app-*, Velopack current,
 // Program Files, or WindowsApps MSIX package), excluding CLI installs such as
-// %LOCALAPPDATA%\Programs\claude\claude.exe.
+// %LOCALAPPDATA%\Programs\claude\claude.exe and embedded MSIX claude-code CLI binaries.
 func isAnthropicDesktopImagePath(fullPath string) bool {
 	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(fullPath), "/", `\`))
 	if !strings.HasSuffix(norm, `\claude.exe`) {
+		return false
+	}
+	if strings.Contains(norm, `\claude-code\`) {
 		return false
 	}
 	return strings.Contains(norm, `\anthropicclaude\`) ||
@@ -563,4 +566,32 @@ func (c *wfpDesiredCache) Get() (WFPDesiredState, bool) {
 	}
 	c.st, c.ok, c.mod, c.size, c.valid = st, true, info.ModTime(), info.Size(), true
 	return st, true
+}
+
+// resolveWFPEnforcePaths computes the deduplicated Windows Claude executable paths
+// to enforce in WFP. When a fresh enabled wfp_desired.json state is present, its
+// ClaudePaths replace any earlier seed list (allowing removed IDE paths to drop
+// cleanly) while still merging newly discovered paths (such as Squirrel app-* updates).
+func resolveWFPEnforcePaths(seed []string, desired WFPDesiredState, hasDesired bool, discovered []string) []string {
+	var candidates []string
+	if hasDesired && desired.Enabled {
+		candidates = append(candidates, desired.ClaudePaths...)
+		candidates = append(candidates, discovered...)
+	} else {
+		candidates = append(candidates, seed...)
+		candidates = append(candidates, discovered...)
+	}
+	return ValidateWindowsClaudeExePaths(candidates)
+}
+
+func wfpPathsSignature(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	norm := make([]string, len(paths))
+	for i, p := range paths {
+		norm[i] = strings.ToLower(p)
+	}
+	sort.Strings(norm)
+	return strings.Join(norm, "|")
 }

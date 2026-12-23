@@ -1283,12 +1283,16 @@ if [ -n "$relaunch" ]; then exec "$opener" "$target"; fi
 var pendingBundleSwap struct {
 	sync.Mutex
 	helper *os.Process
+	cmd    *exec.Cmd
 	work   string
 }
 
 // startBundleSwapHelper starts the helper that swaps target for newApp once pid has exited,
 // in place of any helper started before, whose work directory it removes.
 func startBundleSwapHelper(pid int, target, newApp, work, opener string) error {
+	if pid > 0 {
+		_ = os.WriteFile(filepath.Join(work, "parent.pid"), []byte(strconv.Itoa(pid)+"\n"), 0o644)
+	}
 	cmd := exec.Command("/bin/sh", "-c", postExitBundleSwapScript, "cg-update", strconv.Itoa(pid), target, newApp, work, opener)
 	detachSwapCmd(cmd)
 	if err := cmd.Start(); err != nil {
@@ -1296,7 +1300,7 @@ func startBundleSwapHelper(pid int, target, newApp, work, opener string) error {
 	}
 	pendingBundleSwap.Lock()
 	oldHelper, oldWork := pendingBundleSwap.helper, pendingBundleSwap.work
-	pendingBundleSwap.helper, pendingBundleSwap.work = cmd.Process, work
+	pendingBundleSwap.helper, pendingBundleSwap.cmd, pendingBundleSwap.work = cmd.Process, cmd, work
 	pendingBundleSwap.Unlock()
 	if oldHelper != nil {
 		_ = oldHelper.Kill()
@@ -1313,11 +1317,22 @@ func startBundleSwapHelper(pid int, target, newApp, work, opener string) error {
 func RequestUpdateRelaunch() bool {
 	pendingBundleSwap.Lock()
 	defer pendingBundleSwap.Unlock()
-	if pendingBundleSwap.helper == nil {
+	if pendingBundleSwap.helper == nil || pendingBundleSwap.work == "" {
 		return false
 	}
-	// Should the request fail to be written, the app still only quits: the user opens it again.
-	_ = os.WriteFile(filepath.Join(pendingBundleSwap.work, "relaunch"), nil, 0o644)
+	if pendingBundleSwap.cmd != nil && pendingBundleSwap.cmd.ProcessState != nil {
+		return false
+	}
+	if !isProcessAlive(pendingBundleSwap.helper.Pid) || isChildExited(pendingBundleSwap.helper.Pid) {
+		return false
+	}
+	st, err := os.Stat(pendingBundleSwap.work)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	if err := os.WriteFile(filepath.Join(pendingBundleSwap.work, "relaunch"), nil, 0o644); err != nil {
+		return false
+	}
 	return true
 }
 
@@ -1341,9 +1356,19 @@ func CleanupStaleBundleSwaps(exePath string, now time.Time) {
 			continue
 		}
 		_, swapErr := os.Stat(filepath.Join(m, "swapped"))
-		if swapErr == nil || now.Sub(st.ModTime()) > 10*time.Minute {
+		if swapErr == nil {
 			_ = os.RemoveAll(m)
+			continue
 		}
+		if now.Sub(st.ModTime()) <= 10*time.Minute {
+			continue
+		}
+		if pidBytes, pErr := os.ReadFile(filepath.Join(m, "parent.pid")); pErr == nil {
+			if pid, convErr := strconv.Atoi(strings.TrimSpace(string(pidBytes))); convErr == nil && isProcessAlive(pid) {
+				continue
+			}
+		}
+		_ = os.RemoveAll(m)
 	}
 }
 

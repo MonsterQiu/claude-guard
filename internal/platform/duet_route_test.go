@@ -4,6 +4,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -77,6 +80,10 @@ func TestDuetRouteFollowsMacOS(t *testing.T) {
 		"PAC direct for the API alone":  {scutilProxies(pac), [][]OSProxyCandidate{{on("https", 7893)}, {direct}}, duetRoute{Kind: duetRouteDirect, Cause: duetPACDirect, Host: "api.anthropic.com"}},
 
 		"claude.ai excepted":            {excepting("claude.ai", https), nil, excepted},
+		"claude.ai FQDN trailing dot":   {excepting("claude.ai.", https), nil, excepted},
+		"trailing wildcard claude.*":    {excepting("claude.*", https), nil, excepted},
+		"middle+trailing *.anthropic.*": {excepting("*.anthropic.*", https), nil, duetRoute{Kind: duetRouteDirect, Cause: duetHostExcepted, Host: "api.anthropic.com"}},
+		"trailing api.anthropic.*":      {excepting("api.anthropic.*", https), nil, duetRoute{Kind: duetRouteDirect, Cause: duetHostExcepted, Host: "api.anthropic.com"}},
 		"all of .ai excepted":           {excepting("*.ai", https), nil, excepted},
 		"the API excepted":              {excepting("*.anthropic.com", https), nil, duetRoute{Kind: duetRouteDirect, Cause: duetHostExcepted, Host: "api.anthropic.com"}},
 		"excepted from a PAC file, too": {excepting("claude.ai", pac), both(on("https", 7893)), excepted},
@@ -104,6 +111,28 @@ func TestDuetRouteFollowsMacOS(t *testing.T) {
 	own := parseDarwinProxySettings(scutilProxies("HTTPSEnable : 1\n  HTTPSPort : 17890\n  HTTPSProxy : 127.0.0.1"))
 	if len(own.fixed) != 1 || own.fixed[0].Port != 17890 {
 		t.Errorf("Furci's gateway: %+v", own)
+	}
+
+	// P1-7: route() preserves api.anthropic.com differing proxy or direct fallback on Alt.
+	sPAC := parseDarwinProxySettings(scutilProxies(pac, https))
+	rDiff := sPAC.route([][]OSProxyCandidate{{on("https", 7893)}, {on("https", 7894), direct}}, func(p OSProxyCandidate) bool { return p.Port != 9999 })
+	if rDiff.Proxy.Port != 7893 || rDiff.Alt == nil || rDiff.Alt.Proxy.Port != 7894 || !rDiff.fallsBack() {
+		t.Errorf("expected Alt route with fallback for api.anthropic.com, got %+v (alt=%+v)", rDiff, rDiff.Alt)
+	}
+	rFallback := sPAC.route([][]OSProxyCandidate{{on("https", 7893)}, {on("https", 7893), direct}}, func(p OSProxyCandidate) bool { return p.Port != 9999 })
+	if !rFallback.fallsBack() || rFallback.Proxy.Port != 7893 {
+		t.Errorf("expected direct fallback preserved when api.anthropic.com falls back, got %+v", rFallback)
+	}
+
+	// Inline ProxyAutoConfigJavaScript parsed cleanly without corrupting brace depth.
+	inlineOut := scutilProxies(
+		"ProxyAutoConfigEnable : 1",
+		"ProxyAutoConfigJavaScript : function FindProxyForURL(url, host) {\n    return 'PROXY 127.0.0.1:7893';\n  }",
+		https,
+	)
+	sInline := parseDarwinProxySettings(inlineOut)
+	if !sInline.pac || !strings.Contains(sInline.pacJS, "PROXY 127.0.0.1:7893") || len(sInline.fixed) != 1 || sInline.fixed[0].Port != 7891 {
+		t.Errorf("inline PAC JS parse mismatch: %+v", sInline)
 	}
 }
 
@@ -140,8 +169,24 @@ func TestFetchPAC(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if _, err := fetchPAC(ctx, "file:///etc/proxy.pac"); err == nil {
-		t.Error("a local file was loaded")
+	pacFile := filepath.Join(t.TempDir(), "local.pac")
+	const pacBody = "function FindProxyForURL(url, host) { return 'PROXY 127.0.0.1:7890'; }"
+	if err := os.WriteFile(pacFile, []byte(pacBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pacSlash := filepath.ToSlash(pacFile)
+	if !strings.HasPrefix(pacSlash, "/") {
+		pacSlash = "/" + pacSlash
+	}
+	pacFileURL := "file://" + (&url.URL{Path: pacSlash}).EscapedPath()
+	if got, err := fetchPAC(ctx, pacFileURL); err != nil || string(got) != pacBody {
+		t.Errorf("local file:// PAC failed: got=%q err=%v", string(got), err)
+	}
+	if _, err := fetchPAC(ctx, "file:///nonexistent/missing-furci-test.pac"); err == nil {
+		t.Error("missing local file PAC should fail")
+	}
+	if _, err := fetchPAC(ctx, "file://remote.example/proxy.pac"); err == nil {
+		t.Error("remote host file:// PAC should be rejected")
 	}
 }
 

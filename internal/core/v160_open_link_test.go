@@ -13,6 +13,7 @@ import (
 )
 
 func TestRequestOpenLink(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	const signIn = "https://claude.com/cai/oauth/authorize?code=true&state=a"
 	var opened []string
 	var refuse error

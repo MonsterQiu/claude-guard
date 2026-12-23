@@ -66,6 +66,7 @@ func TestTrafficMeterCountsExactlyAndThrottlesWrites(t *testing.T) {
 // TestRelayLooksForLocalProxyOncePerTTL checks that the relay's connections
 // share one look for the local proxy instead of each asking the OS again.
 func TestRelayLooksForLocalProxyOncePerTTL(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

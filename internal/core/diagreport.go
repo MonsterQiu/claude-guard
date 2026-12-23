@@ -10,18 +10,21 @@ import (
 )
 
 var (
-	reDiagCGToken    = regexp.MustCompile(`(?i)\bcg1://[^\s,;'"` + "`" + `)\]]+`)
-	reDiagSealed     = regexp.MustCompile(`(?i)\benc1:[^\s,;'"` + "`" + `)\]]+`)
-	reDiagSchemeAuth = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)\S*@([^\s"'<>，。；、）」]*)`)
-	reDiagBareAuth   = regexp.MustCompile(`()[^\s/@:]+:/?[^\s/]\S*@([^\s"'<>，。；、）」]*)`) // not a scheme, whose colon has // after it
-	reDiagAuthHeader = regexp.MustCompile(`(?i)(proxy-authorization|authorization)\s*:\s*(basic|bearer)\s+[^\s,;)\]]+`)
-	reDiagKVSecret   = regexp.MustCompile(`(?i)\b(password|passwd|pwd|pass|secret|token|api[_-]?key)\s*([=:])\s*([^\s,;'"` + "`" + `)\]]+)`)
-	reDiagIPv4       = regexp.MustCompile(`\d{1,3}(?:\.\d{1,3}){3}`) // also within a node's name, as in "US_203.0.113.9"
-	reDiagIPv6Cand   = regexp.MustCompile(`[0-9a-fA-F:]{2,}`)
-	reDiagLink       = regexp.MustCompile(`(?i)(https?://)[^\s"'<>，。；、）」]+`)
+	reDiagCGToken       = regexp.MustCompile(`(?i)\bcg1://[^\s,;'"` + "`" + `)\]]+`)
+	reDiagSealed        = regexp.MustCompile(`(?i)\benc1:[^\s,;'"` + "`" + `)\]]+`)
+	reDiagSchemeAuth    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)\S*@([^\s"'<>，。；、）」]*)`)
+	reDiagBareAuth      = regexp.MustCompile(`()[^\s/@:]+:(?:/?[^\s/]\S*|/)@([^\s"'<>，。；、）」]*)`) // not a scheme, whose colon has // after it; also catches user:/@host
+	reDiagAuthHeader    = regexp.MustCompile(`(?i)(["']?(?:proxy-authorization|authorization)["']?\s*:\s*["']?)(basic|bearer)\s+[^\s,;'"` + "`" + `)\]}]+(["']?)`)
+	reDiagKVSecretQuote = regexp.MustCompile(`(?i)(["']?\b(?:password|passwd|pwd|pass|secret|token|api[_-]?key|proxy-authorization|authorization)\b["']?\s*[=:]\s*)(["'])([^"']*)(["'])`)
+	reDiagKVSecret      = regexp.MustCompile(`(?i)\b(password|passwd|pwd|pass|secret|token|api[_-]?key)\s*([=:])\s*([^\s,;'"` + "`" + `)\]}]+)`)
+	reDiagIPv4          = regexp.MustCompile(`\d{1,3}(?:\.\d{1,3}){3}`) // also within a node's name, as in "US_203.0.113.9"
+	reDiagIPv6Cand      = regexp.MustCompile(`[0-9a-fA-F:]{2,}`)
+	reDiagLink          = regexp.MustCompile(`(?i)(https?://)[^\s"'<>，。；、）」]+`)
+	// reDiagRevColonAuth matches reversed user:pass:ip:port (including inside JSON strings/quoted text).
+	reDiagRevColonAuth = regexp.MustCompile(`(^|[\s"'=:,({\[「（])[^\s"'=:,({\[「（]+:[^\s"']+:(?:\[[0-9a-fA-F:.]+\]|\d{1,3}(?:\.\d{1,3}){3})(:\d{2,5})\b`)
 	// reDiagColonAuth matches the end of a host:port:user:pass that runs into the text around it.
 	reDiagColonAuth = regexp.MustCompile(`(:\d{2,5}):[^\s:]+:\S+`)
-	reDiagHost      = regexp.MustCompile(`^(?:\[[0-9a-fA-F:.]+\]|\d{1,3}(?:\.\d{1,3}){3}|(?:[a-zA-Z0-9_-]+\.)+[a-zA-Z][a-zA-Z0-9-]+|localhost)(?::\d{1,5})?(?:[/),;:\]].*)?$`)
+	reDiagHost      = regexp.MustCompile(`^(?:\[[0-9a-fA-F:.]+\]|\d{1,3}(?:\.\d{1,3}){3}|(?:[a-zA-Z0-9_-]+\.)+[a-zA-Z][a-zA-Z0-9-]+|localhost)(?::\d{1,5})?(?:[/),;:\]}].*)?$`)
 	reDiagDomain    = regexp.MustCompile(`(?i)(?:[a-z0-9_-]+\.)+[a-z][a-z0-9_-]+`)
 	// reDiagNotDomain matches what only looks like a domain name: files, "Client.Timeout" in Go's
 	// errors, and the network adapter of Clash.Meta.
@@ -232,10 +235,13 @@ func SanitizeDiagText(s string) string {
 		return ""
 	}
 
-	// 1. Scrub activation tokens, sealed blobs, and HTTP auth headers first
+	// 1. Scrub activation tokens, sealed blobs, HTTP auth headers, and links first.
+	// Also scrub quoted KV/JSON secrets before generic colon/link regexes so passwords
+	// containing colons or '@' inside JSON values cannot escape quotes.
 	s = reDiagCGToken.ReplaceAllString(s, "cg1://[REDACTED]")
 	s = reDiagSealed.ReplaceAllString(s, "enc1:[REDACTED]")
-	s = reDiagAuthHeader.ReplaceAllString(s, "${1}: ${2} [REDACTED]")
+	s = reDiagAuthHeader.ReplaceAllString(s, "${1}${2} [REDACTED]${3}")
+	s = reDiagKVSecretQuote.ReplaceAllString(s, "${1}${2}[REDACTED]${4}")
 	s = reDiagLink.ReplaceAllString(s, "${1}[REDACTED]")
 
 	// 2. Scrub any proxy delivery token (host:port:user:pass, [ipv6]:port:user:pass, or scheme/bare auth@host:port)
@@ -256,9 +262,11 @@ func SanitizeDiagText(s string) string {
 	}
 	s = strings.Join(fields, " ")
 
-	// 3. Scrub any remaining URL userinfo (e.g. non-proxy schemes or URLs without explicit port) and key=secret pairs
+	// 3. Scrub any remaining URL userinfo (e.g. non-proxy schemes or portless user:pass@host / user:/@host),
+	// colon-delimited credentials (both host:port:user:pass and reversed user:pass:ip:port), and KV/JSON secrets.
 	s = hideDiagAuth(reDiagSchemeAuth, s)
 	s = hideDiagAuth(reDiagBareAuth, s)
+	s = reDiagRevColonAuth.ReplaceAllString(s, "${1}[REDACTED]${2}")
 	s = reDiagColonAuth.ReplaceAllString(s, "${1}:[REDACTED]")
 	s = reDiagKVSecret.ReplaceAllString(s, "${1}${2}[REDACTED]")
 
@@ -280,20 +288,58 @@ func SanitizeDiagText(s string) string {
 	})
 
 	// 6. Mask any remaining raw IPv6 addresses (without false-positiving on HH:MM:SS timestamps)
-	s = reDiagIPv6Cand.ReplaceAllStringFunc(s, func(m string) string {
-		if strings.Count(m, ":") < 2 || strings.Contains(m, "*") {
-			return m
-		}
-		// A colon before or after it may belong to the text.
-		for _, addr := range []string{m, strings.TrimSuffix(m, ":"), strings.TrimPrefix(m, ":")} {
+	s = reDiagIPv6Cand.ReplaceAllStringFunc(s, maskDiagIPv6Candidate)
+
+	return s
+}
+
+func maskDiagIPv6Candidate(m string) string {
+	if strings.Count(m, ":") < 2 || strings.Contains(m, "*") {
+		return m
+	}
+	// Try the full candidate and colon-trimmed variants (covering leading+trailing colons such as
+	// "proxy:2001:db8:abcd::1: refused").
+	for _, addr := range []string{m, strings.TrimSuffix(m, ":"), strings.TrimPrefix(m, ":"), strings.Trim(m, ":")} {
+		if addr != "" {
 			if ip := net.ParseIP(addr); ip != nil && ip.To4() == nil {
 				return strings.Replace(m, addr, maskAnyIP(ip), 1)
 			}
 		}
-		return m
-	})
-
-	return s
+	}
+	// Handle hex-letter prefixes attached with or without a colon before an unbracketed IPv6 address
+	// (e.g. "deadbeef:2001:db8::1", "cafe:2001:db8::1:", or "deadbeef2001:db8::1").
+	// If the first colon-delimited segment exceeds 4 hex digits (e.g. "deadbeef2001:db8:face::1"
+	// where the prefix ran directly into the first IPv6 hextet without a colon), try splitting
+	// the prefix off before scanning colon boundaries so we mask from "2001:db8:..." instead
+	// of treating "db8:face::1" as the IPv6 start.
+	if firstColon := strings.IndexByte(m, ':'); firstColon > 4 {
+		splitAt := firstColon - 4
+		tail := m[splitAt:]
+		for _, cand := range []string{tail, strings.TrimSuffix(tail, ":")} {
+			if cand != "" {
+				if ip := net.ParseIP(cand); ip != nil && ip.To4() == nil {
+					return m[:splitAt] + strings.Replace(tail, cand, maskAnyIP(ip), 1)
+				}
+			}
+		}
+	}
+	for idx := 0; idx < len(m); idx++ {
+		if m[idx] != ':' {
+			continue
+		}
+		tail := m[idx+1:]
+		if strings.Count(tail, ":") < 2 {
+			break
+		}
+		for _, cand := range []string{tail, strings.TrimSuffix(tail, ":")} {
+			if cand != "" {
+				if ip := net.ParseIP(cand); ip != nil && ip.To4() == nil {
+					return m[:idx+1] + strings.Replace(tail, cand, maskAnyIP(ip), 1)
+				}
+			}
+		}
+	}
+	return m
 }
 
 // hideDiagAuth hides what comes before the last @ in the matches of re. What comes after it stays only

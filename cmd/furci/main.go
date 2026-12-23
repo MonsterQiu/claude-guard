@@ -347,7 +347,11 @@ func runCLI(selfExe, sub string, args []string) int {
 	}
 
 	ctrl := platform.NewCLIController(selfExe)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	timeout := 15 * time.Second
+	if sub == "test" {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	if sub == "import-token" {
@@ -436,16 +440,8 @@ func runCLI(selfExe, sub string, args []string) int {
 				}
 				return "FAIL"
 			}
-			proxyLbl := "FAIL"
-			if res.ProxyPassOK {
-				proxyLbl = "PASS"
-			}
-			routeLbl := "FAIL"
-			if res.RouteConsistent {
-				routeLbl = "PASS"
-			} else if strings.Contains(res.RouteDetail, "未能核验") {
-				routeLbl = "UNVERIFIED"
-			}
+			proxyLbl := proxyTestLabel(res)
+			routeLbl := routeTestLabel(res)
 			purityLbl := "SKIP"
 			purityDetail := "代理未就绪或受限，未执行纯净度探测"
 			if res.Purity != nil {
@@ -491,6 +487,36 @@ func runCLI(selfExe, sub string, args []string) int {
 		fmt.Println("用法: furci [on|off|status|test|uninstall|gen-preset|gen-token|import-token|gen-update-key|sign-release] [--proxy LINE] [--backup-proxy LINE] [--pool-proxy LINE]... [--expires YYYY-MM-DD] [--sub-url URL] [--update-url URL] [--update-pubkey KEY] [--port PORT] [--tz MODE] [--json]")
 	}
 	return 0
+}
+
+func proxyTestLabel(res core.SelfTestResult) string {
+	switch {
+	case res.ProxyPassOK:
+		return "PASS"
+	case res.ExitRestricted:
+		return "FAIL"
+	case strings.Contains(res.ProxyDetail, "未开启"), strings.Contains(res.ProxyDetail, "未配置"):
+		return "SKIP"
+	default:
+		return "UNVERIFIED"
+	}
+}
+
+func routeTestLabel(res core.SelfTestResult) string {
+	switch {
+	case res.RouteConsistent:
+		return "PASS"
+	case strings.Contains(res.RouteDetail, "跳过"):
+		return "SKIP"
+	case strings.Contains(res.RouteDetail, "未能核验"),
+		strings.Contains(res.RouteDetail, "无法核验"),
+		strings.Contains(res.RouteDetail, "未能完成分流核验"):
+		return "UNVERIFIED"
+	case !res.ProxyPassOK && !res.ExitRestricted:
+		return "SKIP"
+	default:
+		return "FAIL"
+	}
 }
 
 func duetLabel(status string) string {

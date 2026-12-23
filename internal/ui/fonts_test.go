@@ -60,12 +60,18 @@ func TestUIFontCoversItsRanges(t *testing.T) {
 	}
 }
 
+func isStderrOnlyLine(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "fmt.Fprintf(os.Stderr,") ||
+		strings.HasPrefix(trimmed, "fmt.Fprintln(os.Stderr,") ||
+		strings.HasPrefix(trimmed, "fmt.Fprint(os.Stderr,")
+}
+
 // TestSourcesStayInBundledOrSystemFonts flags symbols the sources use that
 // neither Guard Rounded nor the Chinese UI fonts set well, as box drawing
 // or math signs outside a comment: add them to the font's ranges, or pick
 // another character.
 func TestSourcesStayInBundledOrSystemFonts(t *testing.T) {
-	for _, dir := range []string{"../../internal/ui", "../../internal/core"} {
+	for _, dir := range []string{"../../internal/ui", "../../internal/core", "../../internal/platform"} {
 		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return err
@@ -75,7 +81,11 @@ func TestSourcesStayInBundledOrSystemFonts(t *testing.T) {
 				return err
 			}
 			for i, line := range strings.Split(string(src), "\n") {
-				if strings.HasPrefix(strings.TrimSpace(line), "//") {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "//") {
+					continue
+				}
+				if dir == "../../internal/platform" && isStderrOnlyLine(trimmed) {
 					continue
 				}
 				for _, r := range line {

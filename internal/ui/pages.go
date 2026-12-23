@@ -1456,7 +1456,7 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 			hostPH, passPH = "已加密（填写可覆盖）", "已加密"
 		}
 		ui.Scroll(c.Key("up-modal-scroll")).Shrink(1).MinHeight(0).Gap(12).Children(func() {
-			ui.Column(c).Gap(10).Children(func() {
+			ui.Column(c).Gap(10).Shrink(0).Children(func() {
 				fieldRow(c, p, "备注", func() {
 					field(c, p, &d.upLabel, "选填，如 美西原生", "节点备注", false).Grow(1)
 				})
@@ -1530,17 +1530,17 @@ func (d *DesktopUI) upstreamModal(c *ui.Context, p palette) {
 					})
 				})
 			})
-		})
 
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
-			ui.Text(c, "只放行 Claude 域名").FontSize(textBody).TextColor(p.label).SingleLine().Grow(1)
-			toggleSwitch(c, p, &d.upAllowClaudeOnly, "只放行 Claude 域名", d.modalBusy)
-		})
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Text(c, "只放行 Claude 域名").FontSize(textBody).TextColor(p.label).SingleLine().Grow(1)
+				toggleSwitch(c, p, &d.upAllowClaudeOnly, "只放行 Claude 域名", d.modalBusy)
+			})
 
-		if d.upTest != nil {
-			testResultCard(c, p, *d.upTest, d.snap.ProxyAppName)
-		}
-		dialogFeedback(c, p, d.modalFeedback, d.modalLevel)
+			if d.upTest != nil {
+				testResultCard(c, p, *d.upTest, d.snap.ProxyAppName)
+			}
+			dialogFeedback(c, p, d.modalFeedback, d.modalLevel)
+		})
 
 		ui.Row(c).Gap(8).Padding(4, 0, 0, 0).Shrink(0).Children(func() {
 			if button(c, p, buttonPlain, nil, "测试", d.modalBusy).Clicked() {

@@ -65,7 +65,7 @@ var claudeEcosystemDomains = []string{
 }
 
 // claudeSites are the sites, with their subdomains, on which people sign in to Claude and use it.
-var claudeSites = []string{"claude.ai", "claude.com", "anthropic.com"}
+var claudeSites = []string{"claude.ai", "claude.com", "claude.app", "clau.de", "anthropic.com"}
 
 // claudeCoreHosts are the sites Claude cannot do without, and which are known to be up. Whether a
 // proxy or a node works for Claude is judged by them alone: any other site may be down, slow or

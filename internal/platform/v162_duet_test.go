@@ -633,3 +633,85 @@ func TestV162_DuetEvents(t *testing.T) {
 	}
 	b.told.expect(t, "notifications", "误切受限地区节点急停|", "Claude Duet 误切受限地区急停|", "Claude Duet 已恢复|")
 }
+
+// P1-4 regression: an in-flight pre-disconnect compliant probe must NEVER unfreeze Duet after a
+// kick/freeze onto a restricted node on the same proxy port, and duetTraceProbeTimeout is 8s.
+func TestP14_DuetStaleInFlightProbeNeverUnfreezesAfterKickAndFreeze(t *testing.T) {
+	if duetTraceProbeTimeout != 8*time.Second {
+		t.Fatalf("duetTraceProbeTimeout = %v, want 8s", duetTraceProbeTimeout)
+	}
+
+	b := newDuetBench(t)
+	b.c.nowFn = nil
+	asked := make(chan int, 10)
+	firstAnswer := make(chan core.DomainTraceResult)
+	secondAnswer := make(chan core.DomainTraceResult)
+	var callNum int
+	b.mu.Lock()
+	b.duet = func(string) core.DomainTraceResult {
+		b.mu.Lock()
+		callNum++
+		n := callNum
+		b.mu.Unlock()
+		asked <- n
+		if n == 1 {
+			return <-firstAnswer
+		}
+		return <-secondAnswer
+	}
+	b.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	kick, done := make(chan struct{}, 1), make(chan struct{})
+	b.c.mu.Lock()
+	b.c.duetKick = kick
+	b.c.mu.Unlock()
+	go func() {
+		b.c.duetLoop(ctx, kick)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("duetLoop did not exit")
+		}
+	}()
+
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(2 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: timed out", what)
+			}
+		}
+	}
+
+	// 1. Start an in-flight probe on viaProxy (asking=true).
+	b.c.kickDuet()
+	until("first probe started", func() bool { return len(asked) == 1 })
+
+	// 2. While probe #1 is still in flight, proxy drops -> kick freezes Duet (ask=false during direct!).
+	b.mac.setRoute(duetRoute{Kind: duetRouteDirect})
+	b.c.kickDuet()
+	until("Duet frozen on direct", b.c.DuetStopped)
+
+	// 3. Same proxy port comes back (now pointing to restricted HK in reality), BEFORE probe #1 returns.
+	b.mac.setRoute(viaProxy)
+
+	// 4. Stale probe #1 finally completes with pre-disconnect compliant US result:
+	//    it MUST NOT call resumeDuet()! Instead Duet stays frozen and probe #2 runs fresh.
+	firstAnswer <- trace("US", "198.51.100.7")
+	until("second fresh probe started", func() bool { return len(asked) == 2 })
+	if _, thaws := b.mac.duetCounts(); thaws != 0 || !b.c.DuetStopped() {
+		t.Fatalf("P1-4 regression: stale in-flight US probe unfroze Duet (thaws=%d stopped=%v)", thaws, b.c.DuetStopped())
+	}
+
+	// 5. Probe #2 reports restricted HK -> Duet stays frozen.
+	secondAnswer <- trace("HK", "203.0.113.10")
+	time.Sleep(100 * time.Millisecond)
+	if _, thaws := b.mac.duetCounts(); thaws != 0 || !b.c.DuetStopped() {
+		t.Fatalf("Duet must stay frozen on HK (thaws=%d stopped=%v)", thaws, b.c.DuetStopped())
+	}
+}

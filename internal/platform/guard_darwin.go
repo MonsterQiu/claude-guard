@@ -463,38 +463,26 @@ func (d *darwinAdapter) IsClaudeDesktopUnprotected() bool {
 	return unprotected
 }
 
-// scanUnprotected reads every Claude.app command line with ps; scanned is false when ps failed.
+// scanUnprotected reads every Claude.app command line with ps (including ppid so protected
+// Claude Desktop descendants such as ELECTRON_RUN_AS_NODE=1 workers are exempted);
+// scanned is false when ps failed.
 func (d *darwinAdapter) scanUnprotected() (unprotected, scanned bool) {
-	out, err := exec.Command("/bin/ps", "-ax", "-o", "pid=,command=").Output()
-	if err != nil {
-		return false, false
+	var raw string
+	if d.psOutputFn != nil {
+		out, err := d.psOutputFn()
+		if err != nil {
+			return false, false
+		}
+		raw = out
+	} else {
+		out, err := exec.Command("/bin/ps", "-ax", "-o", "pid=,ppid=,command=").Output()
+		if err != nil {
+			return false, false
+		}
+		raw = string(out)
 	}
-	selfPID := os.Getpid()
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		pid, err := strconv.Atoi(fields[0])
-		if err != nil || pid <= 1 || pid == selfPID {
-			continue
-		}
-		cmdStr := strings.TrimSpace(line[len(fields[0]):])
-		if !isDarwinBundleExecutableMatch(cmdStr, "/Claude.app/Contents/MacOS/Claude") {
-			continue
-		}
-		if strings.Contains(cmdStr, "--type=") || strings.Contains(cmdStr, "crashpad") {
-			continue
-		}
-		if !strings.Contains(cmdStr, "--proxy-server=") {
-			return true, true
-		}
-	}
-	return false, true
+	st := parseDarwinClaudeRunState(raw, os.Getpid(), []string{"/Claude.app/Contents/MacOS/Claude"}, 0, "")
+	return st.Unprotected, true
 }
 
 func isDarwinClaudeAppExecutable(cmdStr string) bool {
@@ -608,15 +596,26 @@ func (d *darwinAdapter) FreezeClaudeDesktop() bool {
 		pids = d.claudeDesktopPIDs()
 	} else {
 		st := d.inspectClaudeDesktopState(d.FindClaudeDesktopApp(), 0, "")
+		bundlePIDs := d.claudeDesktopPIDs()
 		if st.IsolatedRunning {
-			// Preserve isolated (--user-data-dir) profile instances running on independent relays:
-			// freeze ONLY the main Claude Desktop process tree.
-			pids = st.MainTreePIDs
-			if len(pids) == 0 {
-				pids = st.MainPIDs
+			// Preserve isolated (--user-data-dir) profile instances running on independent relays,
+			// AND restrict SIGSTOP to /Claude.app/Contents/ bundle executables/helpers (matching
+			// ThawClaudeDesktop) so external MCP servers / child tools are never stranded in SIGSTOP.
+			bundleSet := make(map[int]bool, len(bundlePIDs))
+			for _, pid := range bundlePIDs {
+				bundleSet[pid] = true
+			}
+			tree := st.MainTreePIDs
+			if len(tree) == 0 {
+				tree = st.MainPIDs
+			}
+			for _, pid := range tree {
+				if bundleSet[pid] {
+					pids = append(pids, pid)
+				}
 			}
 		} else {
-			pids = d.claudeDesktopPIDs()
+			pids = bundlePIDs
 		}
 	}
 	if len(pids) == 0 {
@@ -1115,10 +1114,25 @@ func execPassthrough(realClaude string, args []string) int {
 func darwinBundleMatchSubstrings(appPath string) []string {
 	clean := filepath.Clean(strings.TrimSpace(appPath))
 	var subs []string
+	addBundle := func(bundlePath string) {
+		if bundlePath == "" || bundlePath == "." {
+			return
+		}
+		base := filepath.Base(bundlePath)
+		if base == "Claude.app" {
+			subs = append(subs, bundlePath+"/Contents/MacOS/Claude")
+			return
+		}
+		if exeName, ok := strings.CutSuffix(base, ".app"); ok && exeName != "" {
+			subs = append(subs, bundlePath+"/Contents/MacOS/"+exeName)
+			return
+		}
+		subs = append(subs, bundlePath+"/Contents/MacOS/")
+	}
 	if clean != "" && clean != "." {
-		subs = append(subs, clean+"/Contents/MacOS/")
+		addBundle(clean)
 		if realPath, err := filepath.EvalSymlinks(clean); err == nil && realPath != "" && realPath != clean {
-			subs = append(subs, filepath.Clean(realPath)+"/Contents/MacOS/")
+			addBundle(filepath.Clean(realPath))
 		}
 	}
 	if len(subs) == 0 || filepath.Base(clean) == "Claude.app" {
@@ -1703,9 +1717,14 @@ func copyExecutable(src, dst string) error {
 	}
 	defer in.Close()
 
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	out, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".*.tmp")
 	if err != nil {
+		return err
+	}
+	tmp := out.Name()
+	if err := out.Chmod(0o755); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
@@ -1717,5 +1736,9 @@ func copyExecutable(src, dst string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

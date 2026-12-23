@@ -113,6 +113,7 @@ func TestParseProxyLineFormats(t *testing.T) {
 }
 
 func TestRelayServerHTTPAuthAndSOCKS5AutoNegotiate(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	// Target HTTPS/HTTP server
 	targetSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "HELLO_VIA_DEDICATED_IP")
@@ -402,6 +403,7 @@ func serveMockHTTPConnectProxy(ln net.Listener, wantUser, wantPass string) {
 }
 
 func TestFakeIPTunSOCKS5FirstNegotiation(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	if isFakeIPAddr(net.ParseIP("198.17.255.255")) || isFakeIPAddr(net.ParseIP("198.20.0.1")) || isFakeIPAddr(net.ParseIP("198.51.100.24")) {
 		t.Fatal("isFakeIPAddr matched non-198.18.0.0/15 address")
 	}

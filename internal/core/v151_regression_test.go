@@ -52,6 +52,7 @@ func TestVersionMatchesManifestAndNotes(t *testing.T) {
 // P0 #1: Updating SetSysEndpointsFunc / SetCustomPortFunc must NOT call ForgetLocalProxy()
 // and wipe learned backoff, route stats, or protocol caches. Explicit ForgetLocalProxy() still clears them.
 func TestV151_SetEndpointFuncsPreserveLearnedState(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	r := NewRelayServer(UpstreamConfig{
 		Protocol: UpstreamProtoAuto,
 		Host:     "gate.isp.example",
@@ -94,6 +95,7 @@ func TestV151_SetEndpointFuncsPreserveLearnedState(t *testing.T) {
 // P1 #3: Sequential 0-byte blackholes must accumulate across CONNECT 200 handshakes in BackendUpstream,
 // and real upstream payload bytes (n > 0) must reset st.zeroBytes in both BackendUpstream and BackendLocalAuto.
 func TestV151_ZeroByteBlackholeBreakerSequentialAndRecovery(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	// Part 1: BackendUpstream RouteDirectOS sequential 0-byte blackholes trip penalty to RouteDirectBypass,
 	// and a subsequent CONNECT 200 does not clear the penalty until real payload bytes arrive.
 	var osDropSilent atomic.Bool
@@ -379,6 +381,7 @@ func startTestSOCKS5Proxy(t *testing.T, hits *atomic.Int32) int {
 
 // P1 #5: Strict manual local port pinning & SourceCustom > SourceSystem > SourceScan priority.
 func TestV151_ManualPortPinningAndSourcePriority(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	InvalidateProxyProtocolCache()
 	t.Cleanup(InvalidateProxyProtocolCache)
 
@@ -497,6 +500,7 @@ func TestV151_ManualPortPinningAndSourcePriority(t *testing.T) {
 // P1 #6: TOCTOU Fail-Closed bypass between IsSoftBlocked() and trackConn() in handleConnect,
 // handlePlainWebSocketUpgrade, and Stop(); also verifies ActiveTunnelCount().
 func TestV151_FailClosedTOCTOUAndActiveTunnelCount(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -718,6 +722,7 @@ func TestV151_FailClosedTOCTOUAndActiveTunnelCount(t *testing.T) {
 // P1 #7: TLS-pinned upstream (SNI or SPKIPin configured) must NEVER silently downgrade
 // to plaintext HTTP/SOCKS5 when the second carrier dial (for SOCKS5S) fails with sDialErr != nil.
 func TestV151_TLSPinnedNeverDowngradesToPlaintext(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -817,6 +822,7 @@ func TestV151_TLSPinnedNeverDowngradesToPlaintext(t *testing.T) {
 // P1 #10: When all cached profiles fail in dialLocalGatewayTarget, registry.Invalidate() is called
 // so a newly available proxy port is discovered immediately without waiting out the 10s registryHitTTL.
 func TestV151_LocalGatewayInvalidatesStaleRegistryOnAllFail(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	InvalidateProxyProtocolCache()
 	t.Cleanup(InvalidateProxyProtocolCache)
 
@@ -931,6 +937,7 @@ func TestV151_LocalGatewayInvalidatesStaleRegistryOnAllFail(t *testing.T) {
 
 // P2 #13: Canceled caller contexts must NOT poison primaryFailures, backup failover, or consecDialFails.
 func TestV151_CanceledContextDoesNotPoisonHealthCounters(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	// 1. BackendUpstream
 	r := NewRelayServer(
 		UpstreamConfig{Protocol: UpstreamProtoHTTP, Host: "203.0.113.10", Port: 10002, DialMode: DialDirect},
@@ -1426,6 +1433,7 @@ func TestV151_UpdaterDarwinArchSafetyAndWindowsSwapRetryRollback(t *testing.T) {
 // trigger failover, update backupSince, mark local proxy backoff, and invalidate stale registry,
 // while explicit context.Canceled still does not poison health counters.
 func TestV151_DeadlineExceededCountsFailuresWhileCanceledDoesNot(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	// 1. BackendUpstream: 3 DeadlineExceeded timeouts trigger primaryFailures -> backup failover.
 	r := NewRelayServer(
 		UpstreamConfig{Protocol: UpstreamProtoHTTP, Host: "203.0.113.10", Port: 10002, DialMode: DialDirect},
@@ -1546,6 +1554,7 @@ func TestV151_DeadlineExceededCountsFailuresWhileCanceledDoesNot(t *testing.T) {
 // P1 #8: handlePlainHTTP returns HTTP 503 (race-free) on mid-dial soft-block, tracks active
 // plain HTTP connections in openTunnels, and severs active streams on CloseAllTunnels().
 func TestV151_HandlePlainHTTPSoftBlock503AndTrackedCloseAllTunnels(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	streamRelease := make(chan struct{})
 	sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -1696,6 +1705,7 @@ func TestV151_HandlePlainHTTPSoftBlock503AndTrackedCloseAllTunnels(t *testing.T)
 // P2 #1: RouteChain zero-byte backoff is NOT cleared by optimistic CONNECT 200;
 // only real upstream payload bytes (noteRoutePayloadRx) reset chainFailCount/chainFailedAt.
 func TestV151_RouteChainZeroByteNotClearedByOptimisticConnect200(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	origPorts := CommonProxyPorts
 	CommonProxyPorts = nil
 	t.Cleanup(func() { CommonProxyPorts = origPorts })
@@ -1790,6 +1800,7 @@ func TestV151_RouteChainZeroByteNotClearedByOptimisticConnect200(t *testing.T) {
 // P2 #4: Telemetry counters reset cleanly on UpdateUpstream (key change), SetBackendMode (mode change),
 // Start(), and zeroByteTunnels clears on ForgetLocalProxy().
 func TestV151_TelemetryResetsOnUpstreamModeStartAndForget(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	u1 := UpstreamConfig{Protocol: UpstreamProtoHTTP, Host: "203.0.113.1", Port: 8080, DialMode: DialDirect}
 	u2 := UpstreamConfig{Protocol: UpstreamProtoHTTP, Host: "203.0.113.2", Port: 8080, DialMode: DialDirect}
 

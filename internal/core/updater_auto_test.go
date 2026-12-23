@@ -330,6 +330,7 @@ func TestStartBundleSwapHelper_ReplacesEarlierHelper(t *testing.T) {
 // A user without a local proxy checks for updates through the dedicated IP, past the relay's
 // Claude-only domain lock, which still turns other apps' requests for the update host away.
 func TestUpdateRoute_DedicatedIPPastClaudeOnlyLock(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	pub, priv, err := GenerateUpdateKeypair()
 	if err != nil {
 		t.Fatal(err)

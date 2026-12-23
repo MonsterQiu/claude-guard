@@ -25,7 +25,7 @@ type duetGuardAdapter interface {
 }
 
 const (
-	duetTraceProbeTimeout   = 5 * time.Second
+	duetTraceProbeTimeout   = 8 * time.Second
 	duetNormalProbeInterval = 30 * time.Second
 	duetThawProbeInterval   = 10 * time.Second
 	duetRetryInterval       = 4 * time.Second // for a stop's first half minute, while there is no answer
@@ -102,12 +102,21 @@ func duetWaitingAlert(route duetRoute) duetAlert {
 	var why string
 	switch {
 	case route.Kind == duetRouteProxy && route.fallsBack():
+		fb := route
+		if !fb.fallsBackChain() && fb.Alt != nil {
+			for alt := fb.Alt; alt != nil; alt = alt.Alt {
+				if alt.fallsBackChain() {
+					fb = *alt
+					break
+				}
+			}
+		}
 		return duetAlert{
 			key:    duetWaiting,
 			title:  "Claude Duet 无代理触发急停",
-			detail: duetFallbackProblem(route),
+			detail: duetFallbackProblem(fb),
 			notice: "Claude Duet 防直连急停已触发",
-			body:   "已暂停 Claude Duet。" + duetFallbackProblem(route) + "。",
+			body:   "已暂停 Claude Duet。" + duetFallbackProblem(fb) + "。",
 		}
 	case route.Kind == duetRouteProxy || route.Kind == duetRouteTUN:
 		why = "经" + route.via() + "还连不上 claude.ai"
@@ -194,6 +203,7 @@ func (c *Controller) freezeClaudeDuet(ctx context.Context, gen uint64, reason st
 	}
 	c.mu.Unlock()
 	if first {
+		c.duetThawGen++
 		core.MarkDuetFrozen(reason)
 	}
 	return true
@@ -299,6 +309,7 @@ func (c *Controller) duetLoop(ctx context.Context, kick <-chan struct{}) {
 	}
 	answers := make(chan answer, 1)
 	asking, again := false, false
+	var inFlightRoute duetRoute
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -311,7 +322,7 @@ func (c *Controller) duetLoop(ctx context.Context, kick <-chan struct{}) {
 			fresh = true
 		case a := <-answers:
 			asking = false
-			if again { // the answer is of before the kick
+			if again { // the answer is of before the kick or a route/hold change
 				again = false
 				c.setDuetDue()
 			} else {
@@ -319,12 +330,15 @@ func (c *Controller) duetLoop(ctx context.Context, kick <-chan struct{}) {
 			}
 		}
 		look, ask := c.lookAtDuet(ctx, c.cfg.Get(), fresh)
+		if asking && (fresh || !reflect.DeepEqual(look.route, inFlightRoute)) {
+			again = true
+		}
 		switch {
 		case !ask:
 		case asking:
-			again = again || fresh
 		default:
 			asking = true
+			inFlightRoute = look.route
 			mainExit := c.currentMainExitForDuet(look.cfg)
 			go func() { answers <- answer{look, c.askDuetExit(ctx, look, mainExit)} }()
 		}
@@ -468,7 +482,7 @@ func (c *Controller) probeDuetTrace(ctx context.Context, route duetRoute, traceU
 // isOwnGateway reports whether route leads to the gateway that the rest of Claude goes through, and
 // nowhere else if the gateway refuses.
 func (c *Controller) isOwnGateway(cfg core.Config, route duetRoute) bool {
-	if route.Kind != duetRouteProxy || route.Next != nil || !route.Proxy.IsLoopback() || !core.IsGuardRelayPort(route.Proxy.Port) {
+	if route.Kind != duetRouteProxy || route.Next != nil || route.Alt != nil || !route.Proxy.IsLoopback() || !core.IsGuardRelayPort(route.Proxy.Port) {
 		return false
 	}
 	port, _ := c.resolveActiveChannelPort(cfg)
@@ -481,6 +495,32 @@ func duetGatewayDetail(route duetRoute) string {
 
 // checkDuet finds out where Duet goes online from by route, and whether that is mainExit, too.
 func (c *Controller) checkDuet(ctx context.Context, cfg core.Config, route duetRoute, mainExit core.ExitInfo) duetCheck {
+	probeCtx, cancel := context.WithTimeout(ctx, duetTraceProbeTimeout)
+	defer cancel()
+
+	primary := route
+	primary.Alt = nil
+	check := c.checkDuetRoute(probeCtx, ctx, cfg, primary, claudeMainSite, mainExit)
+	if route.Alt == nil || check.status == core.DuetStatusRestricted || check.status == core.DuetStatusUnprotected {
+		return check
+	}
+	for alt := route.Alt; alt != nil; alt = alt.Alt {
+		single := *alt
+		single.Alt = nil
+		altCheck := c.checkDuetRoute(probeCtx, ctx, cfg, single, "anthropic.com", mainExit)
+		switch altCheck.status {
+		case core.DuetStatusRestricted, core.DuetStatusUnprotected:
+			return altCheck
+		case core.DuetStatusMismatch:
+			if check.status == core.DuetStatusMatched {
+				check = altCheck
+			}
+		}
+	}
+	return check
+}
+
+func (c *Controller) checkDuetRoute(probeCtx, ctx context.Context, cfg core.Config, route duetRoute, site string, mainExit core.ExitInfo) duetCheck {
 	unverified := func(format string, args ...any) duetCheck {
 		return duetCheck{status: core.DuetStatusUnverified, detail: fmt.Sprintf(format, args...)}
 	}
@@ -497,13 +537,14 @@ func (c *Controller) checkDuet(ctx context.Context, cfg core.Config, route duetR
 		return duetCheck{status: core.DuetStatusMatched, detail: duetGatewayDetail(route)}
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, duetTraceProbeTimeout)
-	defer cancel()
 	// Like macOS, go on to the next proxy if one refuses, but wait for one that says nothing.
 	for way := &route; way != nil && way.Kind != duetRouteDirect && probeCtx.Err() == nil; way = way.Next {
-		trace := c.probeDuetTrace(probeCtx, *way, core.ClaudeTraceURL(claudeMainSite))
+		trace := c.probeDuetTrace(probeCtx, *way, core.ClaudeTraceURL(site))
 		if exit, known := trace.ExitInfo(); known {
 			return compareDuetExit(cfg, *way, exit, mainExit)
+		}
+		if trace.ProxyStatusCode != 0 { // proxy itself rejected CONNECT (e.g. 403/407/502/503)
+			return unverified("未能核验 Claude Duet 经%s的 claude.ai 出口（代理返回 HTTP %d，请检查代理软件对应策略组或节点）", way.via(), trace.ProxyStatusCode)
 		}
 		if trace.StatusCode != 0 { // this way does lead there, but claude.ai does not tell
 			check := unverified("未能核验 Claude Duet 经%s的 claude.ai 出口（claude.ai 返回 HTTP %d）", way.via(), trace.StatusCode)
@@ -516,7 +557,7 @@ func (c *Controller) checkDuet(ctx context.Context, cfg core.Config, route duetR
 			return check
 		}
 	}
-	if route.fallsBack() && ctx.Err() == nil {
+	if route.fallsBackChain() && ctx.Err() == nil {
 		return duetCheck{status: core.DuetStatusUnprotected, detail: duetFallbackProblem(route)}
 	}
 	return unverified("未能核验 Claude Duet 经%s的 claude.ai 出口（连接超时或不可达）", route.via())

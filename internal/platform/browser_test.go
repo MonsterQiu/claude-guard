@@ -20,27 +20,37 @@ import (
 // browserTestAdapter has a browser that is started, handed pages and quit without there being one.
 type browserTestAdapter struct {
 	gatewayTestAdapter
-	browser  Browser
-	pid      int
-	cmdline  string
-	wontQuit bool // for longer than it is waited for
-	starts   [][]string
-	quits    int
-	forced   int
+	browser        Browser
+	pid            int
+	cmdline        string
+	unreadableCmd  bool // simulate RunningBrowser returning (pid, "") when cmdline cannot be read
+	wontQuit       bool // for longer than it is waited for
+	starts         [][]string
+	localeAlignLog []bool
+	quits          int
+	forced         int
 }
 
 func (a *browserTestAdapter) FindBrowser() Browser { return a.browser }
 
 func (a *browserTestAdapter) RunningBrowser(dataDir string) (int, string) {
-	if a.pid == 0 || !strings.Contains(a.cmdline, "--user-data-dir="+dataDir) {
+	if a.pid == 0 {
+		return 0, ""
+	}
+	if a.unreadableCmd {
+		return a.pid, ""
+	}
+	if !strings.Contains(a.cmdline, "--user-data-dir="+dataDir) {
 		return 0, ""
 	}
 	return a.pid, a.cmdline
 }
 
-func (a *browserTestAdapter) StartBrowser(_ Browser, args []string, tz string) error {
+func (a *browserTestAdapter) StartBrowser(_ Browser, args []string, tz string, localeAlign bool) error {
 	a.starts = append(a.starts, append(slices.Clone(args), "TZ="+tz))
+	a.localeAlignLog = append(a.localeAlignLog, localeAlign)
 	if a.pid == 0 {
+		a.unreadableCmd = false
 		a.pid, a.cmdline = 4711, "chrome "+strings.Join(args, " ")
 	}
 	return nil
@@ -84,7 +94,7 @@ func TestOpenBrowser(t *testing.T) {
 			t.Fatalf("OpenBrowser = %q, %v; started %v", name, err, a.starts)
 		}
 		args := a.starts[0]
-		dir := filepath.Join(core.HomeDir(), "browser", "chrome")
+		dir := Browser{ID: "chrome"}.dataDir()
 		for _, want := range []string{
 			"--user-data-dir=" + dir, "--proxy-server=" + core.ProxyURL(c.relay.Port(), core.ProtoHTTP),
 			"--proxy-bypass-list=localhost;127.0.0.1;[::1]", "--webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -93,6 +103,9 @@ func TestOpenBrowser(t *testing.T) {
 			if !slices.Contains(args, want) {
 				t.Errorf("started without %s: %q", want, args)
 			}
+		}
+		if len(a.localeAlignLog) != 1 || !a.localeAlignLog[0] {
+			t.Errorf("expected localeAlign=true passed to StartBrowser, got %v", a.localeAlignLog)
 		}
 		if page := args[len(args)-2]; page != "https://claude.ai" {
 			t.Errorf("opened %s", page)
@@ -113,7 +126,7 @@ func TestOpenBrowser(t *testing.T) {
 
 	t.Run("a browser on the gateway's former port starts anew", func(t *testing.T) {
 		c, a := browserController(t, us)
-		dir := filepath.Join(core.HomeDir(), "browser", "chrome")
+		dir := Browser{ID: "chrome"}.dataDir()
 		a.pid, a.cmdline = 7, "chrome --user-data-dir="+dir+" --proxy-server=http://127.0.0.1:1 https://claude.ai"
 		if _, err := c.OpenBrowser(t.Context(), ""); err != nil {
 			t.Fatal(err)
@@ -123,10 +136,27 @@ func TestOpenBrowser(t *testing.T) {
 		}
 
 		c, a = browserController(t, us)
-		dir = filepath.Join(core.HomeDir(), "browser", "chrome")
+		dir = Browser{ID: "chrome"}.dataDir()
 		a.pid, a.cmdline, a.wontQuit = 7, "chrome --user-data-dir="+dir+" --proxy-server=http://127.0.0.1:1", true
 		if _, err := c.OpenBrowser(t.Context(), ""); err == nil || !strings.Contains(err.Error(), "请先关闭它") || len(a.starts) != 0 {
 			t.Errorf("one that asks before it closes: %v, started %q", err, a.starts)
+		}
+	})
+
+	t.Run("unreadable running browser cmdline fails closed by quitting before relaunch", func(t *testing.T) {
+		c, a := browserController(t, us)
+		a.pid, a.unreadableCmd = 9, true
+		if _, err := c.OpenBrowser(t.Context(), ""); err != nil {
+			t.Fatalf("expected fail-closed restart to succeed, got %v", err)
+		}
+		if a.quits != 1 || len(a.starts) != 1 || !slices.Contains(a.starts[0], "--restore-last-session") {
+			t.Fatalf("expected QuitBrowser + relaunch with --restore-last-session, quits=%d starts=%q", a.quits, a.starts)
+		}
+
+		c, a = browserController(t, us)
+		a.pid, a.unreadableCmd, a.wontQuit = 9, true, true
+		if _, err := c.OpenBrowser(t.Context(), ""); err == nil || !strings.Contains(err.Error(), "无法确认代理状态") || len(a.starts) != 0 {
+			t.Fatalf("expected fail-closed error without launching when unreadable browser refuses to quit: err=%v starts=%q", err, a.starts)
 		}
 	})
 
@@ -431,5 +461,30 @@ func TestUninstallRemovesBrowser(t *testing.T) {
 	}
 	if _, err := os.Stat(core.HomeDir()); !os.IsNotExist(err) {
 		t.Errorf("Furci's directory is still there: %v", err)
+	}
+}
+
+func TestBrowserDataDirCanonicalizesSymlinks(t *testing.T) {
+	realBase := t.TempDir()
+	realHome := filepath.Join(realBase, "real-home")
+	if err := os.MkdirAll(realHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkHome := filepath.Join(t.TempDir(), "link-home")
+	if err := os.Symlink(realHome, linkHome); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	t.Setenv("FURCI_HOME", linkHome)
+	wantRoot, err := filepath.EvalSymlinks(realHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDir := filepath.Join(wantRoot, "browser", "chrome")
+	if got := (Browser{ID: "chrome"}).dataDir(); got != wantDir {
+		t.Fatalf("dataDir() = %q, want canonical %q", got, wantDir)
+	}
+	// Ensure canonicalBrowserPath did not eagerly create browser/chrome before launch.
+	if _, err := os.Stat(wantDir); !os.IsNotExist(err) {
+		t.Fatalf("dataDir() should not create %q before launch: %v", wantDir, err)
 	}
 }

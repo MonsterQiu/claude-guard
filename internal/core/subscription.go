@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -104,7 +105,7 @@ func FetchRemoteSubscription(ctx context.Context, subURL string, localProxyPort 
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return TokenPayload{}, fmt.Errorf("拉取远程订阅失败: %w", err)
+		return TokenPayload{}, fmt.Errorf("拉取远程订阅失败: %w", redactSubscriptionURLError(err, u))
 	}
 	defer resp.Body.Close()
 
@@ -130,4 +131,25 @@ func FetchRemoteSubscription(ctx context.Context, subURL string, localProxyPort 
 		return DecodeActivationToken(env.Token)
 	}
 	return TokenPayload{}, fmt.Errorf("远程订阅内容未包含有效的 cg1:// 激活码")
+}
+
+// redactSubscriptionURLError strips userinfo, query parameters, fragments, and token-bearing paths
+// from url.Error instances returned by http.Client.Do so subscription secrets are never echoed.
+func redactSubscriptionURLError(err error, fallback *url.URL) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		safeURL := ""
+		if parsed, pErr := url.Parse(ue.URL); pErr == nil && parsed.Host != "" {
+			safeURL = parsed.Scheme + "://" + parsed.Host + "/[REDACTED]"
+		} else if fallback != nil && fallback.Host != "" {
+			safeURL = fallback.Scheme + "://" + fallback.Host + "/[REDACTED]"
+		} else {
+			safeURL = "[REDACTED]"
+		}
+		return &url.Error{Op: ue.Op, URL: safeURL, Err: ue.Err}
+	}
+	return err
 }

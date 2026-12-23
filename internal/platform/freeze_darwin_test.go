@@ -150,3 +150,105 @@ func TestRealDarwinFreezeCrashAndRestartAutoUnfreeze(t *testing.T) {
 		t.Fatal("unfrozen child process hung instead of exiting cleanly on SIGTERM")
 	}
 }
+
+func TestDarwinFreezeExcludesNonBundleChildAndCopyExecutableUniqueTmp(t *testing.T) {
+	// 1. P1-5: FreezeClaudeDesktop with isolated profile running MUST intersect MainTreePIDs
+	// with /Claude.app/Contents/ bundle executables so non-bundle MCP servers/child tools
+	// are never sent SIGSTOP (and stranded because ThawClaudeDesktop only scans bundle PIDs).
+	child := exec.Command("/bin/sleep", "30")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	mcpPID := child.Process.Pid
+	defer func() {
+		_ = syscall.Kill(mcpPID, syscall.SIGCONT)
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	}()
+	waitDarwinProcStopped(t, mcpPID, false)
+
+	d := &darwinAdapter{
+		psOutputFn: func() (string, error) {
+			return strings.Join([]string{
+				"999001 1 /Applications/Claude.app/Contents/MacOS/Claude --proxy-server=http://127.0.0.1:17890",
+				itoa(mcpPID) + " 999001 /usr/local/bin/node /Users/demo/mcp-server/index.js",
+				"999002 1 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/demo/.furci/profiles/work --proxy-server=http://127.0.0.1:17891",
+			}, "\n"), nil
+		},
+	}
+	_ = d.FreezeClaudeDesktop()
+	waitDarwinProcStopped(t, mcpPID, false)
+
+	// 2. P0-3: scanUnprotected with ppid exempts ELECTRON_RUN_AS_NODE child of protected Claude.
+	dChild := &darwinAdapter{
+		psOutputFn: func() (string, error) {
+			return strings.Join([]string{
+				"5001 1 /Applications/Claude.app/Contents/MacOS/Claude --proxy-server=http://127.0.0.1:17890",
+				"5002 5001 /Applications/Claude.app/Contents/MacOS/Claude /tmp/worker.js",
+			}, "\n"), nil
+		},
+	}
+	unprot, scanned := dChild.scanUnprotected()
+	if !scanned || unprot {
+		t.Fatalf("scanUnprotected must exempt protected child PID: unprot=%v scanned=%v", unprot, scanned)
+	}
+
+	// 3. P1-9: LaunchIsolatedClaudeDesktopSafe terminates a running profile on a different proxy port
+	// before relaunching on the new port.
+	var killed []int
+	var openCalls [][]string
+	terminated := false
+	profileDir := filepath.Join(t.TempDir(), "profile-work")
+	dProf := &darwinAdapter{
+		psOutputFn: func() (string, error) {
+			if !terminated {
+				return strings.Join([]string{
+					"7001 1 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=" + profileDir + " --proxy-server=http://127.0.0.1:7890",
+					"7002 7001 /Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper --type=renderer",
+					"8001 1 /Applications/Claude.app/Contents/MacOS/Claude --proxy-server=http://127.0.0.1:17890",
+				}, "\n"), nil
+			}
+			return "8001 1 /Applications/Claude.app/Contents/MacOS/Claude --proxy-server=http://127.0.0.1:17890", nil
+		},
+		killPIDsFn: func(pids []int) {
+			killed = append(killed, pids...)
+			terminated = true
+		},
+		openCmdFn: func(args []string) ([]byte, error) {
+			openCalls = append(openCalls, append([]string(nil), args...))
+			return nil, nil
+		},
+	}
+	if err := dProf.LaunchIsolatedClaudeDesktopSafe("/Applications/Claude.app", profileDir, 17891, "http://127.0.0.1:17891", "America/Los_Angeles", true); err != nil {
+		t.Fatalf("LaunchIsolatedClaudeDesktopSafe failed: %v", err)
+	}
+	if len(killed) != 2 || killed[0] != 7001 || killed[1] != 7002 {
+		t.Fatalf("expected stale-port profile tree [7001 7002] terminated (leaving main 8001 untouched), got %v", killed)
+	}
+	if len(openCalls) != 1 {
+		t.Fatalf("expected 1 open call after terminating stale-port profile, got %d", len(openCalls))
+	}
+
+	// 4. P1-9: copyExecutable uses unique temp files and replaces dst atomically even if dst+".tmp" exists.
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "src-bin")
+	dst := filepath.Join(tmpDir, "furci-core")
+	fixedTmp := dst + ".tmp"
+	if err := os.WriteFile(src, []byte("new-binary-bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fixedTmp, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyExecutable(src, dst); err != nil {
+		t.Fatalf("copyExecutable failed: %v", err)
+	}
+	gotDst, err := os.ReadFile(dst)
+	if err != nil || string(gotDst) != "new-binary-bytes" {
+		t.Fatalf("copyExecutable dst mismatch: %q err=%v", string(gotDst), err)
+	}
+	gotFixed, err := os.ReadFile(fixedTmp)
+	if err != nil || string(gotFixed) != "untouched" {
+		t.Fatalf("copyExecutable must not collide with fixed dst+.tmp: %q err=%v", string(gotFixed), err)
+	}
+}

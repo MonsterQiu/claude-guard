@@ -141,9 +141,56 @@ func ParseProxyLine(raw string) (UpstreamConfig, error) {
 		}
 	}
 
-	// Case 1: user:pass@host:port (only if the segment after the last '@' is a valid host:port,
-	// so raw '@' characters inside host:port:user:p@ss passwords fall through cleanly to Case 3;
-	// strip trailing '/' ONLY from hostPort so passwords containing '/' are preserved intact).
+	// Case 1: Bracketed IPv6 [addr]:port or [addr]:port:user:pass (checked before '@' userinfo
+	// so email usernames or '@' inside passwords like [2001:db8::1]:1080:alice@corp.com:12345
+	// are not misinterpreted as user:pass@corp.com:12345).
+	if strings.HasPrefix(rest, "[") {
+		endBracket := strings.IndexByte(rest, ']')
+		if endBracket <= 1 || endBracket+2 > len(rest) || rest[endBracket+1] != ':' {
+			return UpstreamConfig{}, fmt.Errorf("IPv6 代理地址格式无效")
+		}
+		host := rest[1:endBracket]
+		after := rest[endBracket+2:]
+		parts := strings.SplitN(after, ":", 3)
+		portStr := parts[0]
+		if len(parts) == 1 {
+			portStr = stripTrailingSlashPath(portStr)
+		}
+		port, err := parsePort(portStr)
+		if err != nil {
+			return UpstreamConfig{}, err
+		}
+		cfg := UpstreamConfig{Protocol: proto, Host: host, Port: port, DialMode: DialAuto}
+		if len(parts) >= 2 {
+			cfg.Username = parts[1]
+		}
+		if len(parts) == 3 {
+			cfg.Password = parts[2]
+		}
+		return cfg, nil
+	}
+
+	// Case 2: Leading host:port:user:pass (checked before LastIndexByte('@') when leading host
+	// contains no '@' and port is a valid 1..65535 integer, so email usernames or passwords
+	// containing '@host:port' are never hijacked by Case 3).
+	if parts := strings.SplitN(rest, ":", 4); len(parts) == 4 {
+		leadHost := strings.TrimSpace(parts[0])
+		if leadHost != "" && !strings.Contains(leadHost, "@") && !strings.Contains(parts[1], "@") {
+			if port, err := parsePort(parts[1]); err == nil {
+				return UpstreamConfig{
+					Protocol: proto,
+					Host:     leadHost,
+					Port:     port,
+					Username: parts[2],
+					Password: parts[3],
+					DialMode: DialAuto,
+				}, nil
+			}
+		}
+	}
+
+	// Case 3: user:pass@host:port (strip trailing '/' ONLY from hostPort so passwords
+	// containing '@' or '/' are preserved intact).
 	if atIdx := strings.LastIndexByte(rest, '@'); atIdx > 0 {
 		userInfo := rest[:atIdx]
 		hostPort := stripTrailingSlashPath(rest[atIdx+1:])
@@ -176,34 +223,7 @@ func ParseProxyLine(raw string) (UpstreamConfig, error) {
 		}
 	}
 
-	// Case 2: Bracketed IPv6 [addr]:port or [addr]:port:user:pass
-	if strings.HasPrefix(rest, "[") {
-		endBracket := strings.IndexByte(rest, ']')
-		if endBracket <= 1 || endBracket+2 > len(rest) || rest[endBracket+1] != ':' {
-			return UpstreamConfig{}, fmt.Errorf("IPv6 代理地址格式无效")
-		}
-		host := rest[1:endBracket]
-		after := rest[endBracket+2:]
-		parts := strings.SplitN(after, ":", 3)
-		portStr := parts[0]
-		if len(parts) == 1 {
-			portStr = stripTrailingSlashPath(portStr)
-		}
-		port, err := parsePort(portStr)
-		if err != nil {
-			return UpstreamConfig{}, err
-		}
-		cfg := UpstreamConfig{Protocol: proto, Host: host, Port: port, DialMode: DialAuto}
-		if len(parts) >= 2 {
-			cfg.Username = parts[1]
-		}
-		if len(parts) == 3 {
-			cfg.Password = parts[2]
-		}
-		return cfg, nil
-	}
-
-	// Case 3: host:port or host:port:user:pass
+	// Case 4: host:port or reversed user:pass:host:port
 	parts := strings.SplitN(rest, ":", 4)
 	switch len(parts) {
 	case 2:

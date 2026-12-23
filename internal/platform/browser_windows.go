@@ -49,12 +49,20 @@ func proxyByPolicy(k knownBrowser) bool {
 // how a browser that is started finds the one to hand its page to.
 func (w *windowsAdapter) RunningBrowser(dataDir string) (int, string) {
 	class, _ := windows.UTF16PtrFromString("Chrome_MessageWindow")
-	name, err := windows.UTF16PtrFromString(dataDir)
-	if err != nil {
-		return 0, ""
-	}
 	const messageOnly = ^uintptr(2) // HWND_MESSAGE, which is -3
-	hwnd, _, _ := procFindWindowEx.Call(messageOnly, 0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(name)))
+	findWindow := func(title string) uintptr {
+		name, err := windows.UTF16PtrFromString(title)
+		if err != nil {
+			return 0
+		}
+		hwnd, _, _ := procFindWindowEx.Call(messageOnly, 0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(name)))
+		return hwnd
+	}
+	canonical := canonicalBrowserPath(dataDir)
+	hwnd := findWindow(canonical)
+	if hwnd == 0 && canonical != dataDir {
+		hwnd = findWindow(dataDir)
+	}
 	if hwnd == 0 {
 		return 0, ""
 	}
@@ -68,8 +76,19 @@ func (w *windowsAdapter) RunningBrowser(dataDir string) (int, string) {
 }
 
 // StartBrowser leaves the time zone as it is: on Windows Chromium goes by the computer's alone.
-func (w *windowsAdapter) StartBrowser(b Browser, args []string, _ string) error {
+func (w *windowsAdapter) StartBrowser(b Browser, args []string, _ string, localeAlign bool) error {
 	cmd := exec.Command(b.Path, args...)
+	if localeAlign {
+		env := make([]string, 0, len(os.Environ())+2)
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			if strings.EqualFold(k, "LANG") || strings.EqualFold(k, "LC_TIME") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd.Env = append(env, "LANG=en_US.UTF-8", "LC_TIME=en_US.UTF-8")
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}

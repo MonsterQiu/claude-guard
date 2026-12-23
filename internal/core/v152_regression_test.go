@@ -201,6 +201,7 @@ const claudeSite = "claude.ai:443"
 // Review 1: a tunnel opened before the user switches to another route must not outlive the switch,
 // or Claude is seen at two exits at once.
 func TestV152_SwitchingRouteCutsOldTunnels(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	type fixture struct {
 		clash, other       *exitProxy
 		node, node2, node3 *exitProxy
@@ -330,6 +331,7 @@ func TestV152_SwitchingRouteCutsOldTunnels(t *testing.T) {
 // Review 1: a dial under way during the switch ends up on the old route. It must be refused, not
 // become the one tunnel the cut missed.
 func TestV152_DialUnderWayDuringSwitchIsRefused(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	oldNode, newNode := startExitProxy(t, "old-node"), startExitProxy(t, "new-node")
 	r := NewRelayServer(oldNode.node(), nil)
 	dialing, release := make(chan struct{}), make(chan struct{})
@@ -378,6 +380,7 @@ func TestV152_DialUnderWayDuringSwitchIsRefused(t *testing.T) {
 
 // The relay's own cut must not look like a route that answers nothing.
 func TestV152_CutTunnelsDoNotBlameTheRoute(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	clash := startExitProxy(t, "clash")
 	clash.set("claude.ai", proxyOpens)
 	gw, port := localGateway(t, clash)
@@ -420,6 +423,7 @@ func dialBudget(answer int) time.Duration {
 // Review 2: with two proxy clients open, a site that cannot be reached must not move Claude from
 // one to the other, which is another exit and maybe another country.
 func TestV152_OtherSitesNeverMoveClaudeToAnotherProxy(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	for _, tc := range []struct {
 		name   string
 		answer int
@@ -464,6 +468,7 @@ func TestV152_OtherSitesNeverMoveClaudeToAnotherProxy(t *testing.T) {
 
 // Review 2: Claude does move on when the proxy itself fails it.
 func TestV152_ClaudeMovesOnFromAProxyThatFailsIt(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	for name, answer := range map[string]int{"refused": http.StatusBadGateway, "hung up on": proxyHangup} {
 		t.Run(name+" three times in a row", func(t *testing.T) {
 			us, hk := startExitProxy(t, "us"), startExitProxy(t, "hk")
@@ -518,6 +523,7 @@ func TestV152_ClaudeMovesOnFromAProxyThatFailsIt(t *testing.T) {
 // Review 2: a site that cannot be reached must not switch Claude to the backup node, and only
 // Claude getting through switches it back.
 func TestV152_OtherSitesNeverSwitchNode(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	for _, tc := range []struct {
 		name      string
 		answer    int
@@ -592,6 +598,7 @@ func TestV152_OtherSitesNeverSwitchNode(t *testing.T) {
 // Review 2: a node reached through the local proxy that says it cannot reach a site is up, and so
 // is the way to it. The relay must neither go around the local proxy nor give it a rest.
 func TestV152_NodesAnswerIsFinalOnEveryRoute(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	origPorts := CommonProxyPorts
 	CommonProxyPorts = nil
 	InvalidateProxyProtocolCache()

@@ -175,6 +175,7 @@ func (f *routeFixture) chainFailedAt() time.Time {
 // The local proxy takes the tunnel and drops it: DialAuto reaches the node
 // directly, and later connections go direct first.
 func TestRelayAutoDialsDirectWhenLocalProxyDropsTunnel(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	f := newRouteFixture(t, "drop", DialAuto)
 
 	f.get(t)
@@ -202,6 +203,7 @@ func TestRelayAutoDialsDirectWhenLocalProxyDropsTunnel(t *testing.T) {
 // The local proxy takes the tunnel and never answers: DialAuto waits for the
 // bound on that route, then reaches the node directly.
 func TestRelayAutoDialsDirectWhenLocalProxyTunnelHangs(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	f := newRouteFixture(t, "hang", DialAuto)
 
 	start := time.Now()
@@ -218,6 +220,7 @@ func TestRelayAutoDialsDirectWhenLocalProxyTunnelHangs(t *testing.T) {
 // 2.5–3.5 s requests do against the 5 s bound) gets its error at once, and
 // the relay still learns that the route is broken.
 func TestRelayAutoLearnsBrokenProxyRouteAfterCallerGivesUp(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	f := newRouteFixture(t, "hang", DialAuto)
 	f.relay.chainAttemptTimeout = 1500 * time.Millisecond
 
@@ -256,6 +259,7 @@ func TestRelayAutoLearnsBrokenProxyRouteAfterCallerGivesUp(t *testing.T) {
 
 // A local proxy that reaches the node keeps carrying it; direct is never dialed.
 func TestRelayAutoKeepsWorkingProxyRoute(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	f := newRouteFixture(t, "forward", DialAuto)
 	f.get(t)
 	f.get(t)
@@ -271,6 +275,7 @@ func TestRelayAutoKeepsWorkingProxyRoute(t *testing.T) {
 // route, and tries it first again once it works. It also tries it first again
 // once the retry interval is up.
 func TestRelayAutoReturnsToProxyRoute(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	f := newRouteFixture(t, "drop", DialAuto)
 	f.get(t) // learns the proxy route is broken
 
@@ -303,6 +308,7 @@ func TestRelayAutoReturnsToProxyRoute(t *testing.T) {
 
 // 借道梯子 (DialChain) stays on the local proxy even when it cannot reach the node.
 func TestRelayChainModeNeverDialsDirect(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	f := newRouteFixture(t, "drop", DialChain)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -319,6 +325,7 @@ func TestRelayChainModeNeverDialsDirect(t *testing.T) {
 // the text came from a reset: "read tcp 127.0.0.1:54072->…" (about 1 dial in 90
 // against a SOCKS5-only node). A real 407 still stops it.
 func TestRelayAutoNegotiateMatchesAuthRejectionByIdentity(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "NODE_OK")
 	}))
@@ -401,6 +408,7 @@ func TestRelayAutoNegotiateMatchesAuthRejectionByIdentity(t *testing.T) {
 // Neither route reaches the node: the error names both, and LastChainPort
 // still shows a local proxy was in play.
 func TestRelayAutoReportsBothRoutesWhenNeitherReachesNode(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	f := newRouteFixture(t, "drop", DialAuto)
 	f.directDown.Store(true)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -427,6 +435,7 @@ func TestRelayAutoReportsBothRoutesWhenNeitherReachesNode(t *testing.T) {
 //     HTTP was cached), dialNodeVia transparently clears the stale route cache and falls back to
 //     the alternate protocol on the same request.
 func TestRelayPerRouteProtocolCacheAndSelfHealingUnderTUN(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	origPorts := CommonProxyPorts
 	CommonProxyPorts = nil
 	t.Cleanup(func() { CommonProxyPorts = origPorts })

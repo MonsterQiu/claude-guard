@@ -439,19 +439,19 @@ func probeTimeoutsForRelay(useRelayTimeouts bool) probeBudget {
 		return probeBudget{
 			tlsHandshake:   6500 * time.Millisecond,
 			responseHeader: 7000 * time.Millisecond,
-			ipinfo:         5000 * time.Millisecond,
-			ipwho:          5000 * time.Millisecond,
+			ipinfo:         7500 * time.Millisecond,
+			ipwho:          7500 * time.Millisecond,
 			ipwhoReserve:   3500 * time.Millisecond,
-			trace:          6000 * time.Millisecond,
+			trace:          7500 * time.Millisecond,
 		}
 	}
 	return probeBudget{
 		tlsHandshake:   4000 * time.Millisecond,
 		responseHeader: 4500 * time.Millisecond,
-		ipinfo:         3500 * time.Millisecond,
-		ipwho:          4000 * time.Millisecond,
+		ipinfo:         5000 * time.Millisecond,
+		ipwho:          5000 * time.Millisecond,
 		ipwhoReserve:   2200 * time.Millisecond,
-		trace:          3500 * time.Millisecond,
+		trace:          5000 * time.Millisecond,
 	}
 }
 
@@ -494,6 +494,9 @@ func probeExitWithBudget(ctx context.Context, port int, proto ProxyProtocol, det
 			}
 			return nil
 		},
+	}
+	if useRelayTimeouts || IsGuardRelayPort(port) {
+		transport.ProxyConnectHeader = http.Header{probeHeader: {probeToken}}
 	}
 	client := &http.Client{
 		Transport: transport,
@@ -700,8 +703,11 @@ func executeProbeStep(
 	default:
 		stepTimeout = budget.trace
 	}
+	if minBudget := budget.responseHeader + 500*time.Millisecond; stepTimeout < minBudget {
+		stepTimeout = minBudget
+	}
 	if stepTimeout <= 0 {
-		stepTimeout = 3500 * time.Millisecond
+		stepTimeout = 5000 * time.Millisecond
 	}
 
 	stepCtx, cancel := context.WithTimeout(ctx, stepTimeout)
@@ -825,16 +831,17 @@ func executeProbeStep(
 // DomainTraceResult captures the detailed outcome of probing a target domain's
 // Cloudflare /cdn-cgi/trace endpoint through a local proxy or Furci relay.
 type DomainTraceResult struct {
-	RawIP         string `json:"rawIp,omitempty"`
-	Country       string `json:"country,omitempty"`
-	Colo          string `json:"colo,omitempty"` // the Cloudflare data center reached
-	Reachable     bool   `json:"reachable"`
-	StatusCode    int    `json:"statusCode,omitempty"`
-	BlockedByEdge bool   `json:"blockedByEdge,omitempty"`
+	RawIP           string `json:"rawIp,omitempty"`
+	Country         string `json:"country,omitempty"`
+	Colo            string `json:"colo,omitempty"` // the Cloudflare data center reached
+	Reachable       bool   `json:"reachable"`
+	StatusCode      int    `json:"statusCode,omitempty"`
+	ProxyStatusCode int    `json:"proxyStatusCode,omitempty"`
+	BlockedByEdge   bool   `json:"blockedByEdge,omitempty"`
 }
 
 // ProbeDomainExitTraceDetailed queries traceURL via 127.0.0.1:port and distinguishes
-// reachable traces, Cloudflare edge challenge/403 blocks, and network failures.
+// reachable traces, Cloudflare edge challenge/403 blocks, proxy CONNECT errors, and network failures.
 func ProbeDomainExitTraceDetailed(ctx context.Context, port int, proto ProxyProtocol, traceURL string) DomainTraceResult {
 	if ctx == nil {
 		ctx = context.Background()
@@ -852,17 +859,30 @@ func ProbeDomainExitTraceDetailed(ctx context.Context, port int, proto ProxyProt
 		hdrTimeout = b.responseHeader
 		clientTimeout = b.responseHeader + time.Second
 	}
+	var proxyStatus atomic.Int32
 	tr := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DisableKeepAlives:     true,
 		TLSHandshakeTimeout:   tlsTimeout,
 		ResponseHeaderTimeout: hdrTimeout,
+		OnProxyConnectResponse: func(_ context.Context, _ *url.URL, _ *http.Request, resp *http.Response) error {
+			if resp != nil && resp.StatusCode != http.StatusOK {
+				proxyStatus.Store(int32(resp.StatusCode))
+			}
+			return nil
+		},
 	}
 	defer tr.CloseIdleConnections()
 	if IsGuardRelayPort(port) {
-		tr.ProxyConnectHeader = http.Header{probeHeader: {"1"}}
+		tr.ProxyConnectHeader = http.Header{probeHeader: {probeToken}}
 	}
-	return fetchDomainTrace(ctx, &http.Client{Transport: tr, Timeout: clientTimeout}, traceURL)
+	res := fetchDomainTrace(ctx, &http.Client{Transport: tr, Timeout: clientTimeout}, traceURL)
+	if !res.Reachable && res.StatusCode == 0 {
+		if code := int(proxyStatus.Load()); code != 0 {
+			res.ProxyStatusCode = code
+		}
+	}
+	return res
 }
 
 // ProbeDomainExitTraceViaEndpoint queries traceURL through an explicit HTTP or SOCKS5
@@ -874,13 +894,7 @@ func ProbeDomainExitTraceViaEndpoint(ctx context.Context, ep LocalProxyEndpoint,
 	if ep.Port <= 0 || ep.Port > 65535 || strings.TrimSpace(traceURL) == "" {
 		return DomainTraceResult{}
 	}
-	host := strings.TrimSpace(ep.Host)
-	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		host = host[1 : len(host)-1]
-	}
-	if host == "" {
-		host = "127.0.0.1"
-	}
+	host := normalizeProxyHost(ep.Host)
 	scheme := "http"
 	if ep.Proto == ProtoSOCKS5 || strings.EqualFold(string(ep.Proto), "socks5h") {
 		scheme = "socks5h"
@@ -889,14 +903,27 @@ func ProbeDomainExitTraceViaEndpoint(ctx context.Context, ep LocalProxyEndpoint,
 	if err != nil {
 		return DomainTraceResult{}
 	}
+	var proxyStatus atomic.Int32
 	tr := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DisableKeepAlives:     true,
-		TLSHandshakeTimeout:   4 * time.Second,
-		ResponseHeaderTimeout: 4500 * time.Millisecond,
+		TLSHandshakeTimeout:   6 * time.Second,
+		ResponseHeaderTimeout: 6500 * time.Millisecond,
+		OnProxyConnectResponse: func(_ context.Context, _ *url.URL, _ *http.Request, resp *http.Response) error {
+			if resp != nil && resp.StatusCode != http.StatusOK {
+				proxyStatus.Store(int32(resp.StatusCode))
+			}
+			return nil
+		},
 	}
 	defer tr.CloseIdleConnections()
-	return fetchDomainTrace(ctx, &http.Client{Transport: tr, Timeout: 5 * time.Second}, traceURL)
+	res := fetchDomainTrace(ctx, &http.Client{Transport: tr, Timeout: 7500 * time.Millisecond}, traceURL)
+	if !res.Reachable && res.StatusCode == 0 {
+		if code := int(proxyStatus.Load()); code != 0 {
+			res.ProxyStatusCode = code
+		}
+	}
+	return res
 }
 
 // ProbeDomainExitTraceWithoutProxy queries traceURL as programs do that use no proxy. That is only for
@@ -909,6 +936,16 @@ func ProbeDomainExitTraceWithoutProxy(ctx context.Context, traceURL string) Doma
 	}
 	defer tr.CloseIdleConnections()
 	return fetchDomainTrace(ctx, &http.Client{Transport: tr, Timeout: 5 * time.Second}, traceURL)
+}
+
+func isCloudflareEdgeResponse(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.Header.Get("Cf-Ray") != "" || resp.Header.Get("Cf-Mitigated") != "" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(resp.Header.Get("Server")), "cloudflare")
 }
 
 func fetchDomainTrace(ctx context.Context, client *http.Client, traceURL string) DomainTraceResult {
@@ -925,11 +962,23 @@ func fetchDomainTrace(ctx context.Context, client *http.Client, traceURL string)
 	_ = resp.Body.Close()
 
 	res := DomainTraceResult{StatusCode: resp.StatusCode}
+	if resp.Header.Get("Cf-Mitigated") != "" {
+		res.BlockedByEdge = true
+		return res
+	}
 	if resp.StatusCode == http.StatusForbidden ||
 		resp.StatusCode == http.StatusServiceUnavailable ||
-		resp.StatusCode == http.StatusTooManyRequests ||
-		resp.Header.Get("Cf-Mitigated") != "" {
-		res.BlockedByEdge = true
+		resp.StatusCode == http.StatusTooManyRequests {
+		// On HTTPS responses (resp.TLS != nil) the TLS session reached the remote origin,
+		// so 403/503/429 is an edge block. On plain HTTP responses, require Cloudflare headers
+		// (or direct non-proxied origin) so local proxy error pages aren't misclassified as Cloudflare blocks.
+		isProxied := false
+		if tr, ok := client.Transport.(*http.Transport); ok && tr.Proxy != nil {
+			isProxied = true
+		}
+		if resp.TLS != nil || isCloudflareEdgeResponse(resp) || (!isProxied && resp.Header.Get("X-Furci-Relay") == "") {
+			res.BlockedByEdge = true
+		}
 		return res
 	}
 	if resp.StatusCode != http.StatusOK {

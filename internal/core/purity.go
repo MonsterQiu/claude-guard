@@ -753,17 +753,30 @@ func ProbeIPPurity(ctx context.Context, port int, proto ProxyProtocol, baseExit 
 		return ComputePurityScore(baseExit, "", 0)
 	}
 
+	tlsTimeout := 4500 * time.Millisecond
+	hdrTimeout := 5000 * time.Millisecond
+	reqTimeout := 6 * time.Second
+	if IsGuardRelayPort(port) {
+		b := probeTimeouts(port)
+		tlsTimeout = b.tlsHandshake
+		hdrTimeout = b.responseHeader
+		reqTimeout = b.responseHeader + 1500*time.Millisecond
+	}
+
 	transport := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DisableKeepAlives:     true,
-		TLSHandshakeTimeout:   4500 * time.Millisecond,
-		ResponseHeaderTimeout: 5000 * time.Millisecond,
+		TLSHandshakeTimeout:   tlsTimeout,
+		ResponseHeaderTimeout: hdrTimeout,
+	}
+	if IsGuardRelayPort(port) {
+		transport.ProxyConnectHeader = http.Header{probeHeader: {probeToken}}
 	}
 	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   6 * time.Second,
+		Timeout:   reqTimeout,
 	}
 
 	type ipwhoPayload struct {
@@ -794,14 +807,14 @@ func ProbeIPPurity(ctx context.Context, port int, proto ProxyProtocol, baseExit 
 		rtt2Meas bool
 	)
 
-	whoCtx, cancelWho := context.WithTimeout(ctx, 6*time.Second)
+	whoCtx, cancelWho := context.WithTimeout(ctx, reqTimeout)
 	defer cancelWho()
 
 	if !riskFromCache && rawIP != "" {
 		coreWg.Add(1)
 		go func() {
 			defer coreWg.Done()
-			riskCtx, cancelRisk := context.WithTimeout(ctx, 6*time.Second)
+			riskCtx, cancelRisk := context.WithTimeout(ctx, reqTimeout)
 			defer cancelRisk()
 			req, reqErr := http.NewRequestWithContext(riskCtx, http.MethodGet, buildIPRiskEndpointURL(rawIP), nil)
 			if reqErr != nil {
@@ -829,7 +842,7 @@ func ProbeIPPurity(ctx context.Context, port int, proto ProxyProtocol, baseExit 
 	coreWg.Add(1)
 	go func() {
 		defer coreWg.Done()
-		traceCtx, cancelTrace := context.WithTimeout(ctx, 6*time.Second)
+		traceCtx, cancelTrace := context.WithTimeout(ctx, reqTimeout)
 		defer cancelTrace()
 		req, reqErr := http.NewRequestWithContext(traceCtx, http.MethodGet, purityTraceURL, nil)
 		if reqErr != nil {

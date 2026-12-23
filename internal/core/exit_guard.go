@@ -21,7 +21,8 @@ var (
 )
 
 // probeHeader marks a CONNECT of Furci's own checks, which have to get through to see where they
-// come out.
+// come out. Its value must match the process-scoped random probeToken so unrelated local processes
+// cannot spoof it to bypass ExitJudge.
 const probeHeader = "X-Furci-Probe"
 
 // claudeTraceHosts has, for each domain Claude signs in and works on, a host that answers
@@ -29,6 +30,8 @@ const probeHeader = "X-Furci-Probe"
 var claudeTraceHosts = map[string]string{
 	"claude.ai":     "claude.ai",
 	"claude.com":    "claude.com",
+	"claude.app":    "claude.ai",
+	"clau.de":       "claude.ai",
 	"anthropic.com": "www.anthropic.com",
 }
 

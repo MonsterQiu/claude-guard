@@ -72,7 +72,7 @@ func SyncIDEWrapperSettings(enable bool, wrapperPath string) []string {
 				active = append(active, t.Name)
 			}
 		} else {
-			_ = removeIDEWrapperKey(settingsFile)
+			_ = removeIDEWrapperKey(settingsFile, wrapperPath)
 		}
 	}
 	return active
@@ -177,6 +177,29 @@ func isFurciIDEWrapperMatch(configured, want string) bool {
 		return true
 	}
 	return isLegacyWindowsIDEWrapper(configured, want)
+}
+
+func isFurciOwnedIDEWrapper(configured, wrapperPath string) bool {
+	norm := strings.ToLower(normalizeIDEWrapperPath(configured))
+	if norm == "" {
+		return false
+	}
+	if wrapperPath != "" && isFurciIDEWrapperMatch(configured, wrapperPath) {
+		return true
+	}
+	for _, suffix := range []string{
+		"/.furci/bin/claude-ide-wrapper",
+		"/.furci/bin/claude-ide-wrapper.exe",
+		"/.furci/bin/claude-ide-wrapper.cmd",
+		"/.claude-guard/bin/claude-ide-wrapper",
+		"/.claude-guard/bin/claude-ide-wrapper.exe",
+		"/.claude-guard/bin/claude-ide-wrapper.cmd",
+	} {
+		if strings.HasSuffix(norm, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func readIDEWrapperSetting(data []byte) (string, bool) {
@@ -428,13 +451,17 @@ func upsertIDEWrapperKey(settingsFile, wrapperPath string) error {
 	return os.WriteFile(settingsFile, []byte(updated), 0o644)
 }
 
-func removeIDEWrapperKey(settingsFile string) error {
+func removeIDEWrapperKey(settingsFile, wrapperPath string) error {
 	data, err := os.ReadFile(settingsFile)
 	if err != nil {
 		return nil
 	}
 	clean, _ := stripUTF8BOM(data)
 	if !strings.Contains(string(clean), ideWrapperSettingKey) {
+		return nil
+	}
+	cur, ok := readIDEWrapperSetting(clean)
+	if !ok || !isFurciOwnedIDEWrapper(cur, wrapperPath) {
 		return nil
 	}
 	eol := detectLineEnding(string(clean))
@@ -465,17 +492,26 @@ func removeIDEWrapperKey(settingsFile string) error {
 	}
 	startsLine := cutStart == 0 || raw[cutStart-1] == '\n'
 
+	afterTrivia := skipJSONCTrivia(raw, entryEnd)
+	hasTrailingComma := afterTrivia < len(raw) && raw[afterTrivia] == ','
+	interstitial := ""
+	if hasTrailingComma {
+		interstitial = raw[entryEnd:afterTrivia]
+	}
+	if hasTrailingComma && strings.TrimSpace(interstitial) != "" {
+		// Preserve comments placed between the value and its trailing comma while
+		// removing both the key/value entry and the comma so no dangling comma remains.
+		preserved := strings.TrimRight(strings.TrimLeft(interstitial, " \t"), " \t")
+		cleaned := raw[:entryStart] + preserved + raw[afterTrivia+1:]
+		return os.WriteFile(settingsFile, []byte(cleaned), 0o644)
+	}
+
 	cutEnd := entryEnd
+	if hasTrailingComma {
+		cutEnd = afterTrivia + 1
+	}
 	for cutEnd < len(raw) && (raw[cutEnd] == ' ' || raw[cutEnd] == '\t') {
 		cutEnd++
-	}
-	hadComma := false
-	if cutEnd < len(raw) && raw[cutEnd] == ',' {
-		hadComma = true
-		cutEnd++
-		for cutEnd < len(raw) && (raw[cutEnd] == ' ' || raw[cutEnd] == '\t') {
-			cutEnd++
-		}
 	}
 
 	if startsLine {
@@ -483,10 +519,13 @@ func removeIDEWrapperKey(settingsFile string) error {
 			cutEnd += 2
 		} else if cutEnd < len(raw) && raw[cutEnd] == '\n' {
 			cutEnd++
+		} else {
+			// Keep leading indentation when content (such as an inline comment) remains on this line.
+			cutStart = entryStart
 		}
 	} else {
 		cutStart = entryStart
-		if !hadComma {
+		if !hasTrailingComma {
 			prev := cutStart
 			for prev > 0 && (raw[prev-1] == ' ' || raw[prev-1] == '\t') {
 				prev--

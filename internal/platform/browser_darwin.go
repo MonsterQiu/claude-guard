@@ -71,20 +71,30 @@ func commandLine(pid int) (path, args string) {
 	return string(exe), string(bytes.Join(list[:min(argc, len(list))], []byte(" ")))
 }
 
-func (d *darwinAdapter) StartBrowser(b Browser, args []string, effectiveTZ string) error {
+func (d *darwinAdapter) StartBrowser(b Browser, args []string, effectiveTZ string, localeAlign bool) error {
 	open := []string{"-n", "-a", b.Path}
 	if effectiveTZ != "" {
 		open = append(open, "--env", "TZ="+effectiveTZ)
 	}
+	if localeAlign {
+		open = append(open, "--env", "LANG=en_US.UTF-8", "--env", "LC_TIME=en_US.UTF-8")
+	}
 	open = append(append(open, "--args"), args...)
+	openFn := d.openCmdFn
 	ended := make(chan error, 1)
-	go func() {
-		out, err := d.runOpen(open)
+	go func(fn func([]string) ([]byte, error)) {
+		var out []byte
+		var err error
+		if fn != nil {
+			out, err = fn(open)
+		} else {
+			out, err = exec.Command("/usr/bin/open", open...).CombinedOutput()
+		}
 		if msg := strings.TrimSpace(string(out)); err != nil && msg != "" {
 			err = fmt.Errorf("%w (%s)", err, msg)
 		}
 		ended <- err
-	}()
+	}(openFn)
 	select {
 	case err := <-ended:
 		return err

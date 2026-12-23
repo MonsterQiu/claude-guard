@@ -175,8 +175,13 @@ func TestParsePoolLinesFormatsCommentsAndDedup(t *testing.T) {
 	}
 
 	lineSocks := fmt.Sprintf("%s://%s@%s # 美西住宅A", "socks5", "u_sess1:"+sec1, "gate.isp.example:10000")
-	// Duplicate of lineSocks in host:port:user:pass form (different case host) -> should deduplicate
-	lineSocksDup := strings.Join([]string{"GATE.ISP.EXAMPLE", "10000", "u_sess1", sec1}, ":")
+	// Duplicate of lineSocks (same protocol, case-insensitive host, same user+pass) -> should deduplicate
+	lineSocksDup := fmt.Sprintf("%s://%s@%s", "socks5", "u_sess1:"+sec1, "GATE.ISP.EXAMPLE:10000")
+	// Same host:port:user but different password (provider encodes session/geo in password) -> must NOT deduplicate
+	secDiffPass := randomFixtureVal(t)
+	lineSameUserDiffPass := fmt.Sprintf("%s://%s@%s", "socks5", "u_sess1:"+secDiffPass, "gate.isp.example:10000")
+	// Same host:port:user:pass but different explicit protocol -> must NOT deduplicate
+	lineSameUserDiffProto := fmt.Sprintf("%s://%s@%s", "http", "u_sess1:"+sec1, "gate.isp.example:10000")
 	// Distinct ISP session username on the SAME gateway host:port -> must NOT be deduplicated
 	lineSameGateDiffSession := strings.Join([]string{"gate.isp.example", "10000", "u_sess2", sec2}, ":") + "\t# 美西住宅B"
 	lineBare := "192.0.2.88:3128"
@@ -186,6 +191,8 @@ func TestParsePoolLinesFormatsCommentsAndDedup(t *testing.T) {
 		"",
 		lineSocks,
 		lineSocksDup,
+		lineSameUserDiffPass,
+		lineSameUserDiffProto,
 		lineSameGateDiffSession,
 		cgToken,
 		lineBare,
@@ -196,17 +203,20 @@ func TestParsePoolLinesFormatsCommentsAndDedup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePoolLines failed: %v", err)
 	}
-	// Expect: u_sess1, u_sess2, cgToken primary, cgToken backup, 192.0.2.88:3128 => 5 unique nodes
-	if len(got) != 5 {
-		t.Fatalf("expected 5 deduplicated nodes, got %d: %+v", len(got), got)
+	// Expect: u_sess1(socks5), u_sess1(diff pass), u_sess1(http), u_sess2, cgToken primary, cgToken backup, 192.0.2.88:3128 => 7 unique nodes
+	if len(got) != 7 {
+		t.Fatalf("expected 7 deduplicated nodes, got %d: %+v", len(got), got)
 	}
 	if got[0].Label != "美西住宅A" || got[0].Username != "u_sess1" {
 		t.Fatalf("unexpected node[0]: label=%q user=%q", got[0].Label, got[0].Username)
 	}
-	if got[1].Label != "美西住宅B" || got[1].Username != "u_sess2" || got[1].Password != sec2 {
-		t.Fatalf("expected '#' inside password preserved and inline label parsed on node[1], got label=%q user=%q", got[1].Label, got[1].Username)
+	if got[1].Password != secDiffPass || got[2].Protocol != UpstreamProtoHTTP {
+		t.Fatalf("expected distinct password/protocol entries to be preserved: got[1]=%+v got[2]=%+v", got[1], got[2])
 	}
-	if !got[2].Bundled || got[2].Host != "198.51.100.50" || !got[3].Bundled || got[3].Host != "203.0.113.55" {
+	if got[3].Label != "美西住宅B" || got[3].Username != "u_sess2" || got[3].Password != sec2 {
+		t.Fatalf("expected '#' inside password preserved and inline label parsed on node[3], got label=%q user=%q", got[3].Label, got[3].Username)
+	}
+	if !got[4].Bundled || got[4].Host != "198.51.100.50" || !got[5].Bundled || got[5].Host != "203.0.113.55" {
 		t.Fatalf("expected cg1:// primary and backup marked Bundled=true")
 	}
 
