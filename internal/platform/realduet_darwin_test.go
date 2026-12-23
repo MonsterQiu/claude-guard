@@ -164,6 +164,11 @@ func TestRealDuetDarwin(t *testing.T) {
 		fmt.Fprintf(w, `function FindProxyForURL(url, host) { return "%s"; }`, r.URL.Query().Get("says"))
 	}))
 	defer pacs.Close()
+	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "the node is down", http.StatusBadGateway) // as proxy clients say
+	}))
+	defer refusing.Close()
+	refuses := strings.TrimPrefix(refusing.URL, "http://")
 	pac := func(says string) string {
 		return "-setautoproxyurl %s " + pacs.URL + "/proxy.pac?says=" + strings.NewReplacer(" ", "%20", ";", "%3B").Replace(says)
 	}
@@ -195,6 +200,8 @@ func TestRealDuetDarwin(t *testing.T) {
 	step("PAC, direct", true, pac("DIRECT"))
 	step("PAC, closed port", true, pac("PROXY 127.0.0.1:9"))
 	step("PAC, closed port, HTTPS", false, pac("PROXY 127.0.0.1:9"), https)
+	step("PAC, the node is down", true, pac("PROXY "+refuses))
+	step("PAC, the node is down, HTTPS", false, pac("PROXY "+refuses), https)
 	step("HTTPS, claude.ai excepted", true, https, "-setproxybypassdomains %s claude.ai")
 	step("Furci's gateway", false, fmt.Sprintf("-setsecurewebproxy %%s 127.0.0.1 %d", c.relay.Port()))
 

@@ -46,6 +46,17 @@ type duetRoute struct {
 	PAC   bool             // a PAC file named Proxy
 	Cause duetDirectCause  // of duetRouteTUN and duetRouteDirect
 	Host  string           // the site this is about, of duetHostExcepted and duetPACDirect
+
+	// Next is the way macOS takes if Proxy does not lead to the site, as when its node is down.
+	// Without one, macOS gives up.
+	Next *duetRoute
+}
+
+// fallsBack reports whether Duet goes online directly as soon as the proxies fail.
+func (r duetRoute) fallsBack() bool {
+	for ; r.Next != nil; r = *r.Next {
+	}
+	return r.Kind == duetRouteDirect
 }
 
 // via names the route for the user, for "经%s…". It ends in a space where one belongs before the next word.
@@ -65,7 +76,7 @@ func (r duetRoute) problem() string {
 	case duetHTTPProxyOnly:
 		return "系统代理只设了 HTTP，没设 HTTPS，Claude Duet 会用本机真实 IP 直连。请在代理软件里重新打开「系统代理」，或打开「虚拟网卡」"
 	case duetPACDirect:
-		return fmt.Sprintf("自动代理（PAC）没让 %s 走代理，Claude Duet 会用本机真实 IP 直连。请在代理软件里把 PAC 模式换成「系统代理」，或打开「虚拟网卡」", r.Host)
+		return fmt.Sprintf("自动代理（PAC）没让 %s 走代理，或者那个代理连不上，Claude Duet 会用本机真实 IP 直连。请在代理软件里把 PAC 模式换成「系统代理」，或打开「虚拟网卡」", r.Host)
 	case duetHostExcepted:
 		return fmt.Sprintf("系统代理的忽略名单里有 %s，Claude Duet 会用本机真实 IP 直连。请在「系统设置 → 网络 → 详细信息 → 代理」里把它从忽略名单中删掉，或在代理软件里打开「虚拟网卡」", r.Host)
 	}
@@ -137,9 +148,10 @@ func (s darwinProxySettings) excepts(host string) bool {
 }
 
 // route tells the way to duetHosts, as tried out on macOS: it asks the PAC file, then takes the
-// proxies set by hand. The first one that answers counts. If none does, macOS gives up where one is
-// set by hand, and goes online directly where there is only a PAC file. pac is what that says of each
-// host, with a proxy without a port for "directly", and nothing where it cannot be used.
+// proxies set by hand, and goes on to the next one if one is closed or refuses to connect. If none
+// is left, macOS gives up where one is set by hand, and goes online directly where there is only a
+// PAC file. pac is what that says of each host, with a proxy without a port for "directly", and
+// nothing where it cannot be used. answers tells whether a proxy is open.
 func (s darwinProxySettings) route(pac [][]OSProxyCandidate, answers func(OSProxyCandidate) bool) duetRoute {
 	var first duetRoute
 	for i, host := range duetHosts {
@@ -162,28 +174,44 @@ func (s darwinProxySettings) routeTo(host string, pac []OSProxyCandidate, answer
 	if s.excepts(host) {
 		return duetRoute{Kind: duetRouteDirect, Cause: duetHostExcepted, Host: host}
 	}
+	direct := duetRoute{Kind: duetRouteDirect}
+	switch {
+	case s.pac:
+		direct.Cause, direct.Host = duetPACDirect, host
+	case s.httpOnly:
+		direct.Cause = duetHTTPProxyOnly
+	}
+	var ways []duetRoute
 	for _, p := range pac {
 		if p.Port == 0 {
-			return duetRoute{Kind: duetRouteDirect, Cause: duetPACDirect, Host: host}
+			ways = append(ways, direct)
+			break // whatever else there is comes too late
 		}
 		if answers(p) {
-			return duetRoute{Kind: duetRouteProxy, Proxy: p, PAC: true}
+			ways = append(ways, duetRoute{Kind: duetRouteProxy, Proxy: p, PAC: true})
 		}
 	}
 	for _, p := range s.fixed {
 		if answers(p) {
-			return duetRoute{Kind: duetRouteProxy, Proxy: p}
+			ways = append(ways, duetRoute{Kind: duetRouteProxy, Proxy: p})
 		}
 	}
-	switch {
-	case len(s.fixed) > 0:
-		return duetRoute{Kind: duetRouteNone, Proxy: s.fixed[0]}
-	case s.pac:
-		return duetRoute{Kind: duetRouteDirect, Cause: duetPACDirect, Host: host}
-	case s.httpOnly:
-		return duetRoute{Kind: duetRouteDirect, Cause: duetHTTPProxyOnly}
+	if len(s.fixed) == 0 {
+		ways = append(ways, direct)
 	}
-	return duetRoute{Kind: duetRouteDirect}
+	if len(ways) == 0 {
+		return duetRoute{Kind: duetRouteNone, Proxy: s.fixed[0]}
+	}
+	for i := range ways {
+		if ways[i].Kind == duetRouteDirect {
+			ways = ways[:i+1]
+			break
+		}
+	}
+	for i := len(ways) - 1; i > 0; i-- {
+		ways[i-1].Next = &ways[i]
+	}
+	return ways[0]
 }
 
 // parsePACAnswers reads what CFNetwork says a PAC file answers for each of some hosts, as JSON.

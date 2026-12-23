@@ -2315,7 +2315,7 @@ func (d *DesktopUI) selfTestReport(res core.SelfTestResult) (tone, string) {
 	case res.ExitRestricted:
 		return toneBad, "裸连已阻断 · " + res.ProxyDetail
 	case res.DuetStatus == core.DuetStatusUnprotected:
-		return toneBad, "Claude Duet 会用真实 IP 直连，办法见「诊断」页"
+		return toneBad, "Claude Duet 没走代理，办法见「诊断」页"
 	case res.DuetStatus == core.DuetStatusRestricted:
 		return toneBad, "Claude Duet 的出口在受限地区，见「诊断」页"
 	case !res.DirectVerified:
@@ -2329,6 +2329,8 @@ func (d *DesktopUI) selfTestReport(res core.SelfTestResult) (tone, string) {
 		return toneWarn, "终端的直连已阻断，但 Claude 桌面端更新时会直连，办法见「诊断」页"
 	case res.ProxyPassOK && res.DuetStatus == core.DuetStatusMismatch:
 		return toneWarn, "终端的直连已阻断，但 Claude Duet 用的是另一个 IP，见「诊断」页"
+	case res.ProxyPassOK && res.DuetStatus == core.DuetStatusFallback:
+		return toneWarn, "终端的直连已阻断，但代理断线时 Claude Duet 会直连，办法见「诊断」页"
 	case res.ProxyPassOK && res.DuetStatus == core.DuetStatusUnverified:
 		return toneWarn, "终端的直连已阻断，但没能核对 Claude Duet 的出口，见「诊断」页"
 	case res.ProxyPassOK && d.snap.Platform == "darwin":

@@ -5,20 +5,6 @@ on:
 permissions:
   contents: read
 jobs:
-  settings:
-    runs-on: macos-15-intel
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - run: bash scripts/dev/duet/exp.sh
-        timeout-minutes: 8
-        continue-on-error: true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: exp
-          path: out
-          retention-days: 3
   guard:
     runs-on: macos-15-intel
     timeout-minutes: 20

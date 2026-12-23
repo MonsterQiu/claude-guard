@@ -497,7 +497,7 @@ func duetLabel(status string) string {
 	switch status {
 	case core.DuetStatusMatched:
 		return "PASS"
-	case core.DuetStatusMismatch:
+	case core.DuetStatusMismatch, core.DuetStatusFallback:
 		return "WARN"
 	case core.DuetStatusUnverified:
 		return "UNVERIFIED"

@@ -8,7 +8,7 @@ import (
 // Version is the dev-build fallback; release builds inject the version via
 // -ldflags "-X furci/internal/core.Version=…" (scripts/package.sh),
 // taken from the git tag or mygo.json.
-var Version = "1.6.1"
+var Version = "1.6.2"
 
 const (
 	TimezoneAuto   = "auto"
@@ -458,6 +458,7 @@ const (
 	DuetStatusRestricted  = "restricted"
 	DuetStatusUnprotected = "unprotected"
 	DuetStatusUnverified  = "unverified"
+	DuetStatusFallback    = "fallback" // matched, but it goes online directly as soon as the proxy fails
 )
 
 // SelfTestResult holds the result of a comprehensive 5-point anti-leak and IP purity drill.

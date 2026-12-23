@@ -22,6 +22,7 @@ type duetBench struct {
 	mu   sync.Mutex // guards the rest
 	now  time.Time
 	duet func(url string) core.DomainTraceResult // what the sites say of Duet's exit
+	dead map[int]bool                            // the ports of proxies that refuse to connect
 	main core.DomainTraceResult                  // what claude.ai says of the exit of the rest of Claude
 	asks int                                     // how often main was asked for
 }
@@ -51,10 +52,13 @@ func newDuetBench(t *testing.T) *duetBench {
 		b.asks++
 		return b.main
 	}
-	b.c.probeDuetTraceFn = func(_ context.Context, _ core.LocalProxyEndpoint, url string) core.DomainTraceResult {
+	b.c.probeDuetTraceFn = func(_ context.Context, ep core.LocalProxyEndpoint, url string) core.DomainTraceResult {
 		b.mu.Lock()
-		answer := b.duet
+		answer, dead := b.duet, b.dead[ep.Port]
 		b.mu.Unlock()
+		if dead {
+			return core.DomainTraceResult{}
+		}
 		return answer(url)
 	}
 	return b
@@ -96,10 +100,11 @@ func (b *duetBench) want(when string, stopped bool, notices ...string) {
 // which stopped Duet for good.
 func TestV162_DuetBehindPACOrFurciRuns(t *testing.T) {
 	b := newDuetBench(t)
-	b.mac.setRoute(duetRoute{Kind: duetRouteProxy, Proxy: viaProxy.Proxy, PAC: true})
+	us := exitIn("US", "198.51.100.7")
+	b.mac.setRoute(duetRoute{Kind: duetRouteProxy, Proxy: viaProxy.Proxy, PAC: true, Next: &viaProxy})
 	b.pass(time.Minute)
 	b.want("behind a PAC file", false)
-	if status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, exitIn("US", "198.51.100.7")); status != core.DuetStatusMatched || !strings.Contains(detail, "PAC）:7890 → 美国") {
+	if status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, us); status != core.DuetStatusMatched || !strings.Contains(detail, "PAC）:7890 → 美国") {
 		t.Errorf("behind a PAC file: %q %q", status, detail)
 	}
 
@@ -117,6 +122,62 @@ func TestV162_DuetBehindPACOrFurciRuns(t *testing.T) {
 	b.want("behind Furci's gateway", false)
 	if status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, core.ExitInfo{}); status != core.DuetStatusMatched || !strings.Contains(detail, "Furci 的网关") {
 		t.Errorf("behind Furci's gateway: %q %q", status, detail)
+	}
+}
+
+// Tried out on macOS: where a PAC file names a proxy, and none is set by hand, macOS goes online
+// directly as soon as that proxy refuses, though its port is open. So Duet may run only while the
+// proxy works, and the user should know.
+func TestV162_DuetBehindPACThatFallsBack(t *testing.T) {
+	b := newDuetBench(t)
+	us := exitIn("US", "198.51.100.7")
+	pac := duetRoute{Kind: duetRouteProxy, Proxy: viaProxy.Proxy, PAC: true, Next: &duetRoute{Kind: duetRouteDirect, Cause: duetPACDirect, Host: claudeMainSite}}
+	b.mac.setRoute(pac)
+	b.pass(duetNormalProbeInterval + duetThawProbeInterval) // so that it has just been asked
+	b.want("the proxy works", false)
+	if status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, us); status != core.DuetStatusFallback || !strings.Contains(detail, "一致；但代理一连不上节点") {
+		t.Errorf("the proxy works: %q %q", status, detail)
+	}
+
+	b.dead = map[int]bool{7890: true} // the node is down
+	b.pass(duetThawProbeInterval)
+	b.want("the proxy refuses", true)
+	if status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, us); status != core.DuetStatusUnprotected || !strings.Contains(detail, "PAC）:7890 连不上 claude.ai") {
+		t.Errorf("the proxy refuses: %q %q", status, detail)
+	}
+	b.pass(duetStopNews)
+	b.want("for a while", true, "Claude Duet 防直连急停已触发|…PAC）:7890 连不上 claude.ai…PAC 模式换成「系统代理」")
+	b.dead = nil
+	b.pass(duetThawProbeInterval)
+	b.want("the node is back", false, "Claude Duet 防直连急停已触发|", "Claude Duet 已恢复|")
+
+	// The same with Furci's gateway in the PAC file: it refuses, too, if its exit is a bad one.
+	port, err := b.c.ensureRelayRunning(b.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.c.stopRelay)
+	pac.Proxy.Port = port
+	b.mac.setRoute(pac)
+	b.dead = map[int]bool{port: true}
+	b.pass(duetThawProbeInterval)
+	if !b.c.DuetStopped() {
+		t.Error("the gateway refuses, and Duet goes on")
+	}
+
+	// With another proxy set by hand, macOS goes on to that one, and never online directly.
+	socks := OSProxyCandidate{Host: "127.0.0.1", Port: 7891, Scheme: "socks5"}
+	b.mac.setRoute(duetRoute{Kind: duetRouteProxy, Proxy: viaProxy.Proxy, Next: &duetRoute{Kind: duetRouteProxy, Proxy: socks}})
+	b.dead = map[int]bool{7890: true}
+	b.pass(duetThawProbeInterval)
+	if status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, us); b.c.DuetStopped() || status != core.DuetStatusMatched || !strings.Contains(detail, ":7891 → 美国") {
+		t.Errorf("the second proxy works: %q %q", status, detail)
+	}
+	b.dead[7891] = true
+	before, _ := b.mac.duetCounts()
+	b.pass(time.Minute)
+	if after, _ := b.mac.duetCounts(); after != before {
+		t.Error("stopped though macOS gives up when both proxies refuse")
 	}
 }
 
@@ -164,8 +225,8 @@ func TestV162_DuetWithHTTPProxyAlone(t *testing.T) {
 	b.want("at once", true)
 	b.pass(8 * time.Second)
 	b.want("for good", true, "Claude Duet 防直连急停已触发|…已暂停…没设 HTTPS…重新打开「系统代理」")
-	if status, _, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, exitIn("US", "198.51.100.7")); status != core.DuetStatusUnprotected {
-		t.Errorf("status %q", status)
+	if status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, exitIn("US", "198.51.100.7")); status != core.DuetStatusUnprotected || !strings.HasSuffix(detail, "（Furci 已把它暂停）") {
+		t.Errorf("%q %q", status, detail)
 	}
 }
 

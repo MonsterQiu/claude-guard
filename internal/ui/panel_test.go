@@ -1062,6 +1062,7 @@ func TestCheckItemsClaudeDuetVerdicts(t *testing.T) {
 	}{
 		{"matched", core.DuetStatusMatched, "经系统代理 :7890 → 美国 (198.51.100.89)，与 Furci 出口一致", "同 IP 一致", toneGood},
 		{"mismatch", core.DuetStatusMismatch, "串 IP 风险：经系统代理 :7890 出口为 日本 (198.51.100.2)，但 Furci 主出口是 美国 (198.51.100.89)", "串 IP 风险", toneWarn},
+		{"fallback", core.DuetStatusFallback, "经自动代理（PAC）:7890 → 美国 (198.51.100.89)，与 Furci 出口一致；但代理一连不上节点，macOS 就会让它改用真实 IP 直连", "断线时会直连", toneWarn},
 		{"restricted", core.DuetStatusRestricted, "经系统代理 :7890 出口位于受限区：中国香港 (203.0.113.10)", "受限地区", toneBad},
 		{"unprotected", core.DuetStatusUnprotected, "Claude Duet 只认系统代理；当前无系统代理且无虚拟网卡，会用本机真实 IP 直连", "可能直连", toneBad},
 		{"unverified", core.DuetStatusUnverified, "Claude Duet 当前经虚拟网卡路由，无系统代理端口可供 Furci 核验同 IP", "未能核验", toneWarn},
@@ -1110,9 +1111,10 @@ func TestV162_SelfTestReportsDuet(t *testing.T) {
 		"":                         {toneGood, "自检通过"},
 		core.DuetStatusMatched:     {toneGood, "自检通过"},
 		core.DuetStatusMismatch:    {toneWarn, "Claude Duet 用的是另一个 IP"},
+		core.DuetStatusFallback:    {toneWarn, "代理断线时 Claude Duet 会直连"},
 		core.DuetStatusUnverified:  {toneWarn, "没能核对 Claude Duet 的出口"},
 		core.DuetStatusRestricted:  {toneBad, "Claude Duet 的出口在受限地区"},
-		core.DuetStatusUnprotected: {toneBad, "Claude Duet 会用真实 IP 直连"},
+		core.DuetStatusUnprotected: {toneBad, "Claude Duet 没走代理"},
 	} {
 		res := good
 		res.DuetStatus = status

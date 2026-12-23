@@ -57,7 +57,7 @@ func (d *darwinAdapter) DuetRoute(ctx context.Context, fresh bool) duetRoute {
 		}
 		return answers[p]
 	})
-	if route.Kind != duetRouteDirect {
+	if !route.fallsBack() {
 		return route
 	}
 	if fresh {
@@ -65,8 +65,12 @@ func (d *darwinAdapter) DuetRoute(ctx context.Context, fresh bool) duetRoute {
 	}
 	switch iface, tun := d.DetectTunInterface(); {
 	case tun:
-		route.Kind = duetRouteTUN
-	case iface == "" && !hasDarwinIPv6Route(ctx):
+		last := &route
+		for last.Next != nil {
+			last = last.Next
+		}
+		last.Kind = duetRouteTUN
+	case route.Kind == duetRouteDirect && iface == "" && !hasDarwinIPv6Route(ctx):
 		return duetRoute{Kind: duetRouteNone}
 	}
 	return route

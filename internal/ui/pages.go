@@ -1005,6 +1005,8 @@ func (d *DesktopUI) checkItems() []checkItem {
 			duet.result, duet.tone = "同 IP 一致", toneGood
 		case core.DuetStatusMismatch:
 			duet.result, duet.tone = "串 IP 风险", toneWarn
+		case core.DuetStatusFallback:
+			duet.result, duet.tone = "断线时会直连", toneWarn
 		case core.DuetStatusRestricted:
 			duet.result, duet.tone = "受限地区", toneBad
 		case core.DuetStatusUnprotected:
