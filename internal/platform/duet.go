@@ -285,6 +285,7 @@ type duetCheck struct {
 	detail string        // for the user
 	exit   core.ExitInfo // as claude.ai sees it
 	region core.ExitInfo // the same or, for want of that, the exit to other sites
+	way    duetRoute     // the one of the route's ways that led to exit
 	main   core.ExitInfo // the exit of the rest of Claude that exit was compared with
 }
 
@@ -309,18 +310,20 @@ func (c *Controller) duetLoop(ctx context.Context, kick <-chan struct{}) {
 		case <-kick:
 			fresh = true
 		case a := <-answers:
-			c.followDuetExit(ctx, a.look, a.check)
 			asking = false
-			if again { // what was asked for meanwhile
+			if again { // the answer is of before the kick
 				again = false
 				c.setDuetDue()
+			} else {
+				c.followDuetExit(ctx, a.look, a.check)
 			}
 		}
 		look, ask := c.lookAtDuet(ctx, c.cfg.Get(), fresh)
 		switch {
-		case ask && asking:
-			again = true
-		case ask:
+		case !ask:
+		case asking:
+			again = again || fresh
+		default:
 			asking = true
 			mainExit := c.currentMainExitForDuet(look.cfg)
 			go func() { answers <- answer{look, c.askDuetExit(ctx, look, mainExit)} }()
@@ -412,7 +415,7 @@ func (c *Controller) askDuetExit(ctx context.Context, look duetLook, mainExit co
 	if check.status == core.DuetStatusMismatch {
 		if _, news := c.duetMismatchNews(look.cfg, check); news {
 			// mainExit may be of before the user switched to another node.
-			check = compareDuetExit(look.cfg, look.route, check.exit, c.askMainClaudeExit(ctx, look.cfg))
+			check = compareDuetExit(look.cfg, check.way, check.exit, c.askMainClaudeExit(ctx, look.cfg))
 		}
 	}
 	return check
@@ -538,7 +541,7 @@ func compareDuetExit(cfg core.Config, route duetRoute, exit, mainExit core.ExitI
 	if exit.Restricted {
 		return duetRestricted(route, exit)
 	}
-	check := duetCheck{status: core.DuetStatusUnverified, exit: exit, region: exit, main: mainExit}
+	check := duetCheck{status: core.DuetStatusUnverified, exit: exit, region: exit, way: route, main: mainExit}
 	from := fmt.Sprintf("经%s → %s (%s)", strings.TrimSpace(route.via()), exit.CountryName, exit.DisplayIP())
 	addr, v6 := exitAddress(exit)
 	mainAddr, mainV6 := exitAddress(mainExit)
@@ -552,7 +555,7 @@ func compareDuetExit(cfg core.Config, route duetRoute, exit, mainExit core.ExitI
 		check.detail = fmt.Sprintf("%s（合规），Furci 主出口是 %s；一个是 IPv6、一个是 IPv4，无法比对是否同一个节点", from, mainExit.DisplayIP())
 	case cfg.ChannelMode == core.ChannelUpstream:
 		check.status = core.DuetStatusMismatch
-		check.detail = fmt.Sprintf("串 IP 风险：经%s出口为 %s (%s)，但 Furci 走的是专属 IP %s (%s)。Claude Duet 应用用不了专属 IP，想同一个 IP 请改用网页版：复制 https://claude.ai/duet，再点 Furci 的「登录 / 网页版」",
+		check.detail = fmt.Sprintf("串 IP 风险：经%s出口为 %s (%s)，但 Furci 走的是专属 IP %s (%s)。Claude Duet 用不上专属 IP；想用同一个 IP，请改用网页版：复制 https://claude.ai/duet，再点 Furci 的「登录 / 网页版」",
 			route.via(), exit.CountryName, exit.DisplayIP(), mainExit.CountryName, mainExit.DisplayIP())
 	default:
 		check.status = core.DuetStatusMismatch
@@ -639,7 +642,7 @@ func (c *Controller) noteDuetMatch(cfg core.Config, check duetCheck) {
 		}
 		core.AppendEvent("warn", "Claude Duet 出口 IP 不一致", check.detail)
 		if c.notify != nil {
-			c.notify("Claude Duet 串 IP 风险", check.detail)
+			c.notify("Claude Duet 串 IP 风险", strings.TrimPrefix(check.detail, "串 IP 风险："))
 		}
 	}
 }

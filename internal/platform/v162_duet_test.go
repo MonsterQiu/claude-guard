@@ -173,6 +173,12 @@ func TestV162_DuetBehindPACThatFallsBack(t *testing.T) {
 	if status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, us); b.c.DuetStopped() || status != core.DuetStatusMatched || !strings.Contains(detail, ":7891 → 美国") {
 		t.Errorf("the second proxy works: %q %q", status, detail)
 	}
+	b.main = trace("JP", "198.51.100.20")
+	b.c.recordMainClaudeExit(exitIn("JP", "198.51.100.20"))
+	b.pass(duetNormalProbeInterval)
+	if told := b.told.all(); !strings.Contains(told[len(told)-1], "经系统代理 :7891 出口为") {
+		t.Errorf("the second proxy leads elsewhere: %q", told)
+	}
 	b.dead[7891] = true
 	before, _ := b.mac.duetCounts()
 	b.pass(time.Minute)
@@ -396,8 +402,11 @@ func TestV162_DuetLoopDoesNotWaitForAnswers(t *testing.T) {
 	until("asked again", func() bool { return len(asked) == 2 })
 	b.c.kickDuet() // as after a change of the network: this answer may be of before it
 	time.Sleep(50 * time.Millisecond)
-	answer <- core.DomainTraceResult{}
+	answer <- trace("US", "198.51.100.7")
 	until("asked once more", func() bool { return len(asked) == 3 })
+	if !b.c.DuetStopped() {
+		t.Error("resumed for an answer of before the network changed")
+	}
 	answer <- trace("US", "198.51.100.7")
 	until("a good exit", func() bool { return !b.c.DuetStopped() })
 }

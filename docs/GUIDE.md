@@ -137,6 +137,8 @@ Windows 上，网页看到的是电脑自己的时区，这一项 Furci 改不�
 
 Claude Duet 不经过 Furci，只跟着系统代理或虚拟网卡走。它要用你的真实 IP 上网，或者线路在不支持的地区时，Furci 会暂停它。在代理软件里打开「系统代理」或「虚拟网卡（TUN）」，或者换个节点，几秒后它会自己恢复。
 
+代理软件开的是 PAC 模式的话，请换成「系统代理」。PAC 模式下，代理一连不上节点，macOS 就会改用真实 IP 直连。
+
 **通知「Claude Duet 串 IP 风险」（Mac）**
 
 Claude Duet 和 Claude 用的不是同一个 IP。用代理软件的，把 claude.ai、claude.com 和 anthropic.com 固定到同一个节点。用专属 IP 的，Claude Duet 用不上它，可以改用网页版：复制 https://claude.ai/duet，再点「登录 / 网页版」。
