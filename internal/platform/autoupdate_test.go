@@ -319,3 +319,79 @@ func TestUpdateRoute_LocalProxyThenDedicatedIP(t *testing.T) {
 		t.Fatalf("local channel, no proxy: route %+v, want direct", r)
 	}
 }
+
+func TestStartAppUpdateDownload_DoubleClickGuardAndStopUpdateLoopWait(t *testing.T) {
+	rig := newUpdateRig(t)
+	pub, priv, err := core.GenerateUpdateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestStarted := make(chan struct{}, 4)
+	releaseManifest := make(chan struct{})
+	var reqCount atomic.Int32
+	var manifest core.UpdateManifest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/latest.json" {
+			reqCount.Add(1)
+			select {
+			case manifestStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseManifest:
+			case <-r.Context().Done():
+				return
+			}
+			_ = json.NewEncoder(w).Encode(manifest)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	dist := t.TempDir()
+	for _, name := range []string{"Furci-Windows-x64.zip", "Furci-macOS-Universal.zip"} {
+		f, err := os.Create(filepath.Join(dist, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		w, _ := zw.Create("Furci.exe")
+		_, _ = w.Write([]byte("exe-9.9.9"))
+		_ = zw.Close()
+		_ = f.Close()
+	}
+	manifest, err = core.BuildSignedManifest("9.9.9", dist, srv.URL, "notes", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.ctrl.SaveUpdateSettings(srv.URL, pub); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := rig.ctrl.StartAppUpdateDownload(); err != nil {
+		t.Fatalf("first StartAppUpdateDownload failed: %v", err)
+	}
+	// Immediate double-click while checking must be rejected with errUpdateBusy.
+	if err := rig.ctrl.StartAppUpdateDownload(); err != errUpdateBusy {
+		t.Fatalf("second StartAppUpdateDownload = %v, want %v", err, errUpdateBusy)
+	}
+	select {
+	case <-manifestStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("manual update download did not start manifest request")
+	}
+	if reqCount.Load() != 1 {
+		t.Fatalf("expected 1 manifest request after double-click, got %d", reqCount.Load())
+	}
+
+	// stopUpdateLoop must cancel and wait for the manually started download goroutine.
+	stopped := rig.ctrl.stopUpdateLoop()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		close(releaseManifest)
+		t.Fatal("stopUpdateLoop did not cancel and join StartAppUpdateDownload goroutine")
+	}
+	close(releaseManifest)
+}

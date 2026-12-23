@@ -13,11 +13,12 @@ import (
 func TestDarwinProxiesCoverHTTPS(t *testing.T) {
 	for out, want := range map[string]bool{
 		"": false,
-		"<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7897\n  HTTPProxy : 127.0.0.1\n}":                                  false,
-		"<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7897\n  HTTPSEnable : 1\n  HTTPSPort : 7897\n}":                    true, // all on one port
-		"<dictionary> {\n  HTTPSEnable : 0\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n}":                                      true,
-		"<dictionary> {\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://127.0.0.1:33331/commands/pac\n}": true,
-		"<dictionary> {\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}":                                                          false,
+		"<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7897\n  HTTPProxy : 127.0.0.1\n}":                                                                                                                           false,
+		"<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7897\n  HTTPSEnable : 1\n  HTTPSPort : 7897\n}":                                                                                                             true, // all on one port
+		"<dictionary> {\n  HTTPSEnable : 0\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n}":                                                                                                                               true,
+		"<dictionary> {\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://127.0.0.1:33331/commands/pac\n}":                                                                                          true,
+		"<dictionary> {\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}":                                                                                                                                                   false,
+		"<dictionary> {\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n  __SCOPED__ : <dictionary> {\n    en0 : <dictionary> {\n      HTTPSEnable : 1\n      HTTPSPort : 7890\n      HTTPSProxy : 127.0.0.1\n    }\n  }\n}": false,
 	} {
 		if got := darwinProxiesCoverHTTPS(out); got != want {
 			t.Errorf("%q: %v", out, got)
@@ -137,6 +138,35 @@ func TestParseDarwinScutilProxies(t *testing.T) {
 		}
 		if !got[0].IsLoopback() || firstLoopbackProxyPort(got) != 7890 {
 			t.Fatalf("expected ::1 to be recognized as loopback on port 7890: %+v", got)
+		}
+	})
+
+	t.Run("scoped_sub_block_never_overwrites_global_proxy_settings", func(t *testing.T) {
+		raw := `<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  __SCOPED__ : <dictionary> {
+    en0 : <dictionary> {
+      HTTPEnable : 0
+      HTTPPort : 9999
+      HTTPProxy : 192.0.2.99
+      HTTPSEnable : 0
+      HTTPSPort : 9999
+      HTTPSProxy : 192.0.2.99
+      SOCKSEnable : 1
+      SOCKSPort : 9998
+      SOCKSProxy : 192.0.2.98
+    }
+  }
+}`
+		got := parseDarwinScutilProxies(raw)
+		want := []OSProxyCandidate{{Host: "127.0.0.1", Port: 7890, Scheme: "http"}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("P1-8 regression: __SCOPED__ overwrote global proxies: got %+v, want %+v", got, want)
 		}
 	})
 }

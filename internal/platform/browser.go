@@ -44,7 +44,7 @@ type browserAdapter interface {
 	// RunningBrowser returns the process of the browser that uses dataDir, and its command line.
 	RunningBrowser(dataDir string) (pid int, cmdline string)
 	// StartBrowser starts the browser, or has the one that uses the same directory open the page.
-	StartBrowser(b Browser, args []string, effectiveTZ string) error
+	StartBrowser(b Browser, args []string, effectiveTZ string, localeAlign bool) error
 	// QuitBrowser has the browser end as if the user quit it, and reports whether it did. With force
 	// it is ended if it does not.
 	QuitBrowser(pid int, force bool) bool
@@ -67,11 +67,40 @@ var knownBrowsers = []knownBrowser{
 	{"chromium", "Chromium", "Chromium/Application/chrome.exe", "Chromium", "Chromium.app", "org.chromium.Chromium"},
 }
 
-func browserDir() string { return filepath.Join(core.HomeDir(), "browser") }
+// canonicalBrowserPath resolves symlinks and Windows 8.3 short names along the deepest
+// existing prefix of p without creating missing directories, so --user-data-dir matches
+// Chromium's canonical Chrome_MessageWindow title and SingletonLock checks.
+func canonicalBrowserPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	p = filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	var tail []string
+	cur := p
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved
+		}
+	}
+}
+
+func browserDir() string { return canonicalBrowserPath(filepath.Join(core.HomeDir(), "browser")) }
 
 // dataDir is the browser's --user-data-dir. Each browser has one of its own, as none can read the
 // sign-ins of another.
-func (b Browser) dataDir() string { return filepath.Join(browserDir(), b.ID) }
+func (b Browser) dataDir() string { return canonicalBrowserPath(filepath.Join(browserDir(), b.ID)) }
 
 // findBrowser returns the first of the knownBrowsers that path finds. One that was opened before goes
 // first, as the user is signed in there. One whose proxy is set by a policy is of no use, as that goes
@@ -234,12 +263,17 @@ var browserStartTime = 20 * time.Second
 // showInBrowser opens link in the window of the protected browser, which goes online through the
 // gateway on port.
 func showInBrowser(browsers browserAdapter, b Browser, port int, link, timezone string, localeAlign bool) error {
+	_ = os.MkdirAll(browserDir(), 0o700)
 	dataDir, proxyURL := b.dataDir(), core.ProxyURL(port, core.ProtoHTTP)
 	args := browserArgs(dataDir, proxyURL, localeAlign)
 	pid, cmdline := browsers.RunningBrowser(dataDir)
-	if pid > 0 && cmdline != "" && extractProxyServerArg(cmdline) != proxyURL {
-		// The gateway is on another port than when it was opened, so it has no connection.
+	if pid > 0 && (cmdline == "" || extractProxyServerArg(cmdline) != proxyURL) {
+		// The gateway is on another port than when it was opened, or the browser's command line
+		// cannot be verified, so fail closed and restart it cleanly on the active gateway.
 		if !browsers.QuitBrowser(pid, false) {
+			if cmdline == "" {
+				return fmt.Errorf("之前打开的 %s 窗口无法确认代理状态，请先关闭它", b.Name)
+			}
 			return fmt.Errorf("之前打开的 %s 窗口已经断网，请先关闭它", b.Name)
 		}
 		pid = 0
@@ -251,7 +285,7 @@ func showInBrowser(browsers browserAdapter, b Browser, port int, link, timezone 
 		}
 	}
 	// All switches also go to one that is running: it may have ended by now.
-	if err := browsers.StartBrowser(b, append(args, link), timezone); err != nil {
+	if err := browsers.StartBrowser(b, append(args, link), timezone, localeAlign); err != nil {
 		return fmt.Errorf("无法启动 %s: %w", b.Name, err)
 	}
 	for deadline := time.Now().Add(browserStartTime); ; time.Sleep(100 * time.Millisecond) {

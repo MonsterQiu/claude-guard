@@ -128,6 +128,9 @@ func probeProxyEndpointCached(ctx context.Context, host string, port int, shared
 
 func normalizeProxyHost(host string) string {
 	h := strings.TrimSpace(host)
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") && len(h) > 2 {
+		h = strings.TrimSpace(h[1 : len(h)-1])
+	}
 	if h == "" {
 		return "127.0.0.1"
 	}

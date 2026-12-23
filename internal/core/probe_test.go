@@ -186,6 +186,11 @@ func newHTTPForwardProxy(t *testing.T) int {
 			return
 		}
 		defer resp.Body.Close()
+		for k, vv := range resp.Header {
+			for _, v := range vv {
+				w.Header().Add(k, v)
+			}
+		}
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
 	}))
@@ -367,14 +372,17 @@ func TestProbePerIPMetadataCacheEnrichesTraceFallback(t *testing.T) {
 func TestProbeTimeoutsScaleForGuardRelayPort(t *testing.T) {
 	local := probeTimeouts(7890)
 	relay := probeTimeouts(RelayPortStart)
-	if local.trace != 3500*time.Millisecond {
-		t.Fatalf("local trace timeout = %v, want 3.5s", local.trace)
+	if local.trace < local.responseHeader+500*time.Millisecond {
+		t.Fatalf("local trace timeout %v must exceed responseHeader %v + 500ms", local.trace, local.responseHeader)
+	}
+	if local.ipinfo < local.responseHeader+500*time.Millisecond || local.ipwho < local.responseHeader+500*time.Millisecond {
+		t.Fatalf("local ipinfo/ipwho step budgets (%+v) must exceed responseHeader + 500ms", local)
 	}
 	if relay.trace <= autoChainAttemptTimeout {
 		t.Fatalf("2-hop relay trace timeout %v must exceed DialAuto chain timeout %v", relay.trace, autoChainAttemptTimeout)
 	}
-	if relay.tlsHandshake < relay.trace || relay.responseHeader < relay.trace {
-		t.Fatalf("2-hop relay transport timeouts (%+v) must not cut off trace timeout", relay)
+	if relay.trace < relay.responseHeader+500*time.Millisecond || relay.ipinfo < relay.responseHeader+500*time.Millisecond || relay.ipwho < relay.responseHeader+500*time.Millisecond {
+		t.Fatalf("2-hop relay step timeouts (%+v) must exceed responseHeader + 500ms", relay)
 	}
 	if relay.ipwho < 5000*time.Millisecond || relay.ipwhoReserve < 3500*time.Millisecond {
 		t.Fatalf("2-hop relay ipwho fallback budget too tight after ipinfo 429: %+v", relay)

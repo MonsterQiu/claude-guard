@@ -19,3 +19,27 @@ func detachSwapCmd(cmd *exec.Cmd) {
 func isTransientRenameError(error) bool {
 	return false
 }
+
+func isProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || err == syscall.EPERM
+}
+
+// isChildExited reports whether a child process spawned by this process has exited (non-blocking).
+func isChildExited(pid int) bool {
+	if pid <= 0 {
+		return true
+	}
+	var status syscall.WaitStatus
+	wpid, err := syscall.Wait4(pid, &status, syscall.WNOHANG, nil)
+	if wpid == pid {
+		return true
+	}
+	if err == syscall.ECHILD {
+		return !isProcessAlive(pid)
+	}
+	return false
+}

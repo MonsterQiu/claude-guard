@@ -45,12 +45,22 @@ func TestStartBrowserWhileMacOSAsks(t *testing.T) {
 	answer := make(chan struct{})
 	t.Cleanup(func() { browserStartTime = was; close(answer) })
 	d := &darwinAdapter{openCmdFn: func([]string) ([]byte, error) { <-answer; return nil, nil }}
-	if err := d.StartBrowser(Browser{Name: "Chrome", Path: "/Applications/Google Chrome.app"}, nil, ""); err == nil || !strings.Contains(err.Error(), "点「打开」") {
+	if err := d.StartBrowser(Browser{Name: "Chrome", Path: "/Applications/Google Chrome.app"}, nil, "", false); err == nil || !strings.Contains(err.Error(), "点「打开」") {
 		t.Errorf("StartBrowser: %v", err)
 	}
-	d.openCmdFn = func([]string) ([]byte, error) { return []byte("it is damaged\n"), errors.New("exit status 1") }
-	if err := d.StartBrowser(Browser{}, nil, ""); err == nil || err.Error() != "exit status 1 (it is damaged)" {
+	var gotArgs []string
+	d.openCmdFn = func(args []string) ([]byte, error) {
+		gotArgs = append([]string(nil), args...)
+		return []byte("it is damaged\n"), errors.New("exit status 1")
+	}
+	if err := d.StartBrowser(Browser{Name: "Chrome", Path: "/Applications/Google Chrome.app"}, []string{"https://claude.ai"}, "America/New_York", true); err == nil || err.Error() != "exit status 1 (it is damaged)" {
 		t.Errorf("StartBrowser: %v", err)
+	}
+	joined := strings.Join(gotArgs, " ")
+	for _, want := range []string{"--env TZ=America/New_York", "--env LANG=en_US.UTF-8", "--env LC_TIME=en_US.UTF-8"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("StartBrowser(localeAlign=true) open args = %q, missing %q", joined, want)
+		}
 	}
 }
 

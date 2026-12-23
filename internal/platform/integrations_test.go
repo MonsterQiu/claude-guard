@@ -196,6 +196,82 @@ func TestIDEWrapperSettingsBOMCRLFCommentsNewIDEsAndLegacyCmdMigration(t *testin
 	}
 }
 
+func TestRemoveIDEWrapperKeyPreservesCustomWrappersAndBlockCommentBeforeComma(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("FURCI_SKIP_RC", "1")
+	t.Setenv("FURCI_TEST_IDE_ROOT", tmp)
+
+	codeDir := filepath.Join(tmp, "Code", "User")
+	cursorDir := filepath.Join(tmp, "Cursor", "User")
+	for _, dir := range []string{codeDir, cursorDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	furciWrapper := filepath.Join(tmp, ".furci", "bin", "claude-ide-wrapper")
+	escapedFurci := strings.ReplaceAll(furciWrapper, `\`, `\\`)
+
+	// 1. Block comment between value and trailing comma must not leave a dangling comma.
+	blockCommentJSONC := "{\n  // keep header\n  \"claudeCode.claudeProcessWrapper\": \"" + escapedFurci + "\" /* furci */,\n  \"editor.fontSize\": 14\n}\n"
+	codeFile := filepath.Join(codeDir, "settings.json")
+	if err := os.WriteFile(codeFile, []byte(blockCommentJSONC), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Non-Furci custom wrapper must NOT be removed when Furci disables IDE protection.
+	customJSON := "{\n  \"claudeCode.claudeProcessWrapper\": \"/usr/local/bin/my-custom-claude-wrapper\",\n  \"editor.fontSize\": 15\n}\n"
+	cursorFile := filepath.Join(cursorDir, "settings.json")
+	if err := os.WriteFile(cursorFile, []byte(customJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	SyncIDEWrapperSettings(false, furciWrapper)
+
+	codeAfterBytes, err := os.ReadFile(codeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codeAfter := string(codeAfterBytes)
+	if strings.Contains(codeAfter, "claudeProcessWrapper") {
+		t.Fatalf("Furci wrapper was not removed: %s", codeAfter)
+	}
+	if strings.Contains(codeAfter, "/* furci */,") {
+		t.Fatalf("dangling comma left after block comment: %s", codeAfter)
+	}
+	if !strings.Contains(codeAfter, "/* furci */") || !strings.Contains(codeAfter, `"editor.fontSize": 14`) {
+		t.Fatalf("comment or sibling setting lost: %s", codeAfter)
+	}
+
+	cursorAfterBytes, err := os.ReadFile(cursorFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := readIDEWrapperSetting(cursorAfterBytes); !ok || got != "/usr/local/bin/my-custom-claude-wrapper" {
+		t.Fatalf("non-Furci custom wrapper was modified or removed: ok=%v val=%q raw=%s", ok, got, string(cursorAfterBytes))
+	}
+}
+
+func TestRunsSinceRejectsZeroStartTimeOnAccessDeniedPIDReuse(t *testing.T) {
+	orig := processStartFn
+	t.Cleanup(func() { processStartFn = orig })
+
+	now := time.Now()
+	processStartFn = func(int) (time.Time, bool) {
+		return time.Time{}, true // simulates Windows ERROR_ACCESS_DENIED on reused SYSTEM/elevated PID
+	}
+	if runsSince(4242, now) {
+		t.Fatal("runsSince must return false when process start time is unknown/zero (cannot verify PID was not reused)")
+	}
+
+	processStartFn = func(int) (time.Time, bool) {
+		return now.Add(-2 * time.Second), true
+	}
+	if !runsSince(4242, now) {
+		t.Fatal("runsSince must return true when verified process started before session note")
+	}
+}
+
 type stubAdapter struct{}
 
 func (stubAdapter) ElevationAvailable() bool                     { return false }

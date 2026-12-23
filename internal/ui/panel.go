@@ -131,8 +131,10 @@ type DesktopUI struct {
 	confirmRestartClaude  bool
 	confirmQuitWithClaude bool
 	confirmRestartUpdate  bool
-	cutOff                string // whom the quit or restart being confirmed cuts off, see cutOffByQuit
+	cutOff                string // whom the quit being confirmed cuts off, see cutOffByQuit
 	duetStopped           bool   // the quit being confirmed lets Claude Duet go on, which Furci has stopped
+	restartCutOff         string // whom the update restart being confirmed cuts off
+	restartDuetStopped    bool   // Claude Duet is stopped while confirming an update restart
 	openedLink            string // the copied link that triggerOpenBrowser opened last
 	restartPromptTitle    string
 	restartPromptBody     string
@@ -749,6 +751,22 @@ func (d *DesktopUI) Ready() {
 	}
 }
 
+// runTrayAction executes a tray/menu action on the UI thread and invalidates any open
+// window so state changes repaint immediately even when the window is already visible.
+func (d *DesktopUI) runTrayAction(fn func()) {
+	run := func() {
+		fn()
+		if d.win != nil && !d.win.IsDestroyed() {
+			d.win.Invalidate()
+		}
+	}
+	if mygo.App.IsReady() {
+		d.dispatchUI(run)
+		return
+	}
+	run()
+}
+
 // dispatchUI runs fn on the main thread, which owns all UI state, and redraws
 // the window if one is open. Background goroutines never mutate DesktopUI directly.
 func (d *DesktopUI) dispatchUI(fn func()) {
@@ -997,20 +1015,31 @@ func (d *DesktopUI) ShouldConfirmQuit() bool {
 }
 
 // quitWarning is the text of the dialogs that confirm a quit, or a restart into an update. The new
-// version takes over a stopped Claude Duet, so that this concerns a quit alone.
+// version takes over a stopped Claude Duet, so quitting warns that Duet will resume while restarting
+// explains that Duet stays paused until the updated version checks its exit.
 func (d *DesktopUI) quitWarning(restart bool) string {
-	const duet = "Claude Duet 正被 Furci 暂停。退出后它会恢复联网，可能用真实 IP 或受限地区的节点访问 Claude。要避免这样，请先按 Option + Command + Esc 强制退出 Claude Duet。"
-	switch {
-	case restart || !d.duetStopped:
-		return d.cutOffWarning(restart)
-	case d.cutOff == "":
-		return duet
+	const duetQuit = "Claude Duet 正被 Furci 暂停。退出后它会恢复联网，可能用真实 IP 或受限地区的节点访问 Claude。要避免这样，请先按 Option + Command + Esc 强制退出 Claude Duet。"
+	const duetRestart = "Claude Duet 正被 Furci 暂停，重启更新期间会保持暂停，待新版本启动后再自动核对出口。"
+	if restart {
+		if d.restartCutOff == "" && d.restartDuetStopped {
+			return duetRestart
+		}
+		return d.cutOffWarning(true)
 	}
-	return d.cutOffWarning(false) + "\n\n" + duet
+	if !d.duetStopped {
+		return d.cutOffWarning(false)
+	}
+	if d.cutOff == "" {
+		return duetQuit
+	}
+	return d.cutOffWarning(false) + "\n\n" + duetQuit
 }
 
 func (d *DesktopUI) cutOffWarning(restart bool) string {
 	who := d.cutOff
+	if restart && d.restartCutOff != "" {
+		who = d.restartCutOff
+	}
 	if who == "" {
 		who = "Claude"
 	}
@@ -1035,16 +1064,31 @@ func (d *DesktopUI) hasOpenModal() bool {
 		d.confirmRestartUpdate
 }
 
+func (d *DesktopUI) focusConfirmWindow() {
+	if !mygo.App.IsReady() {
+		return
+	}
+	if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
+		d.ShowWindow()
+	} else {
+		d.win.Invalidate()
+		mygo.App.Focus()
+	}
+}
+
 func (d *DesktopUI) requestQuit() {
-	if d.cutOff, d.duetStopped = d.cutOffByQuit(), d.quitResumesDuet(); d.cutOff != "" || d.duetStopped {
+	if d.quitting {
+		return
+	}
+	if d.confirmRestartUpdate || d.confirmQuitWithClaude {
+		d.focusConfirmWindow()
+		return
+	}
+	cutOff, duetStopped := d.cutOffByQuit(), d.quitResumesDuet()
+	if cutOff != "" || duetStopped {
+		d.cutOff, d.duetStopped = cutOff, duetStopped
 		d.confirmQuitWithClaude = true
-		if mygo.App.IsReady() {
-			if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
-				d.ShowWindow()
-			} else {
-				mygo.App.Focus()
-			}
-		}
+		d.focusConfirmWindow()
 		return
 	}
 	d.quitting = true
@@ -1086,7 +1130,9 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 			Type:    mygo.MenuItemRadio,
 			Checked: d.tzMode == val || (d.tzMode == "" && val == core.TimezoneAuto),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				d.triggerTimezoneChange(val)
+				d.runTrayAction(func() {
+					d.triggerTimezoneChange(val)
+				})
 			},
 		})
 	}
@@ -1102,7 +1148,9 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 			Type:    mygo.MenuItemRadio,
 			Checked: d.snap.ChannelMode != core.ChannelUpstream,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				d.triggerChannelChange(core.ChannelLocal)
+				d.runTrayAction(func() {
+					d.triggerChannelChange(core.ChannelLocal)
+				})
 			},
 		},
 		{
@@ -1110,22 +1158,30 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 			Type:    mygo.MenuItemRadio,
 			Checked: d.snap.ChannelMode == core.ChannelUpstream,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				if !d.snap.UpstreamConfigured {
-					d.page = pageNetwork
-					d.ShowWindow()
-					d.openUpstreamEditor()
-					return
-				}
-				d.triggerChannelChange(core.ChannelUpstream)
+				d.runTrayAction(func() {
+					if !d.snap.UpstreamConfigured {
+						d.page = pageNetwork
+						d.openUpstreamEditor()
+						if mygo.App.IsReady() {
+							d.ShowWindow()
+						}
+						return
+					}
+					d.triggerChannelChange(core.ChannelUpstream)
+				})
 			},
 		},
 		mygo.Separator(),
 		{
 			Label: "配置专属静态 IP…",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				d.page = pageNetwork
-				d.ShowWindow()
-				d.openUpstreamEditor()
+				d.runTrayAction(func() {
+					d.page = pageNetwork
+					d.openUpstreamEditor()
+					if mygo.App.IsReady() {
+						d.ShowWindow()
+					}
+				})
 			},
 		},
 	}
@@ -1134,7 +1190,9 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 		{Label: d.trayStatusLine(), Disabled: true},
 		mygo.Separator(),
 		{Label: toggleLabel, Click: func(*mygo.MenuItem, *mygo.Window) {
-			d.triggerToggle(!d.snap.Enabled)
+			d.runTrayAction(func() {
+				d.triggerToggle(!d.snap.Enabled)
+			})
 		}},
 		{Label: "连接通道", Submenu: chanItems},
 		{Label: "虚拟时区", Submenu: tzItems},
@@ -1143,32 +1201,46 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 			Type:    mygo.MenuItemCheckbox,
 			Checked: d.snap.AutoStart,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				d.triggerPolicyToggle("autoStart", !d.snap.AutoStart)
+				d.runTrayAction(func() {
+					d.triggerPolicyToggle("autoStart", !d.snap.AutoStart)
+				})
 			},
 		},
 		mygo.Separator(),
 		{Label: "安全打开 Claude", Click: func(*mygo.MenuItem, *mygo.Window) {
-			d.triggerOpenClaude()
+			d.runTrayAction(d.triggerOpenClaude)
 		}},
 		{Label: "登录 / 网页版", Click: func(*mygo.MenuItem, *mygo.Window) {
-			d.triggerOpenBrowser()
+			d.runTrayAction(d.triggerOpenBrowser)
 		}},
 		{Label: "打开 Duet（网页版）", Click: func(*mygo.MenuItem, *mygo.Window) {
-			d.triggerOpenDuet()
+			d.runTrayAction(d.triggerOpenDuet)
 		}},
-		profilesMenu(d.profiles, d.busy, d.triggerLaunchProfile),
+		profilesMenu(d.profiles, d.busy, func(id string) {
+			d.runTrayAction(func() {
+				d.triggerLaunchProfile(id)
+			})
+		}),
 		{Label: "运行防漏自检", Click: func(*mygo.MenuItem, *mygo.Window) {
-			d.page = pageDiag
-			d.ShowWindow()
-			d.triggerSelfTest()
+			d.runTrayAction(func() {
+				d.page = pageDiag
+				if mygo.App.IsReady() {
+					d.ShowWindow()
+				}
+				d.triggerSelfTest()
+			})
 		}},
 		{Label: "打开控制面板", Click: func(*mygo.MenuItem, *mygo.Window) {
-			d.ShowWindow()
+			d.runTrayAction(func() {
+				if mygo.App.IsReady() {
+					d.ShowWindow()
+				}
+			})
 		}},
 		mygo.Separator(),
 		d.trayUpdateItem(),
 		{Label: "退出 Furci", Click: func(*mygo.MenuItem, *mygo.Window) {
-			d.RequestQuit()
+			d.runTrayAction(d.requestQuit)
 		}},
 	})
 }
@@ -1212,7 +1284,7 @@ func (d *DesktopUI) trayUpdateItem() *mygo.MenuItem {
 		Label:  "重启并更新到 v" + ver,
 		Hidden: ver == "",
 		Click: func(*mygo.MenuItem, *mygo.Window) {
-			d.dispatchUI(d.triggerRestartToUpdate)
+			d.runTrayAction(d.triggerRestartToUpdate)
 		},
 	}
 }
@@ -1226,6 +1298,7 @@ func (d *DesktopUI) ShowWindow() {
 		win.Center()
 	}
 	win.Show()
+	win.Invalidate()
 	mygo.App.Focus()
 	if d.hasSnap && !d.busy && time.Since(d.snapAt) > 30*time.Second {
 		d.triggerRefresh()
@@ -1255,10 +1328,10 @@ func (d *DesktopUI) View(c *ui.Context) {
 		if c.Shortcut(ui.Cmd, ui.KeyW) || c.Shortcut(0, ui.KeyEscape) {
 			d.closeWindowToTray()
 		}
+		c.OnShortcut(ui.Cmd, ui.KeyQ, func() {
+			d.requestQuit()
+		})
 	}
-	c.OnShortcut(ui.Cmd, ui.KeyQ, func() {
-		d.requestQuit()
-	})
 	for i, e := range navOrder {
 		if c.Shortcut(ui.Cmd, ui.Key1+ui.Key(i)) {
 			d.page = e.id
@@ -2706,20 +2779,20 @@ func (d *DesktopUI) triggerCheckUpdate() {
 }
 
 // triggerRestartToUpdate restarts Furci into the update installed in the background,
-// asking for confirmation first when that cuts off a running Claude.
+// asking for confirmation first when that cuts off a running Claude or while Claude Duet is paused.
 func (d *DesktopUI) triggerRestartToUpdate() {
-	if d.busy {
+	if d.busy || d.quitting {
 		return
 	}
-	if d.cutOff = d.cutOffByQuit(); d.cutOff != "" {
+	if d.confirmQuitWithClaude || d.confirmRestartUpdate {
+		d.focusConfirmWindow()
+		return
+	}
+	cutOff, duetStopped := d.cutOffByQuit(), d.quitResumesDuet()
+	if cutOff != "" || duetStopped {
+		d.restartCutOff, d.restartDuetStopped = cutOff, duetStopped
 		d.confirmRestartUpdate = true
-		if mygo.App.IsReady() {
-			if d.win == nil || d.win.IsDestroyed() || !d.win.IsVisible() {
-				d.ShowWindow()
-			} else {
-				mygo.App.Focus()
-			}
-		}
+		d.focusConfirmWindow()
 		return
 	}
 	d.performRestartToUpdate()

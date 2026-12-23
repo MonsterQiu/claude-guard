@@ -607,14 +607,18 @@ func TestV151WinHelpersCrossPlatform(t *testing.T) {
 		t.Fatalf("CLI claude.exe leaked into Desktop run state: %+v", st)
 	}
 
-	// 5. CLI install under %LOCALAPPDATA%\Programs\claude\claude.exe must NOT be misclassified as Desktop.
+	// 5. CLI install under %LOCALAPPDATA%\Programs\claude\claude.exe and embedded MSIX
+	// claude-code CLI binaries must NOT be misclassified as Desktop.
 	for _, reject := range []string{
 		`C:\Users\alice\AppData\Local\Programs\claude\claude.exe`,
 		`C:\Users\alice\.local\bin\claude.exe`,
 		`C:\Tools\claude\claude.exe`,
+		`C:\Users\alice\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude-code\2.1.0\claude.exe`,
+		`C:\Program Files\WindowsApps\Claude_0.12.28.0_x64__pzs8sxrjxfjjc\resources\claude-code\claude.exe`,
+		`C:/Users/alice/AppData/Local/Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude/claude-code/claude.exe`,
 	} {
 		if isAnthropicDesktopImagePath(reject) {
-			t.Errorf("isAnthropicDesktopImagePath(%q) = true, want false (CLI/non-Desktop path)", reject)
+			t.Errorf("isAnthropicDesktopImagePath(%q) = true, want false (CLI/embedded claude-code path)", reject)
 		}
 	}
 	for _, accept := range []string{
@@ -623,10 +627,24 @@ func TestV151WinHelpersCrossPlatform(t *testing.T) {
 		`C:\Program Files (x86)\Claude\Claude.exe`,
 		`C:\Program Files\WindowsApps\Claude_0.12.28.0_x64__pzs8sxrjxfjjc\app\Claude.exe`,
 		`C:\Users\alice\AppData\Local\Microsoft\WindowsApps\Claude.exe`,
+		`C:\Users\alice\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\app\Claude.exe`,
 	} {
 		if !isAnthropicDesktopImagePath(accept) {
 			t.Errorf("isAnthropicDesktopImagePath(%q) = false, want true", accept)
 		}
+	}
+
+	// 5b. resolveWFPEnforcePaths replaces removed IDE paths when desired state is updated.
+	desktopExe := `C:\Users\alice\AppData\Local\AnthropicClaude\app-1.10.0\Claude.exe`
+	ideExe := `C:\Users\alice\.vscode\extensions\anthropic.claude-code-2.1.0\claude.exe`
+	replaced := resolveWFPEnforcePaths(
+		[]string{desktopExe, ideExe},
+		WFPDesiredState{Enabled: true, ClaudePaths: []string{desktopExe}},
+		true,
+		[]string{desktopExe},
+	)
+	if !reflect.DeepEqual(replaced, []string{desktopExe}) {
+		t.Fatalf("resolveWFPEnforcePaths must drop removed IDE path: got %v, want [%s]", replaced, desktopExe)
 	}
 
 	// 6. wfpDesiredCache must NOT cache transient parse/read failures as valid empty state.

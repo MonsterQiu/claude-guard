@@ -28,9 +28,10 @@ function run(urls) {
     $.CFNetworkCopyProxiesForAutoConfigurationScript(script, $.NSURL.URLWithString(url), null)) || null));
 }`
 
-// pacAnswers is what the PAC file at url answered for duetHosts.
+// pacAnswers is what the PAC file at url or inline js answered for duetHosts.
 type pacAnswers struct {
 	url  string
+	js   string
 	at   time.Time
 	says [][]OSProxyCandidate
 }
@@ -46,7 +47,7 @@ func (d *darwinAdapter) DuetRoute(ctx context.Context, fresh bool) duetRoute {
 	settings := parseDarwinProxySettings(string(out))
 	var says [][]OSProxyCandidate
 	if settings.pac {
-		if says, err = d.askPAC(ctx, settings.pacURL, fresh); err != nil {
+		if says, err = d.askPAC(ctx, settings.pacURL, settings.pacJS, fresh); err != nil {
 			return duetRoute{}
 		}
 	}
@@ -65,29 +66,44 @@ func (d *darwinAdapter) DuetRoute(ctx context.Context, fresh bool) duetRoute {
 	}
 	switch iface, tun := d.DetectTunInterface(); {
 	case tun:
-		last := &route
-		for last.Next != nil {
-			last = last.Next
+		for cur := &route; cur != nil; cur = cur.Alt {
+			last := cur
+			for last.Next != nil {
+				last = last.Next
+			}
+			if last.Kind == duetRouteDirect {
+				last.Kind = duetRouteTUN
+			}
 		}
-		last.Kind = duetRouteTUN
 	case route.Kind == duetRouteDirect && iface == "" && !hasDarwinIPv6Route(ctx):
 		return duetRoute{Kind: duetRouteNone}
 	}
 	return route
 }
 
-// askPAC returns what the PAC file at pacURL answers for each of duetHosts, or nothing if it cannot
-// be loaded: macOS goes on as if there were none then, too.
-func (d *darwinAdapter) askPAC(ctx context.Context, pacURL string, fresh bool) ([][]OSProxyCandidate, error) {
+// askPAC returns what the PAC file at pacURL or inline pacJS answers for each of duetHosts, or
+// nothing if it cannot be loaded: macOS goes on as if there were none then, too.
+func (d *darwinAdapter) askPAC(ctx context.Context, pacURL, pacJS string, fresh bool) ([][]OSProxyCandidate, error) {
+	pacURL = strings.TrimSpace(pacURL)
+	pacJS = strings.TrimSpace(pacJS)
+	if pacJS == "" && pacURL == "" {
+		return nil, nil
+	}
 	d.mu.Lock()
 	last := d.pac
 	d.mu.Unlock()
-	if !fresh && last.url == pacURL && time.Since(last.at) < pacMemory {
+	if !fresh && last.url == pacURL && last.js == pacJS && time.Since(last.at) < pacMemory {
 		return last.says, nil
 	}
-	text, err := fetchPAC(ctx, pacURL)
-	if err != nil {
-		return nil, ctx.Err()
+	var text []byte
+	if pacJS != "" {
+		text = ensureUTF8PAC([]byte(pacJS))
+	} else {
+		var err error
+		text, err = fetchPAC(ctx, pacURL)
+		if err != nil {
+			return nil, ctx.Err()
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, pacTimeout)
 	defer cancel()
@@ -106,7 +122,7 @@ func (d *darwinAdapter) askPAC(ctx context.Context, pacURL string, fresh bool) (
 		return nil, err
 	}
 	d.mu.Lock()
-	d.pac = pacAnswers{url: pacURL, at: time.Now(), says: says}
+	d.pac = pacAnswers{url: pacURL, js: pacJS, at: time.Now(), says: says}
 	d.mu.Unlock()
 	return says, nil
 }

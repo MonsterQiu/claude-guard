@@ -139,6 +139,7 @@ func connectClaude(t *testing.T, gateway int, host string) (code int, from strin
 // A proxy client moved to another node, by the user or by itself: Claude went on from there for up
 // to 30 seconds, and for good if only Claude's sites had moved, as the check asked for another site.
 func TestV160_NewConnectionsWaitForTheExit(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	p := startNodeProxy(t, map[string]string{"claude.ai": "US", "anthropic.com": "US", "claude.com": "US"})
 	gateway := startJudgedGateway(t, p)
 	expect := func(when, host string, wantCode int, wantFrom string) {
@@ -181,6 +182,7 @@ func TestV160_NewConnectionsWaitForTheExit(t *testing.T) {
 // While the proxy client restarts nobody tells, and it may come back on another node. That must not
 // count as "does not tell" for a while.
 func TestV160_ProxyClientRestartsOnAnotherNode(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	p := startNodeProxy(t, map[string]string{"claude.ai": "US"})
 	gateway := startJudgedGateway(t, p)
 	p.setDown(true)
@@ -197,6 +199,7 @@ func TestV160_ProxyClientRestartsOnAnotherNode(t *testing.T) {
 
 // Whether Claude is in use shows in what comes back from its sites, but not to Furci's own checks.
 func TestV160_ClaudeInUse(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	p := startNodeProxy(t, map[string]string{"claude.ai": "US"})
 	gw := NewLocalGatewayRelay(nil, nil)
 	gw.SetPinManualPort(p.port)
@@ -217,9 +220,14 @@ func TestV160_ClaudeInUse(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	open(probeHeader + ": 1\r\n")
+	open(probeHeader + ": " + probeToken + "\r\n")
 	if at := gw.HealthSnapshot().LastClaudeRxAt; !at.IsZero() {
 		t.Error("a check of Furci's own counts as use of Claude")
+	}
+	// A spoofed X-Furci-Probe value from another local process must NOT suppress LastClaudeRxAt.
+	open(probeHeader + ": 1\r\n")
+	if at := gw.HealthSnapshot().LastClaudeRxAt; time.Since(at) > time.Minute {
+		t.Errorf("spoofed probe header suppressed Claude activity tracking: LastClaudeRxAt=%v", at)
 	}
 	open("")
 	if at := gw.HealthSnapshot().LastClaudeRxAt; time.Since(at) > time.Minute {
@@ -229,6 +237,7 @@ func TestV160_ClaudeInUse(t *testing.T) {
 
 // Claude opens many connections at once, which share one question.
 func TestV160_ABurstAsksOnce(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	p := startNodeProxy(t, map[string]string{"claude.ai": "US"})
 	gateway := startJudgedGateway(t, p)
 	exitCheckFresh = time.Minute
@@ -248,6 +257,7 @@ func TestV160_ABurstAsksOnce(t *testing.T) {
 
 // Furci's own checks have to see a restricted exit, not to be kept from it.
 func TestV160_OwnChecksGetThrough(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	p := startNodeProxy(t, map[string]string{"claude.ai": "HK"})
 	gateway := startJudgedGateway(t, p)
 	connect := func(header http.Header) int {

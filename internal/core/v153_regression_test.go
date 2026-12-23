@@ -63,6 +63,7 @@ func newTestCert(t *testing.T, name string, isCA bool, issuer *testCert) testCer
 // Review 14: a server passed for the node pinned by certificate if it only sent the node's
 // certificate, which anyone can get from it, along with one of its own.
 func TestV153_PinIsOfTheServersOwnCertificate(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	node := newTestCert(t, "node", false, nil)
 	other := newTestCert(t, "another server", false, nil)
 	ca := newTestCert(t, "the seller", true, nil)

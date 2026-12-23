@@ -187,6 +187,7 @@ func TestUpstreamSNIAndSPKIPinSealKeyAndSnapshotTypes(t *testing.T) {
 }
 
 func TestClosedPortConnectProbeAndSOCKS5AuthDistinction(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	InvalidateProxyProtocolCache()
 	t.Cleanup(InvalidateProxyProtocolCache)
 
@@ -309,6 +310,7 @@ func TestClosedPortConnectProbeAndSOCKS5AuthDistinction(t *testing.T) {
 }
 
 func TestLocalProxyRegistryDiscoveryRankingAndFakeIPDNS(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	origPorts := CommonProxyPorts
 	CommonProxyPorts = nil
 	t.Cleanup(func() { CommonProxyPorts = origPorts })
@@ -552,6 +554,7 @@ func TestProbeStaggeredConcurrencyAuthFastFailAndDomainTraceDetailed(t *testing.
 }
 
 func TestLocalGatewayRelayBridgesSOCKS5AndSkipsBadPorts(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	origPorts := CommonProxyPorts
 	CommonProxyPorts = nil
 	t.Cleanup(func() { CommonProxyPorts = origPorts })
@@ -693,6 +696,7 @@ func TestLocalGatewayRelayBridgesSOCKS5AndSkipsBadPorts(t *testing.T) {
 }
 
 func TestRelayPlainHTTPWebSocketUpgradeAndStreamingFlush(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	// 1. Streaming SSE server: sends chunk 1, waits for gate, sends chunk 2.
 	chunk2Gate := make(chan struct{})
 	sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -823,6 +827,7 @@ func TestRelayPlainHTTPWebSocketUpgradeAndStreamingFlush(t *testing.T) {
 }
 
 func TestRelaySoftBlockCloseAllTunnelsAndZeroByteTelemetry(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	// Echo/hold target server for testing CloseAllTunnels and ZeroByteTunnels.
 	var dropSilent atomic.Bool
 	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -941,6 +946,7 @@ func TestRelaySoftBlockCloseAllTunnelsAndZeroByteTelemetry(t *testing.T) {
 }
 
 func TestRelayForgetLocalProxyExponentialBackoffAndAuthShortCircuit(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	r := NewRelayServer(UpstreamConfig{
 		Protocol: UpstreamProtoAuto,
 		Host:     "gate.isp.example",
@@ -1035,6 +1041,7 @@ func TestRelayForgetLocalProxyExponentialBackoffAndAuthShortCircuit(t *testing.T
 }
 
 func TestRelaySOCKS5SAndHTTPSWithSPKIPinAndAutoNegotiate(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	// Generate an in-memory self-signed ECDSA TLS certificate for testing SNI & SPKIPin.
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -1137,6 +1144,7 @@ func TestRelaySOCKS5SAndHTTPSWithSPKIPinAndAutoNegotiate(t *testing.T) {
 }
 
 func TestRelayRouteDirectBypassWithDirectDNSResolver(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "BYPASS_OK")
 	}))

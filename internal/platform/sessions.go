@@ -64,11 +64,16 @@ func liveSessions() map[string]int {
 	return live
 }
 
+// processStartFn queries process start time and liveness; tests replace it.
+var processStartFn = processStart
+
 // runsSince reports whether process pid is still the one that was there at the given time. A
-// process that started later was only given the same pid.
+// process that started later was only given the same pid. If the start time cannot be read (e.g.
+// Windows ERROR_ACCESS_DENIED when an elevated/SYSTEM process reused the PID), treat it as not
+// our user-level CLI/IDE session rather than letting a zero timestamp match forever.
 func runsSince(pid int, at time.Time) bool {
-	started, running := processStart(pid)
-	return running && started.Before(at.Add(5*time.Second))
+	started, running := processStartFn(pid)
+	return running && !started.IsZero() && started.Before(at.Add(5*time.Second))
 }
 
 // ClaudeSessions counts the Claudes in terminals and in editors that go online through this app.

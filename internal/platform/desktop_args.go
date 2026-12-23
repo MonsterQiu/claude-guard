@@ -2,6 +2,8 @@ package platform
 
 import (
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -91,17 +93,21 @@ func isDarwinBundleExecutableMatch(cmdStr, sub string) bool {
 		strings.ContainsAny(prefix, `"'`+";|") {
 		return false
 	}
-	return true
+	after := cmdStr[idx+len(sub):]
+	if strings.HasSuffix(sub, "/") {
+		return after != "" && after[0] != ' ' && after[0] != '\t'
+	}
+	return after == "" || after[0] == ' ' || after[0] == '\t'
 }
 
-func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []string, proxyPort int, proxyURL string) ClaudeDesktopRunState {
-	type darwinProc struct {
-		pid  int
-		ppid int
-		cmd  string
-	}
+type darwinPSProc struct {
+	pid  int
+	ppid int
+	cmd  string
+}
 
-	var procs []darwinProc
+func parseDarwinPSProcs(psOutput string, selfPID int) []darwinPSProc {
+	var procs []darwinPSProc
 	for _, rawLine := range strings.Split(psOutput, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
@@ -127,7 +133,49 @@ func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []s
 		if cmdStr == "" {
 			continue
 		}
-		procs = append(procs, darwinProc{pid: pid, ppid: ppid, cmd: cmdStr})
+		procs = append(procs, darwinPSProc{pid: pid, ppid: ppid, cmd: cmdStr})
+	}
+	return procs
+}
+
+func matchesDarwinBundleAny(cmdStr string, matchSubstrings []string) bool {
+	for _, sub := range matchSubstrings {
+		if isDarwinBundleExecutableMatch(cmdStr, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []string, proxyPort int, proxyURL string) ClaudeDesktopRunState {
+	procs := parseDarwinPSProcs(psOutput, selfPID)
+
+	protectedTree := make(map[int]bool)
+	for _, p := range procs {
+		if !matchesDarwinBundleAny(p.cmd, matchSubstrings) {
+			continue
+		}
+		if strings.Contains(p.cmd, "--type=") || strings.Contains(p.cmd, "crashpad") {
+			continue
+		}
+		if extractProxyServerArg(p.cmd) != "" {
+			protectedTree[p.pid] = true
+		}
+	}
+	if len(protectedTree) > 0 {
+		changed := true
+		for changed {
+			changed = false
+			for _, p := range procs {
+				if protectedTree[p.pid] {
+					continue
+				}
+				if p.ppid > 0 && protectedTree[p.ppid] {
+					protectedTree[p.pid] = true
+					changed = true
+				}
+			}
+		}
 	}
 
 	var st ClaudeDesktopRunState
@@ -136,14 +184,7 @@ func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []s
 	mainSet := make(map[int]bool)
 
 	for _, p := range procs {
-		matched := false
-		for _, sub := range matchSubstrings {
-			if isDarwinBundleExecutableMatch(p.cmd, sub) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
+		if !matchesDarwinBundleAny(p.cmd, matchSubstrings) {
 			continue
 		}
 		if strings.Contains(p.cmd, "--type=") || strings.Contains(p.cmd, "crashpad") {
@@ -154,10 +195,15 @@ func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []s
 			isolatedRoots[p.pid] = true
 			continue
 		}
+		proxyArg := extractProxyServerArg(p.cmd)
+		// Exempt descendant child processes of protected Claude Desktop instances
+		// (e.g. ELECTRON_RUN_AS_NODE=1 workers) from being flagged unprotected.
+		if proxyArg == "" && p.ppid > 0 && protectedTree[p.ppid] {
+			continue
+		}
 		st.MainRunning = true
 		st.MainPIDs = append(st.MainPIDs, p.pid)
 		mainSet[p.pid] = true
-		proxyArg := extractProxyServerArg(p.cmd)
 		if proxyArg == "" {
 			st.Unprotected = true
 			allMatch = false
@@ -207,17 +253,14 @@ func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []s
 // itself up or tidy up, and end. Meanwhile the Claude in use goes on.
 var squirrelHookRe = regexp.MustCompile(`--squirrel-(install|updated|obsolete|uninstall)\b`)
 
-// parseWindowsClaudeRunState parses tab-separated `ProcessId\tParentProcessId\tCommandLine`
-// lines from PowerShell Win32_Process for Anthropic Claude.exe instances.
-// When verifiedPIDs is non-nil, only PIDs present in that set are considered.
-func parseWindowsClaudeRunState(cimOutput string, selfPID int, verifiedPIDs map[int]bool, proxyPort int, proxyURL string) ClaudeDesktopRunState {
-	type winProc struct {
-		pid  int
-		ppid int
-		cmd  string
-	}
+type winCIMProc struct {
+	pid  int
+	ppid int
+	cmd  string
+}
 
-	var procs []winProc
+func parseWindowsCIMProcs(cimOutput string, selfPID int, verifiedPIDs map[int]bool) []winCIMProc {
+	var procs []winCIMProc
 	for _, rawLine := range strings.Split(cimOutput, "\n") {
 		line := strings.Trim(rawLine, " \r") // a command line that cannot be read leaves a tab at the end
 		if line == "" {
@@ -250,7 +293,41 @@ func parseWindowsClaudeRunState(cimOutput string, selfPID int, verifiedPIDs map[
 		if cmdStr == "" {
 			continue
 		}
-		procs = append(procs, winProc{pid: pid, ppid: ppid, cmd: cmdStr})
+		procs = append(procs, winCIMProc{pid: pid, ppid: ppid, cmd: cmdStr})
+	}
+	return procs
+}
+
+// parseWindowsClaudeRunState parses tab-separated `ProcessId\tParentProcessId\tCommandLine`
+// lines from PowerShell Win32_Process for Anthropic Claude.exe instances.
+// When verifiedPIDs is non-nil, only PIDs present in that set are considered.
+func parseWindowsClaudeRunState(cimOutput string, selfPID int, verifiedPIDs map[int]bool, proxyPort int, proxyURL string) ClaudeDesktopRunState {
+	procs := parseWindowsCIMProcs(cimOutput, selfPID, verifiedPIDs)
+
+	protectedTree := make(map[int]bool)
+	for _, p := range procs {
+		lower := strings.ToLower(p.cmd)
+		if strings.Contains(lower, "--type=") || strings.Contains(lower, "crashpad") || squirrelHookRe.MatchString(lower) {
+			continue
+		}
+		if extractProxyServerArg(p.cmd) != "" {
+			protectedTree[p.pid] = true
+		}
+	}
+	if len(protectedTree) > 0 {
+		changed := true
+		for changed {
+			changed = false
+			for _, p := range procs {
+				if protectedTree[p.pid] {
+					continue
+				}
+				if p.ppid > 0 && protectedTree[p.ppid] {
+					protectedTree[p.pid] = true
+					changed = true
+				}
+			}
+		}
 	}
 
 	var st ClaudeDesktopRunState
@@ -268,10 +345,15 @@ func parseWindowsClaudeRunState(cimOutput string, selfPID int, verifiedPIDs map[
 			isolatedRoots[p.pid] = true
 			continue
 		}
+		proxyArg := extractProxyServerArg(p.cmd)
+		// Exempt descendant child processes of protected Claude Desktop instances
+		// (e.g. ELECTRON_RUN_AS_NODE=1 workers) from being flagged unprotected.
+		if proxyArg == "" && p.ppid > 0 && protectedTree[p.ppid] {
+			continue
+		}
 		st.MainRunning = true
 		st.MainPIDs = append(st.MainPIDs, p.pid)
 		mainSet[p.pid] = true
-		proxyArg := extractProxyServerArg(p.cmd)
 		if proxyArg == "" {
 			st.Unprotected = true
 			allMatch = false
@@ -317,6 +399,238 @@ func parseWindowsClaudeRunState(cimOutput string, selfPID int, verifiedPIDs map[
 		slices.Sort(st.MainTreePIDs)
 	}
 	return st
+}
+
+// ClaudeProfileRunState summarizes currently running isolated Claude Desktop
+// processes for a specific --user-data-dir profile directory.
+type ClaudeProfileRunState struct {
+	Running      bool
+	SameProxy    bool
+	PIDs         []int
+	TreePIDs     []int
+	CurrentProxy string
+}
+
+func extractUserDataDirArg(cmdStr string) string {
+	const prefix = "--user-data-dir="
+	lower := strings.ToLower(cmdStr)
+	searchFrom := 0
+	for {
+		rel := strings.Index(lower[searchFrom:], prefix)
+		if rel < 0 {
+			return ""
+		}
+		idx := searchFrom + rel
+		if idx > 0 {
+			prev := cmdStr[idx-1]
+			if prev != ' ' && prev != '\t' && prev != '"' && prev != '\'' {
+				searchFrom = idx + len(prefix)
+				continue
+			}
+		}
+		var quoteChar byte
+		if idx > 0 && (cmdStr[idx-1] == '"' || cmdStr[idx-1] == '\'') {
+			quoteChar = cmdStr[idx-1]
+		}
+		rest := cmdStr[idx+len(prefix):]
+		if quoteChar == 0 && len(rest) > 0 && (rest[0] == '"' || rest[0] == '\'') {
+			quoteChar = rest[0]
+			rest = rest[1:]
+		}
+		if quoteChar != 0 {
+			if end := strings.IndexByte(rest, quoteChar); end >= 0 {
+				return strings.TrimSpace(rest[:end])
+			}
+			return strings.TrimSpace(rest)
+		}
+		end := len(rest)
+		for _, sep := range []string{" --", "\t--"} {
+			if pos := strings.Index(rest, sep); pos >= 0 && pos < end {
+				end = pos
+			}
+		}
+		return strings.TrimSpace(rest[:end])
+	}
+}
+
+func normalizeUserDataDirForCompare(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	p = strings.ReplaceAll(p, `\`, "/")
+	for strings.Contains(p, "//") {
+		p = strings.ReplaceAll(p, "//", "/")
+	}
+	if len(p) > 1 {
+		p = strings.TrimRight(p, "/")
+	}
+	return p
+}
+
+func sameUserDataDir(a, b string, caseInsensitive bool) bool {
+	na := normalizeUserDataDirForCompare(a)
+	nb := normalizeUserDataDirForCompare(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	eq := func(x, y string) bool {
+		if caseInsensitive {
+			return strings.EqualFold(x, y)
+		}
+		return x == y
+	}
+	if eq(na, nb) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	if errA == nil && errB == nil && ra != "" && rb != "" {
+		return eq(normalizeUserDataDirForCompare(ra), normalizeUserDataDirForCompare(rb))
+	}
+	return false
+}
+
+func parseDarwinClaudeProfileRunState(psOutput string, selfPID int, matchSubstrings []string, userDataDir string, proxyPort int, proxyURL string) ClaudeProfileRunState {
+	if strings.TrimSpace(userDataDir) == "" {
+		return ClaudeProfileRunState{}
+	}
+	procs := parseDarwinPSProcs(psOutput, selfPID)
+	var st ClaudeProfileRunState
+	allMatch := true
+	rootSet := make(map[int]bool)
+
+	for _, p := range procs {
+		if !matchesDarwinBundleAny(p.cmd, matchSubstrings) {
+			continue
+		}
+		if strings.Contains(p.cmd, "--type=") || strings.Contains(p.cmd, "crashpad") {
+			continue
+		}
+		dir := extractUserDataDirArg(p.cmd)
+		if !sameUserDataDir(dir, userDataDir, false) {
+			continue
+		}
+		st.Running = true
+		st.PIDs = append(st.PIDs, p.pid)
+		rootSet[p.pid] = true
+		proxyArg := extractProxyServerArg(p.cmd)
+		if proxyArg == "" {
+			allMatch = false
+			continue
+		}
+		if st.CurrentProxy == "" {
+			st.CurrentProxy = proxyArg
+		}
+		if !proxyServerMatches(proxyArg, proxyPort, proxyURL) {
+			allMatch = false
+			st.CurrentProxy = proxyArg
+		}
+	}
+
+	if st.Running {
+		slices.Sort(st.PIDs)
+		st.SameProxy = allMatch
+		treeSet := make(map[int]bool, len(rootSet))
+		for pid := range rootSet {
+			treeSet[pid] = true
+		}
+		changed := true
+		for changed {
+			changed = false
+			for _, p := range procs {
+				if treeSet[p.pid] {
+					continue
+				}
+				if p.ppid > 0 && treeSet[p.ppid] {
+					treeSet[p.pid] = true
+					changed = true
+				}
+			}
+		}
+		st.TreePIDs = make([]int, 0, len(treeSet))
+		for pid := range treeSet {
+			st.TreePIDs = append(st.TreePIDs, pid)
+		}
+		slices.Sort(st.TreePIDs)
+	}
+	return st
+}
+
+func parseWindowsClaudeProfileRunState(cimOutput string, selfPID int, verifiedPIDs map[int]bool, userDataDir string, proxyPort int, proxyURL string) ClaudeProfileRunState {
+	if strings.TrimSpace(userDataDir) == "" {
+		return ClaudeProfileRunState{}
+	}
+	procs := parseWindowsCIMProcs(cimOutput, selfPID, verifiedPIDs)
+	var st ClaudeProfileRunState
+	allMatch := true
+	rootSet := make(map[int]bool)
+
+	for _, p := range procs {
+		lower := strings.ToLower(p.cmd)
+		if strings.Contains(lower, "--type=") || strings.Contains(lower, "crashpad") || squirrelHookRe.MatchString(lower) {
+			continue
+		}
+		dir := extractUserDataDirArg(p.cmd)
+		if !sameUserDataDir(dir, userDataDir, true) {
+			continue
+		}
+		st.Running = true
+		st.PIDs = append(st.PIDs, p.pid)
+		rootSet[p.pid] = true
+		proxyArg := extractProxyServerArg(p.cmd)
+		if proxyArg == "" {
+			allMatch = false
+			continue
+		}
+		if st.CurrentProxy == "" {
+			st.CurrentProxy = proxyArg
+		}
+		if !proxyServerMatches(proxyArg, proxyPort, proxyURL) {
+			allMatch = false
+			st.CurrentProxy = proxyArg
+		}
+	}
+
+	if st.Running {
+		slices.Sort(st.PIDs)
+		st.SameProxy = allMatch
+		treeSet := make(map[int]bool, len(rootSet))
+		for pid := range rootSet {
+			treeSet[pid] = true
+		}
+		changed := true
+		for changed {
+			changed = false
+			for _, p := range procs {
+				if treeSet[p.pid] {
+					continue
+				}
+				if p.ppid > 0 && treeSet[p.ppid] {
+					treeSet[p.pid] = true
+					changed = true
+				}
+			}
+		}
+		st.TreePIDs = make([]int, 0, len(treeSet))
+		for pid := range treeSet {
+			st.TreePIDs = append(st.TreePIDs, pid)
+		}
+		slices.Sort(st.TreePIDs)
+	}
+	return st
+}
+
+func extractLoopbackPort(proxyURL string) int {
+	u, err := url.Parse(strings.TrimSpace(proxyURL))
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(u.Port())
+	if err != nil || p <= 0 || p > 65535 {
+		return 0
+	}
+	return p
 }
 
 func extractProxyServerArg(cmdStr string) string {

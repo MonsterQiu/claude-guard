@@ -7,6 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,13 +54,24 @@ type duetRoute struct {
 	// Next is the way macOS takes if Proxy does not lead to the site, as when its node is down.
 	// Without one, macOS gives up.
 	Next *duetRoute
+
+	// Alt carries the route of another host in duetHosts (e.g. api.anthropic.com) when its PAC or
+	// proxy route differs from claude.ai, so differing proxies or direct fallbacks are never dropped.
+	Alt *duetRoute
+}
+
+func (r duetRoute) fallsBackChain() bool {
+	for ; r.Next != nil; r = *r.Next {
+	}
+	return r.Kind == duetRouteDirect
 }
 
 // fallsBack reports whether Duet may go online directly once the proxies fail.
 func (r duetRoute) fallsBack() bool {
-	for ; r.Next != nil; r = *r.Next {
+	if r.fallsBackChain() {
+		return true
 	}
-	return r.Kind == duetRouteDirect
+	return r.Alt != nil && r.Alt.fallsBack()
 }
 
 // via names the route for the user, for "经%s…". It ends in a space where one belongs before the next word.
@@ -95,6 +110,7 @@ func (c OSProxyCandidate) label() string {
 type darwinProxySettings struct {
 	pac        bool // a PAC file is asked first
 	pacURL     string
+	pacJS      string             // inline ProxyAutoConfigJavaScript (e.g. from NEProxySettings)
 	fixed      []OSProxyCandidate // the proxies to try then, in this order. Furci's gateway may be one.
 	httpOnly   bool               // there is one for http sites, but none of these
 	exceptions []string           // hosts to reach without any of these
@@ -102,25 +118,9 @@ type darwinProxySettings struct {
 
 // parseDarwinProxySettings reads the output of `scutil --proxy`.
 func parseDarwinProxySettings(scutilOut string) darwinProxySettings {
-	values := make(map[string]string)
-	var s darwinProxySettings
-	depth, list := 0, ""
-	for line := range strings.Lines(scutilOut) {
-		line = strings.TrimSpace(line)
-		if line == "}" {
-			depth--
-			continue
-		}
-		key, value, _ := strings.Cut(line, " :")
-		value = strings.TrimSpace(value)
-		switch {
-		case strings.HasSuffix(line, "{"):
-			depth, list = depth+1, key
-		case depth == 1: // what is deeper is about one network interface
-			values[key] = value
-		case depth == 2 && list == "ExceptionsList":
-			s.exceptions = append(s.exceptions, value)
-		}
+	values, exceptions := parseScutilProxyDict(scutilOut)
+	s := darwinProxySettings{
+		exceptions: exceptions,
 	}
 	proxy := func(kind, scheme string) {
 		port, _ := strconv.Atoi(values[kind+"Port"])
@@ -132,19 +132,90 @@ func parseDarwinProxySettings(scutilOut string) darwinProxySettings {
 	proxy("HTTPS", "https")
 	proxy("SOCKS", "socks5")
 	s.httpOnly = values["HTTPEnable"] == "1" && len(s.fixed) == 0
-	s.pac, s.pacURL = values["ProxyAutoConfigEnable"] == "1", values["ProxyAutoConfigURLString"]
+	s.pac = values["ProxyAutoConfigEnable"] == "1"
+	s.pacURL = values["ProxyAutoConfigURLString"]
+	s.pacJS = strings.TrimSpace(values["ProxyAutoConfigJavaScript"])
 	return s
 }
 
-// excepts reports whether macOS reaches host without a proxy. As tried out, "claude.ai" in its list
-// stands for that host alone, "*.claude.ai" and ".claude.ai" for its subdomains alone, "*.ai" for
-// both, and "ai", "*claude*" and "*" for nothing.
+func matchExceptionLabels(pat, host []string) bool {
+	if len(pat) == 0 {
+		return len(host) == 0
+	}
+	if pat[0] == "*" {
+		for k := 1; k <= len(host); k++ {
+			if matchExceptionLabels(pat[1:], host[k:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(host) == 0 || pat[0] != host[0] {
+		return false
+	}
+	return matchExceptionLabels(pat[1:], host[1:])
+}
+
+func matchDarwinException(entry, host string) bool {
+	host = strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	entry = strings.TrimRight(strings.ToLower(strings.TrimSpace(entry)), ".")
+	if host == "" || entry == "" {
+		return false
+	}
+	if entry == host {
+		return true
+	}
+	if !strings.Contains(entry, ".") {
+		return false
+	}
+	if strings.HasPrefix(entry, ".") {
+		entry = "*" + entry
+	}
+	patLabels := strings.Split(entry, ".")
+	if len(patLabels) > 16 {
+		return false
+	}
+	hasWildcard := false
+	hasLiteral := false
+	for _, l := range patLabels {
+		if l == "" {
+			return false
+		}
+		if l == "*" {
+			hasWildcard = true
+		} else {
+			hasLiteral = true
+		}
+	}
+	if !hasWildcard || !hasLiteral {
+		return false
+	}
+	return matchExceptionLabels(patLabels, strings.Split(host, "."))
+}
+
+// excepts reports whether macOS reaches host without a proxy. It strips trailing dots (FQDN form),
+// matches exact hosts, leading subdomain wildcards ("*.ai", ".anthropic.com"), and middle/trailing
+// label wildcards ("claude.*", "*.anthropic.*", "api.anthropic.*"), while rejecting bare "*" or
+// dotless patterns like "ai" and "*claude*".
 func (s darwinProxySettings) excepts(host string) bool {
 	return slices.ContainsFunc(s.exceptions, func(entry string) bool {
-		entry = strings.ToLower(entry)
-		domain := strings.TrimPrefix(entry, "*")
-		return entry == host || strings.HasPrefix(domain, ".") && strings.HasSuffix(host, domain)
+		return matchDarwinException(entry, host)
 	})
+}
+
+func sameDuetRouteChain(a, b duetRoute) bool {
+	for {
+		if a.Kind != b.Kind || a.Proxy != b.Proxy || a.PAC != b.PAC || a.Cause != b.Cause {
+			return false
+		}
+		if a.Next == nil && b.Next == nil {
+			return true
+		}
+		if a.Next == nil || b.Next == nil {
+			return false
+		}
+		a, b = *a.Next, *b.Next
+	}
 }
 
 // route tells the way to duetHosts, as tried out on macOS: it asks the PAC file, then takes the
@@ -165,6 +236,24 @@ func (s darwinProxySettings) route(pac [][]OSProxyCandidate, answers func(OSProx
 		}
 		if i == 0 {
 			first = r
+			continue
+		}
+		if sameDuetRouteChain(first, r) {
+			continue
+		}
+		if r.fallsBackChain() && !first.fallsBackChain() && first.Kind == r.Kind && first.Proxy == r.Proxy && first.PAC == r.PAC {
+			first = r
+			continue
+		}
+		alt := r
+		if first.Alt == nil {
+			first.Alt = &alt
+		} else {
+			tail := first.Alt
+			for tail.Alt != nil {
+				tail = tail.Alt
+			}
+			tail.Alt = &alt
 		}
 	}
 	return first
@@ -246,9 +335,59 @@ func parsePACAnswers(out []byte) ([][]OSProxyCandidate, error) {
 	return hosts, nil
 }
 
-// fetchPAC loads a PAC file as macOS does, that is without a proxy. The text is always valid UTF-8.
+func ensureUTF8PAC(text []byte) []byte {
+	if utf8.Valid(text) {
+		return text
+	}
+	latin1 := make([]rune, len(text))
+	for i, b := range text {
+		latin1[i] = rune(b)
+	}
+	return []byte(string(latin1))
+}
+
+// fetchPAC loads a PAC file as macOS does, that is without a proxy, supporting http(s):// and
+// local file:// URLs. The returned text is always valid UTF-8.
 func fetchPAC(ctx context.Context, pacURL string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pacURL, nil)
+	const limit = 4 << 20 // those with a list of all blocked sites take a few hundred KB
+	rawURL := strings.TrimSpace(pacURL)
+	if u, err := url.Parse(rawURL); err == nil && strings.EqualFold(u.Scheme, "file") {
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			return nil, errors.New("unsupported remote file PAC host")
+		}
+		rawPath := u.Path
+		if runtime.GOOS == "windows" && len(rawPath) >= 3 && rawPath[0] == '/' &&
+			((rawPath[1] >= 'A' && rawPath[1] <= 'Z') || (rawPath[1] >= 'a' && rawPath[1] <= 'z')) &&
+			rawPath[2] == ':' {
+			rawPath = rawPath[1:]
+		}
+		p := filepath.Clean(filepath.FromSlash(rawPath))
+		if p == "" || !filepath.IsAbs(p) {
+			return nil, errors.New("invalid local PAC path")
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if !st.Mode().IsRegular() {
+			return nil, errors.New("PAC path is not a regular file")
+		}
+		text, err := io.ReadAll(io.LimitReader(f, limit+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(text) > limit {
+			return nil, errors.New("PAC file too large")
+		}
+		return ensureUTF8PAC(text), nil
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -261,19 +400,12 @@ func fetchPAC(ctx context.Context, pacURL string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, errors.New(resp.Status)
 	}
-	const limit = 4 << 20 // those with a list of all blocked sites take a few hundred KB
 	text, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	switch {
 	case err != nil:
 		return nil, err
 	case len(text) > limit:
 		return nil, errors.New("PAC file too large")
-	case utf8.Valid(text):
-		return text, nil
 	}
-	latin1 := make([]rune, len(text))
-	for i, b := range text {
-		latin1[i] = rune(b)
-	}
-	return []byte(string(latin1)), nil
+	return ensureUTF8PAC(text), nil
 }

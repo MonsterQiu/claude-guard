@@ -909,10 +909,13 @@ func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool 
 	signalWFPDesiredEvent()
 
 	w.mu.Lock()
-	w.closeWfpLocked()
+	prevEngine := w.wfpEngine
 	if engine, ok := openDynamicWFP(exePaths); ok {
 		w.wfpEngine = engine
-		w.wfpPathsSig = strings.Join(exePaths, "|")
+		w.wfpPathsSig = wfpPathsSignature(exePaths)
+		if prevEngine != 0 {
+			procFwpmEngineClose0.Call(prevEngine)
+		}
 		w.startInProcessWFPRescanLocked(exePaths)
 		selfExe := w.selfExe
 		w.mu.Unlock()
@@ -927,6 +930,10 @@ func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool 
 				}
 			}
 		}
+		return true
+	}
+	if prevEngine != 0 {
+		w.mu.Unlock()
 		return true
 	}
 	alive := w.helperAliveLocked()
@@ -956,10 +963,15 @@ func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool 
 }
 
 func (w *windowsAdapter) startInProcessWFPRescanLocked(basePaths []string) {
+	if w.wfpRescanStop != nil {
+		close(w.wfpRescanStop)
+		w.wfpRescanStop = nil
+	}
 	stopCh := make(chan struct{})
 	w.wfpRescanStop = stopCh
 	seed := append([]string(nil), basePaths...)
 	go func() {
+		var desiredCache wfpDesiredCache
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -967,12 +979,12 @@ func (w *windowsAdapter) startInProcessWFPRescanLocked(basePaths []string) {
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				candidates := append(append([]string(nil), seed...), w.discoverClaudePaths()...)
-				exePaths := validWFPExePaths(candidates)
+				desired, hasDesired := desiredCache.Get()
+				exePaths := resolveWFPEnforcePaths(seed, desired, hasDesired, w.discoverClaudePaths())
 				if len(exePaths) == 0 {
 					continue
 				}
-				sig := strings.Join(exePaths, "|")
+				sig := wfpPathsSignature(exePaths)
 				w.mu.Lock()
 				if w.wfpRescanStop != stopCh || w.wfpEngine == 0 {
 					w.mu.Unlock()
@@ -982,15 +994,13 @@ func (w *windowsAdapter) startInProcessWFPRescanLocked(basePaths []string) {
 					w.mu.Unlock()
 					continue
 				}
+				// Open replacement WFP engine BEFORE closing the previous handle so
+				// there is zero unprotected gap and a transient failure keeps the old filters live.
 				prevEngine := w.wfpEngine
-				w.wfpEngine = 0
-				procFwpmEngineClose0.Call(prevEngine)
 				if eng, ok := openDynamicWFP(exePaths); ok {
 					w.wfpEngine = eng
 					w.wfpPathsSig = sig
-				} else if eng, ok := openDynamicWFP(seed); ok {
-					w.wfpEngine = eng
-					w.wfpPathsSig = strings.Join(seed, "|")
+					procFwpmEngineClose0.Call(prevEngine)
 				}
 				w.mu.Unlock()
 			}
@@ -1018,6 +1028,7 @@ func openDynamicWFP(claudePaths []string) (uintptr, bool) {
 
 	var engine uintptr
 	r1, _, _ := procFwpmEngineOpen0.Call(0, rpcCAuthnWinnt, 0, uintptr(unsafe.Pointer(&sess)), uintptr(unsafe.Pointer(&engine)))
+	runtime.KeepAlive(&sess)
 	runtime.KeepAlive(namePtr)
 	if r1 != 0 || engine == 0 {
 		return 0, false
@@ -1032,6 +1043,7 @@ func openDynamicWFP(claudePaths []string) (uintptr, bool) {
 		weight:      0xFFFF,
 	}
 	rSub, _, _ := procFwpmSubLayerAdd0.Call(engine, uintptr(unsafe.Pointer(&subLayer)), 0)
+	runtime.KeepAlive(&subLayer)
 	runtime.KeepAlive(subNamePtr)
 	runtime.KeepAlive(subDescPtr)
 	if rSub != 0 {
@@ -1063,6 +1075,7 @@ func addDynamicAppFilters(engine uintptr, subLayerKey windows.GUID, exePath stri
 	}
 	var appBlob *fwpByteBlob
 	r1, _, _ := procFwpmGetAppId0.Call(uintptr(unsafe.Pointer(pathPtr)), uintptr(unsafe.Pointer(&appBlob)))
+	runtime.KeepAlive(pathPtr)
 	if r1 != 0 || appBlob == nil {
 		fmt.Fprintf(os.Stderr, "[furci/wfp] FwpmGetAppIdFromFileName0 failed (%s): 0x%x\n", exePath, r1)
 		return false
@@ -1074,6 +1087,7 @@ func addDynamicAppFilters(engine uintptr, subLayerKey windows.GUID, exePath stri
 	addFilter := func(label string, flt *fwpmFilter0) bool {
 		var id uint64
 		ret, _, _ := procFwpmFilterAdd0.Call(engine, uintptr(unsafe.Pointer(flt)), 0, uintptr(unsafe.Pointer(&id)))
+		runtime.KeepAlive(flt)
 		if ret != 0 {
 			fmt.Fprintf(os.Stderr, "[furci/wfp] FwpmFilterAdd0 failed (%s, %s): 0x%x\n", label, exePath, ret)
 			return false

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -428,7 +429,12 @@ func shellExecuteElevated(exePath string, args []string) (windows.Handle, error)
 		nShow:        swHide,
 	}
 	sei.cbSize = uint32(unsafe.Sizeof(sei))
-	if r1, _, e := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei))); r1 == 0 {
+	r1, _, e := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	runtime.KeepAlive(&sei)
+	runtime.KeepAlive(verb)
+	runtime.KeepAlive(file)
+	runtime.KeepAlive(params)
+	if r1 == 0 {
 		if e == errorCancelled {
 			return 0, fmt.Errorf("已取消管理员授权")
 		}
@@ -776,34 +782,45 @@ func RunWFPHolder(args []string) int {
 	}
 
 	adapter := &windowsAdapter{}
-	activeSig := strings.Join(exePaths, "|")
+	var desiredCache wfpDesiredCache
+	activeSig := wfpPathsSignature(exePaths)
+	desiredEvName, _ := windows.UTF16PtrFromString(WFPDesiredEventName)
+	desiredEv, _ := windows.OpenEvent(windows.SYNCHRONIZE, false, desiredEvName)
+	if desiredEv != 0 {
+		defer windows.CloseHandle(desiredEv)
+	}
 	handles := []windows.Handle{guard, stop}
+	if desiredEv != 0 {
+		handles = append(handles, desiredEv)
+	}
 	for {
 		res, err := windows.WaitForMultipleObjects(handles, false, 5000)
-		if err != nil || res != uint32(windows.WAIT_TIMEOUT) {
+		if err != nil {
 			break
 		}
-		// Periodically re-scan Claude paths every 5s so Squirrel app-* auto-updates
-		// receive WFP coverage automatically while the helper holds the session.
-		candidates := append(append([]string(nil), exePaths...), adapter.discoverClaudePaths()...)
-		curPaths := validWFPExePaths(candidates)
+		if res == uint32(windows.WAIT_OBJECT_0) || res == uint32(windows.WAIT_OBJECT_0)+1 {
+			break
+		}
+		// Re-scan Claude paths on WFPDesiredEventName signal or every 5s so Squirrel app-*
+		// updates and protectIDE policy updates take effect cleanly while the helper runs.
+		desired, hasDesired := desiredCache.Get()
+		curPaths := resolveWFPEnforcePaths(exePaths, desired, hasDesired, adapter.discoverClaudePaths())
 		if len(curPaths) == 0 {
 			continue
 		}
-		sig := strings.Join(curPaths, "|")
+		sig := wfpPathsSignature(curPaths)
 		if sig == activeSig {
 			continue
 		}
-		procFwpmEngineClose0.Call(engine)
-		engine = 0
+		// Open new dynamic WFP engine BEFORE closing the old handle so there is zero
+		// unprotected gap and any transient error keeps the existing filters live.
 		if newEng, ok := openDynamicWFP(curPaths); ok {
+			oldEng := engine
 			engine = newEng
 			activeSig = sig
-		} else if fallbackEng, ok := openDynamicWFP(exePaths); ok {
-			engine = fallbackEng
-			activeSig = strings.Join(exePaths, "|")
-		} else {
-			return 4
+			if oldEng != 0 {
+				procFwpmEngineClose0.Call(oldEng)
+			}
 		}
 	}
 	return 0
@@ -938,17 +955,20 @@ func RunWFPDaemon(args []string) int {
 		case wfpDaemonDrop:
 			dropFilters()
 		case wfpDaemonEnforce:
-			candidates := append([]string{}, desired.ClaudePaths...)
-			candidates = append(candidates, adapter.discoverClaudePaths()...)
-			exePaths := validWFPExePaths(candidates)
-			sig := strings.Join(exePaths, "|")
+			exePaths := resolveWFPEnforcePaths(nil, desired, hasDesired, adapter.discoverClaudePaths())
+			sig := wfpPathsSignature(exePaths)
 			if len(exePaths) == 0 {
 				dropFilters()
 			} else if engine == 0 || sig != activeSig {
-				dropFilters()
+				// Open new dynamic WFP engine BEFORE closing the old handle so updates never
+				// expose an unprotected gap and a transient failure preserves existing filters.
 				if eng, ok := openDynamicWFP(exePaths); ok {
+					oldEng := engine
 					engine = eng
 					activeSig = sig
+					if oldEng != 0 {
+						procFwpmEngineClose0.Call(oldEng)
+					}
 					_ = windows.SetEvent(activeEv)
 				}
 			}

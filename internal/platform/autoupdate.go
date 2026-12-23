@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"furci/internal/core"
@@ -70,22 +71,64 @@ func (c *Controller) startUpdateLoop() {
 	}()
 }
 
-// stopUpdateLoop ends the update loop. What it is doing may go on for a moment, and write to ~/.furci,
-// until the channel returned is closed.
+// manualUpdateState tracks manually started background update downloads for a Controller
+// so stopUpdateLoop (Shutdown / UninstallAll) cancels and joins them without adding fields to
+// Controller in platform.go.
+type manualUpdateState struct {
+	mu     sync.Mutex
+	wg     sync.WaitGroup
+	cancel context.CancelFunc
+	active bool
+}
+
+var manualUpdates sync.Map // map[*Controller]*manualUpdateState
+
+func (c *Controller) manualUpdateTracker(create bool) *manualUpdateState {
+	if v, ok := manualUpdates.Load(c); ok {
+		return v.(*manualUpdateState)
+	}
+	if !create {
+		return nil
+	}
+	st, _ := manualUpdates.LoadOrStore(c, &manualUpdateState{})
+	return st.(*manualUpdateState)
+}
+
+// stopUpdateLoop ends the update loop and any manually started update download. What they are
+// doing may go on for a moment, and write to ~/.furci, until the channel returned is closed.
 func (c *Controller) stopUpdateLoop() (ended <-chan struct{}) {
 	c.mu.Lock()
-	cancel, ended := c.cancelUpdates, c.updatesEnded
+	cancel, loopEnded := c.cancelUpdates, c.updatesEnded
 	c.cancelUpdates, c.updateKick, c.updateCtx = nil, nil, nil
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if ended == nil { // it never ran
+	var st *manualUpdateState
+	if v, ok := manualUpdates.LoadAndDelete(c); ok {
+		st = v.(*manualUpdateState)
+		st.mu.Lock()
+		if st.cancel != nil {
+			st.cancel()
+		}
+		st.mu.Unlock()
+	}
+	if loopEnded == nil && st == nil { // neither the loop nor a manual download ran
 		closed := make(chan struct{})
 		close(closed)
 		return closed
 	}
-	return ended
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if loopEnded != nil {
+			<-loopEnded
+		}
+		if st != nil {
+			st.wg.Wait()
+		}
+	}()
+	return done
 }
 
 // kickUpdates has the update loop check now, if it runs.
@@ -354,7 +397,7 @@ func (c *Controller) CheckAppUpdate(ctx context.Context) (core.UpdateCheckResult
 
 // StartAppUpdateDownload downloads and installs the newer release in the background, whether
 // automatic updates are on or not. The snapshots it publishes, and its notification, tell how it
-// goes; Shutdown stops it.
+// goes; Shutdown and UninstallAll cancel and wait for it via stopUpdateLoop.
 func (c *Controller) StartAppUpdateDownload() error {
 	cfg := core.LoadConfig()
 	manifestURL, pubKey := core.ResolveEffectiveUpdateSettings(cfg.UpdateURL, cfg.UpdatePublicKey)
@@ -364,19 +407,50 @@ func (c *Controller) StartAppUpdateDownload() error {
 	if pubKey == "" {
 		return core.ErrUpdateKeyMissing
 	}
-	c.mu.RLock()
-	ctx, busy := c.updateCtx, c.upd.installing
-	c.mu.RUnlock()
-	if busy {
+	c.mu.Lock()
+	if c.upd.checking || c.upd.installing {
+		c.mu.Unlock()
 		return errUpdateBusy
 	}
-	if ctx == nil { // no update loop (uninstalled, or a test)
-		ctx = context.Background()
+	parentCtx := c.updateCtx
+	if parentCtx == nil { // no update loop (uninstalled, or a test)
+		parentCtx = context.Background()
 	}
+	st := c.manualUpdateTracker(true)
+	st.mu.Lock()
+	if st.active {
+		st.mu.Unlock()
+		c.mu.Unlock()
+		return errUpdateBusy
+	}
+	dlCtx, dlCancel := context.WithCancel(parentCtx)
+	st.active = true
+	st.cancel = dlCancel
+	st.wg.Add(1)
+	st.mu.Unlock()
+	c.upd.checking = true
+	c.mu.Unlock()
+	c.publishUpdate()
+
 	go func() {
-		res, manifest, err := c.checkForUpdate(ctx, cfg, manifestURL, pubKey)
-		if err == nil && res.Available && manifest != nil {
-			_, _ = c.installUpdate(ctx, cfg, *manifest, pubKey)
+		defer func() {
+			dlCancel()
+			st.mu.Lock()
+			st.active = false
+			st.cancel = nil
+			st.mu.Unlock()
+			st.wg.Done()
+		}()
+		if dlCtx.Err() != nil {
+			c.mu.Lock()
+			c.upd.checking = false
+			c.mu.Unlock()
+			c.publishUpdate()
+			return
+		}
+		res, manifest, err := c.checkForUpdate(dlCtx, cfg, manifestURL, pubKey)
+		if err == nil && res.Available && manifest != nil && dlCtx.Err() == nil {
+			_, _ = c.installUpdate(dlCtx, cfg, *manifest, pubKey)
 		}
 	}()
 	return nil

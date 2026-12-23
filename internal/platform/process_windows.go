@@ -8,7 +8,8 @@ import (
 )
 
 // processStart returns when process pid started, and whether there is one. The time is zero if
-// it cannot be told.
+// it cannot be told (such as ERROR_ACCESS_DENIED for an elevated/SYSTEM process); callers that
+// check process identity across PID reuse must not treat a zero start time as a match.
 func processStart(pid int) (time.Time, bool) {
 	const stillActive = 259 // STILL_ACTIVE
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
@@ -22,6 +23,9 @@ func processStart(pid int) (time.Time, bool) {
 	}
 	var created, exited, kernel, user windows.Filetime
 	if windows.GetProcessTimes(h, &created, &exited, &kernel, &user) != nil {
+		return time.Time{}, true
+	}
+	if created.HighDateTime == 0 && created.LowDateTime == 0 {
 		return time.Time{}, true
 	}
 	return time.Unix(0, created.Nanoseconds()), true

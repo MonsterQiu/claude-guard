@@ -168,4 +168,104 @@ func TestParseWindowsClaudeRunState(t *testing.T) {
 			t.Fatalf("a process without a command line was taken for an unprotected Claude: %+v", st)
 		}
 	})
+
+	t.Run("ELECTRON_RUN_AS_NODE child of protected Claude is exempted from unprotected", func(t *testing.T) {
+		cim := strings.Join([]string{
+			`5000	100	"C:\Program Files\WindowsApps\Claude_1.0.0.0_x64__pzs8sxrjxfjjc\app\Claude.exe" --proxy-server=http://127.0.0.1:17890`,
+			`5001	5000	"C:\Program Files\WindowsApps\Claude_1.0.0.0_x64__pzs8sxrjxfjjc\app\Claude.exe" C:\Users\Demo\AppData\Local\Temp\worker.js`,
+			`5002	5001	"C:\Program Files\WindowsApps\Claude_1.0.0.0_x64__pzs8sxrjxfjjc\app\Claude.exe" C:\Users\Demo\AppData\Local\Temp\nested.js`,
+		}, "\n")
+		st := parseWindowsClaudeRunState(cim, 9999, nil, 17890, "http://127.0.0.1:17890")
+		if !st.MainRunning || !st.SameProxy || st.Unprotected {
+			t.Fatalf("descendants of protected Windows Claude must not be flagged unprotected: %+v", st)
+		}
+		if !slices.Equal(st.MainPIDs, []int{5000}) {
+			t.Fatalf("MainPIDs = %v, want [5000]", st.MainPIDs)
+		}
+		if !slices.Equal(st.MainTreePIDs, []int{5000, 5001, 5002}) {
+			t.Fatalf("MainTreePIDs = %v, want [5000 5001 5002]", st.MainTreePIDs)
+		}
+	})
+
+	t.Run("ELECTRON_RUN_AS_NODE child of protected isolated profile is exempted", func(t *testing.T) {
+		cim := strings.Join([]string{
+			`6000	100	"C:\Users\Demo\AppData\Local\AnthropicClaude\app-1.0.0\Claude.exe" --user-data-dir=C:\Users\Demo\.furci\profiles\work --proxy-server=http://127.0.0.1:17891`,
+			`6001	6000	"C:\Users\Demo\AppData\Local\AnthropicClaude\app-1.0.0\Claude.exe" worker.js`,
+		}, "\n")
+		st := parseWindowsClaudeRunState(cim, 9999, nil, 17890, "http://127.0.0.1:17890")
+		if st.MainRunning || st.Unprotected || !st.IsolatedRunning {
+			t.Fatalf("child of protected isolated profile must not be flagged unprotected main: %+v", st)
+		}
+	})
+}
+
+func TestDarwinBundleExecutableBoundaryAndProtectedDescendants(t *testing.T) {
+	subs := []string{"/Applications/Claude.app/Contents/MacOS/Claude", "/Claude.app/Contents/MacOS/Claude"}
+
+	// Sibling binaries in Contents/MacOS/ (e.g. ClaudeHelper, chrome-native-host, shipit) must NOT
+	// match /Claude.app/Contents/MacOS/Claude.
+	for _, reject := range []string{
+		"/Applications/Claude.app/Contents/MacOS/ClaudeHelper",
+		"/Applications/Claude.app/Contents/MacOS/Claude-Updater --check",
+		"/Applications/Claude.app/Contents/MacOS/chrome-native-host",
+		"/usr/bin/vim /Applications/Claude.app/Contents/MacOS/Claude",
+	} {
+		if isDarwinBundleExecutableMatch(reject, "/Claude.app/Contents/MacOS/Claude") {
+			t.Errorf("isDarwinBundleExecutableMatch(%q) = true, want false", reject)
+		}
+	}
+	for _, accept := range []string{
+		"/Applications/Claude.app/Contents/MacOS/Claude",
+		"/Applications/Claude.app/Contents/MacOS/Claude --proxy-server=http://127.0.0.1:17890",
+		"/Users/John Doe/Applications/Claude.app/Contents/MacOS/Claude -psn_0_123",
+	} {
+		if !isDarwinBundleExecutableMatch(accept, "/Claude.app/Contents/MacOS/Claude") {
+			t.Errorf("isDarwinBundleExecutableMatch(%q) = false, want true", accept)
+		}
+	}
+
+	ps := strings.Join([]string{
+		"1000 1 /Applications/Claude.app/Contents/MacOS/Claude --proxy-server=http://127.0.0.1:17890",
+		"1001 1000 /Applications/Claude.app/Contents/MacOS/Claude /tmp/mcp-worker.js",
+		"1002 1001 /Applications/Claude.app/Contents/MacOS/Claude /tmp/sub-worker.js",
+		"1003 1000 /Applications/Claude.app/Contents/MacOS/ClaudeHelper --daemon",
+		"1004 1 /Applications/Claude.app/Contents/MacOS/ClaudeExtra --standalone",
+	}, "\n")
+	st := parseDarwinClaudeRunState(ps, 9999, subs, 17890, "http://127.0.0.1:17890")
+	if !st.MainRunning || !st.SameProxy || st.Unprotected {
+		t.Fatalf("protected descendants and sibling binaries must not trigger Unprotected: %+v", st)
+	}
+	if !slices.Equal(st.MainPIDs, []int{1000}) {
+		t.Fatalf("MainPIDs = %v, want [1000]", st.MainPIDs)
+	}
+}
+
+func TestParseClaudeProfileRunStateAcrossPlatforms(t *testing.T) {
+	dir := "/Users/demo/.furci/profiles/work"
+	subs := []string{"/Applications/Claude.app/Contents/MacOS/Claude", "/Claude.app/Contents/MacOS/Claude"}
+	ps := strings.Join([]string{
+		"100 1 /Applications/Claude.app/Contents/MacOS/Claude --proxy-server=http://127.0.0.1:17890",
+		"200 1 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/demo/.furci/profiles/work --proxy-server=http://127.0.0.1:17891",
+		"201 200 /Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper --type=renderer",
+		"300 1 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/demo/.furci/profiles/other --proxy-server=http://127.0.0.1:17892",
+	}, "\n")
+
+	stSame := parseDarwinClaudeProfileRunState(ps, 9999, subs, dir, 17891, "http://127.0.0.1:17891")
+	if !stSame.Running || !stSame.SameProxy || !slices.Equal(stSame.TreePIDs, []int{200, 201}) {
+		t.Fatalf("expected same-proxy profile state [200 201], got %+v", stSame)
+	}
+	stDiff := parseDarwinClaudeProfileRunState(ps, 9999, subs, dir, 17895, "http://127.0.0.1:17895")
+	if !stDiff.Running || stDiff.SameProxy || stDiff.CurrentProxy != "http://127.0.0.1:17891" || !slices.Equal(stDiff.TreePIDs, []int{200, 201}) {
+		t.Fatalf("expected different-proxy profile state [200 201], got %+v", stDiff)
+	}
+
+	winDir := `C:\Users\Demo\.furci\profiles\work`
+	cim := strings.Join([]string{
+		`400	10	"C:\Users\Demo\AppData\Local\AnthropicClaude\Claude.exe" "--user-data-dir=C:\Users\Demo\.furci\profiles\work" --proxy-server=http://127.0.0.1:17891`,
+		`401	400	"C:\Users\Demo\AppData\Local\AnthropicClaude\Claude.exe" --type=renderer`,
+	}, "\n")
+	winDiff := parseWindowsClaudeProfileRunState(cim, 9999, nil, winDir, 17895, "http://127.0.0.1:17895")
+	if !winDiff.Running || winDiff.SameProxy || !slices.Equal(winDiff.TreePIDs, []int{400, 401}) {
+		t.Fatalf("expected Windows different-proxy profile state [400 401], got %+v", winDiff)
+	}
 }

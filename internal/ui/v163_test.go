@@ -129,3 +129,111 @@ func TestV163_ProblemsAreExplainedInFull(t *testing.T) {
 		}
 	}
 }
+
+// Regression test: upstreamModal with testResultCard shown at 720x520 (and 720x640) must never
+// collapse the scroll viewport or squish form input fields to H=0.
+func TestV164_UpstreamModalFieldsVisibleWithTestResultCard(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
+	testRes := &core.UpstreamTestResult{
+		OK:      true,
+		Problem: "节点延迟略高，可正常使用",
+		Fix:     "如感到卡顿，可切换其他美国住宅节点",
+		Exit: core.ExitInfo{
+			Reachable:     true,
+			CountryCode:   "US",
+			CountryName:   "美国",
+			MaskedIP:      "203.0.113.*",
+			NodeLabel:     "家庭住宅",
+			LatencyMillis: 245,
+		},
+		Purity: core.PurityResult{
+			Checked:      true,
+			Score:        88,
+			Grade:        "纯净",
+			NativeDetail: "原生 ISP 段，无高风险标记",
+		},
+	}
+	for _, size := range [][2]int{{minPanelWidth, minPanelHeight}, {minPanelWidth, PanelHeight}} {
+		d := &DesktopUI{
+			page:              pageNetwork,
+			snap:              sampleSnapshot(),
+			hasSnap:           true,
+			showUpstreamModal: true,
+			upBundled:         true,
+			upLabel:           "美西原生",
+			upHost:            "us-west.isp.example",
+			upPort:            "10002",
+			upUser:            "demo",
+			upTest:            testRes,
+			modalFeedback:     "测试已完成",
+			modalLevel:        1,
+		}
+		win := ui.NewTester(d.View, size[0], size[1])
+		for _, fieldLabel := range []string{"备注", "地址", "账号", "密码"} {
+			r, ok := win.Find(fieldLabel)
+			if !ok {
+				t.Fatalf("%dx%d: field label %q not found in upstreamModal", size[0], size[1], fieldLabel)
+			}
+			if r.H <= 0 {
+				t.Fatalf("%dx%d: field label %q collapsed to height %v", size[0], size[1], fieldLabel, r.H)
+			}
+		}
+		for _, inputName := range []string{"节点备注", "代理主机", "代理端口", "代理账号", "代理密码"} {
+			r, ok := win.Find(inputName)
+			if !ok {
+				t.Fatalf("%dx%d: input %q not found in upstreamModal", size[0], size[1], inputName)
+			}
+			if r.H <= 0 {
+				t.Fatalf("%dx%d: input %q collapsed to height %v", size[0], size[1], inputName, r.H)
+			}
+		}
+	}
+}
+
+// Regression test: quit and update-restart confirmation dialogs must not stack or corrupt each
+// other's cutOff text, and Cmd+Q must be suppressed while a modal is open.
+func TestV164_QuitAndUpdateRestartModalIsolation(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
+	s := sampleSnapshot()
+	s.Enabled = true
+	s.ClaudeAppRunning = true
+	s.UpdateReadyVersion = "1.6.4"
+
+	// 1. While confirmRestartUpdate is open, requestQuit must not stack confirmQuitWithClaude or overwrite restartCutOff.
+	d := &DesktopUI{snap: s, hasSnap: true}
+	d.triggerRestartToUpdate()
+	if !d.confirmRestartUpdate || d.restartCutOff == "" {
+		t.Fatalf("expected confirmRestartUpdate open with restartCutOff, got modal=%v cutOff=%q", d.confirmRestartUpdate, d.restartCutOff)
+	}
+	wantRestartCutOff := d.restartCutOff
+	d.snap.ClaudeAppRunning = false // even if Claude closes meanwhile, must not immediately quit behind open restart dialog
+	d.requestQuit()
+	if d.confirmQuitWithClaude || d.IsQuitting() {
+		t.Fatalf("requestQuit interfered with open confirmRestartUpdate: confirmQuit=%v quitting=%v", d.confirmQuitWithClaude, d.IsQuitting())
+	}
+	if d.restartCutOff != wantRestartCutOff {
+		t.Fatalf("restartCutOff clobbered: got %q, want %q", d.restartCutOff, wantRestartCutOff)
+	}
+
+	// 2. While confirmQuitWithClaude is open, triggerRestartToUpdate must not stack confirmRestartUpdate or bypass the modal.
+	d2 := &DesktopUI{snap: s, hasSnap: true}
+	d2.requestQuit()
+	if !d2.confirmQuitWithClaude || d2.cutOff == "" {
+		t.Fatalf("expected confirmQuitWithClaude open, got modal=%v cutOff=%q", d2.confirmQuitWithClaude, d2.cutOff)
+	}
+	wantQuitCutOff := d2.cutOff
+	d2.snap.ClaudeAppRunning = false
+	d2.triggerRestartToUpdate()
+	if d2.confirmRestartUpdate || d2.IsQuitting() {
+		t.Fatalf("triggerRestartToUpdate bypassed open confirmQuitWithClaude: confirmRestart=%v quitting=%v", d2.confirmRestartUpdate, d2.IsQuitting())
+	}
+	if d2.cutOff != wantQuitCutOff {
+		t.Fatalf("quit cutOff clobbered: got %q, want %q", d2.cutOff, wantQuitCutOff)
+	}
+
+	// 3. Restart warning when only Claude Duet is stopped explains Duet stays paused.
+	d3 := &DesktopUI{restartDuetStopped: true}
+	if msg := d3.quitWarning(true); !strings.Contains(msg, "Claude Duet") || !strings.Contains(msg, "保持暂停") {
+		t.Fatalf("unexpected restart warning for stopped Duet: %q", msg)
+	}
+}

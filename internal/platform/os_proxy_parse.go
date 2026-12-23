@@ -99,59 +99,130 @@ func firstLoopbackProxyPort(candidates []OSProxyCandidate) int {
 	return 0
 }
 
+func isScutilKeyIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// parseScutilProxyDict parses top-level (depth == 1) key/value pairs and the top-level
+// ExceptionsList array from `scutil --proxy`, ignoring nested `__SCOPED__` interface blocks
+// and safely preserving single- or multi-line inline ProxyAutoConfigJavaScript values.
+func parseScutilProxyDict(scutilOut string) (values map[string]string, exceptions []string) {
+	values = make(map[string]string)
+	depth := 0
+	seenRoot := false
+	list := ""
+	inPACJS := false
+	jsBraceDepth := 0
+	var pacJSBuf strings.Builder
+
+	for rawLine := range strings.Lines(scutilOut) {
+		lineNoEOL := strings.TrimRight(rawLine, "\r\n")
+		trimmed := strings.TrimSpace(lineNoEOL)
+
+		if inPACJS {
+			if jsBraceDepth <= 0 {
+				if lineNoEOL == "}" {
+					values["ProxyAutoConfigJavaScript"] = pacJSBuf.String()
+					inPACJS = false
+				} else if k, _, ok := strings.Cut(trimmed, " :"); ok && isScutilKeyIdent(strings.TrimSpace(k)) {
+					values["ProxyAutoConfigJavaScript"] = pacJSBuf.String()
+					inPACJS = false
+				}
+			}
+			if inPACJS {
+				pacJSBuf.WriteByte('\n')
+				pacJSBuf.WriteString(lineNoEOL)
+				jsBraceDepth += strings.Count(lineNoEOL, "{") - strings.Count(lineNoEOL, "}")
+				continue
+			}
+		}
+
+		if trimmed == "" {
+			continue
+		}
+		if trimmed == "}" {
+			if depth > 0 {
+				depth--
+			}
+			if depth < 2 {
+				list = ""
+			}
+			continue
+		}
+
+		key, value, hasColon := strings.Cut(trimmed, " :")
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if !hasColon {
+			if k2, v2, ok2 := strings.Cut(trimmed, ":"); ok2 && !strings.HasSuffix(trimmed, "{") {
+				key = strings.TrimSpace(k2)
+				value = strings.TrimSpace(v2)
+				hasColon = true
+			}
+		}
+
+		if (depth == 1 || (!seenRoot && depth == 0)) && hasColon && key == "ProxyAutoConfigJavaScript" {
+			pacJSBuf.Reset()
+			pacJSBuf.WriteString(value)
+			jsBraceDepth = strings.Count(value, "{") - strings.Count(value, "}")
+			inPACJS = true
+			values["ProxyAutoConfigJavaScript"] = value
+			continue
+		}
+		if strings.HasSuffix(trimmed, "{") {
+			depth++
+			seenRoot = true
+			if depth == 2 {
+				list = key
+			}
+			continue
+		}
+		if depth == 1 || (!seenRoot && depth == 0) {
+			if hasColon && key != "" {
+				values[key] = value
+			}
+		} else if depth == 2 && list == "ExceptionsList" && hasColon {
+			exceptions = append(exceptions, value)
+		}
+	}
+	if inPACJS {
+		values["ProxyAutoConfigJavaScript"] = pacJSBuf.String()
+	}
+	return values, exceptions
+}
+
 // darwinProxiesCoverHTTPS reports whether, by the output of `scutil --proxy`, programs that heed the
 // system's settings reach https sites through a proxy. One for http alone does not count.
 func darwinProxiesCoverHTTPS(scutilOut string) bool {
-	for line := range strings.Lines(scutilOut) {
-		key, value, _ := strings.Cut(line, ":")
-		switch strings.TrimSpace(key) {
-		case "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable":
-			if strings.TrimSpace(value) == "1" {
-				return true
-			}
-		}
-	}
-	return false
+	values, _ := parseScutilProxyDict(scutilOut)
+	return values["HTTPSEnable"] == "1" ||
+		values["SOCKSEnable"] == "1" ||
+		values["ProxyAutoConfigEnable"] == "1"
 }
 
 // parseDarwinScutilProxies parses `scutil --proxy` output into ordered proxy candidates.
 // HTTP/HTTPS entries are ordered before SOCKS5, real non-loopback hosts are preserved,
-// and Furci's own guard relay port range is excluded.
+// nested `__SCOPED__` interface blocks are ignored, and Furci's own guard relay port range is excluded.
 func parseDarwinScutilProxies(scutilOut string) []OSProxyCandidate {
-	var (
-		httpEn, httpsEn, socksEn       bool
-		httpHost, httpsHost, socksHost string
-		httpPort, httpsPort, socksPort int
-	)
-
-	for _, line := range strings.Split(scutilOut, "\n") {
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		k := strings.TrimSpace(parts[0])
-		v := strings.TrimSpace(parts[1])
-		switch k {
-		case "HTTPEnable":
-			httpEn = v == "1"
-		case "HTTPProxy":
-			httpHost = v
-		case "HTTPPort":
-			httpPort, _ = strconv.Atoi(v)
-		case "HTTPSEnable":
-			httpsEn = v == "1"
-		case "HTTPSProxy":
-			httpsHost = v
-		case "HTTPSPort":
-			httpsPort, _ = strconv.Atoi(v)
-		case "SOCKSEnable":
-			socksEn = v == "1"
-		case "SOCKSProxy":
-			socksHost = v
-		case "SOCKSPort":
-			socksPort, _ = strconv.Atoi(v)
-		}
-	}
+	values, _ := parseScutilProxyDict(scutilOut)
+	httpEn := values["HTTPEnable"] == "1"
+	httpHost := values["HTTPProxy"]
+	httpPort, _ := strconv.Atoi(values["HTTPPort"])
+	httpsEn := values["HTTPSEnable"] == "1"
+	httpsHost := values["HTTPSProxy"]
+	httpsPort, _ := strconv.Atoi(values["HTTPSPort"])
+	socksEn := values["SOCKSEnable"] == "1"
+	socksHost := values["SOCKSProxy"]
+	socksPort, _ := strconv.Atoi(values["SOCKSPort"])
 
 	var httpList, httpsList, socksList []OSProxyCandidate
 	if httpEn && validOSProxyPort(httpPort) {

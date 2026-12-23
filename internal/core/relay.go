@@ -3,7 +3,9 @@ package core
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -22,9 +24,43 @@ import (
 	"time"
 )
 
-// IsGuardRelayPort reports whether port falls inside Furci's dedicated loopback relay range.
+// probeToken is a per-process random 16-byte hex nonce required on X-Furci-Probe
+// CONNECT requests so unrelated local processes cannot bypass ExitJudge or suppress
+// lastClaudeRxAt accounting.
+var probeToken = newProbeToken()
+
+func newProbeToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// Fallback to monotonic time entropy if OS CSPRNG unexpectedly fails.
+		binary.LittleEndian.PutUint64(b[:8], uint64(time.Now().UnixNano()))
+		binary.LittleEndian.PutUint64(b[8:], uint64(time.Now().UnixNano())^0x9e3779b97f4a7c15)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func isValidProbeHeaderValue(v string) bool {
+	if v == "" || len(v) != len(probeToken) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(v), []byte(probeToken)) == 1
+}
+
+// activeRelayPorts tracks currently listening in-process RelayServer ports (including
+// ephemeral 127.0.0.1:0 fallback ports) so IsGuardRelayPort recognizes them too.
+var activeRelayPorts sync.Map // map[int]struct{}
+
+// IsGuardRelayPort reports whether port falls inside Furci's dedicated loopback relay range
+// or belongs to an active in-process RelayServer listener (including ephemeral fallback ports).
 func IsGuardRelayPort(port int) bool {
-	return port >= RelayPortStart && port <= RelayPortEnd
+	if port >= RelayPortStart && port <= RelayPortEnd {
+		return true
+	}
+	if port <= 0 || port > 65535 {
+		return false
+	}
+	_, ok := activeRelayPorts.Load(port)
+	return ok
 }
 
 // RelayBackendMode selects whether RelayServer forwards traffic to a dedicated static IP
@@ -262,6 +298,7 @@ type RelayServer struct {
 	primaryFailures          int
 	usingBackup              bool
 	backupSince              time.Time
+	primaryRecoveryProbing   bool
 	primaryRetryInterval     time.Duration
 	lastDialErr              error
 	lastChainPort            atomic.Int32
@@ -402,6 +439,7 @@ func (r *RelayServer) Start() (int, error) {
 	tcpAddr := ln.Addr().(*net.TCPAddr)
 	r.ln = ln
 	r.port = tcpAddr.Port
+	activeRelayPorts.Store(r.port, struct{}{})
 	r.lastDialErr = nil
 	r.lastUpstreamRxAt.Store(0)
 	r.consecDialFails.Store(0)
@@ -646,6 +684,7 @@ func (r *RelayServer) UpdateUpstream(u UpstreamConfig) {
 		r.primaryFailures = 0
 		r.usingBackup = false
 		r.backupSince = time.Time{}
+		r.primaryRecoveryProbing = false
 		r.routeStats = make(map[string]*routeHealthState)
 		r.activeRouteKey = ""
 		r.lastDialErr = nil
@@ -808,10 +847,14 @@ func (r *RelayServer) Stop() {
 	srv := r.srv
 	ln := r.ln
 	m := r.meter
+	oldPort := r.port
 	r.srv = nil
 	r.ln = nil
 	r.port = 0
 	r.mu.Unlock()
+	if oldPort > 0 {
+		activeRelayPorts.Delete(oldPort)
+	}
 
 	r.tunnelsMu.Lock()
 	r.stopped.Store(true)
@@ -898,7 +941,7 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 
 	epoch := r.tunnelEpoch.Load()
 	ctx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
-	ownProbe := req.Header.Get(probeHeader) != ""
+	ownProbe := isValidProbeHeaderValue(req.Header.Get(probeHeader))
 	upConn, err := r.dialTarget(ctx, target, !ownProbe)
 	cancel()
 	if err != nil {
@@ -907,6 +950,9 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 	}
 	if tracked, ok := upConn.(*healthTrackedConn); ok {
 		tracked.ownProbe = ownProbe
+		if tracked.switchedRoute {
+			epoch = tracked.epoch
+		}
 	}
 	upConn = r.activeMeter().WrapConn(upConn)
 
@@ -996,7 +1042,7 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 
 	outReq := req.Clone(req.Context())
 	outReq.RequestURI = ""
-	for _, h := range []string{"Proxy-Connection", "Proxy-Authenticate", "Proxy-Authorization", "Connection"} {
+	for _, h := range []string{"Proxy-Connection", "Proxy-Authenticate", "Proxy-Authorization", "Connection", probeHeader} {
 		outReq.Header.Del(h)
 	}
 
@@ -1007,6 +1053,9 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 			conn, err := r.dialTarget(ctx, addr, true)
 			if err != nil {
 				return nil, err
+			}
+			if tracked, ok := conn.(*healthTrackedConn); ok && tracked.switchedRoute {
+				epoch = tracked.epoch
 			}
 			wrapped := meter.WrapConn(conn)
 			if err := r.trackTunnel(epoch, wrapped); err != nil {
@@ -1068,6 +1117,9 @@ func (r *RelayServer) handlePlainWebSocketUpgrade(w http.ResponseWriter, req *ht
 		r.writeRelayError(w, err)
 		return
 	}
+	if tracked, ok := upConn.(*healthTrackedConn); ok && tracked.switchedRoute {
+		epoch = tracked.epoch
+	}
 	upConn = r.activeMeter().WrapConn(upConn)
 
 	hj, ok := w.(http.Hijacker)
@@ -1097,7 +1149,7 @@ func (r *RelayServer) handlePlainWebSocketUpgrade(w http.ResponseWriter, req *ht
 	}
 	outReq.URL.Scheme = ""
 	outReq.URL.Host = ""
-	for _, h := range []string{"Proxy-Connection", "Proxy-Authenticate", "Proxy-Authorization"} {
+	for _, h := range []string{"Proxy-Connection", "Proxy-Authenticate", "Proxy-Authorization", probeHeader} {
 		outReq.Header.Del(h)
 	}
 	if err := outReq.Write(upConn); err != nil {
@@ -1164,18 +1216,19 @@ func (r *RelayServer) wrapHealthConn(conn net.Conn, targetAddr, routeKey string,
 
 type healthTrackedConn struct {
 	net.Conn
-	relay      *RelayServer
-	epoch      uint64 // the relay's tunnelEpoch when this was dialed
-	toClaude   bool   // one of Claude's own sites, the only ones that tell on a route
-	ownProbe   bool   // a check of Furci's
-	routeKey   string
-	isBackup   bool
-	isChain    bool
-	localAddr  string
-	clientSent atomic.Int64
-	upstreamRx atomic.Int64
-	rxNoted    atomic.Bool
-	closed     atomic.Bool
+	relay         *RelayServer
+	epoch         uint64 // the relay's tunnelEpoch when this was dialed
+	switchedRoute bool   // true only when THIS dial itself triggered failover/failback CloseAllTunnels
+	toClaude      bool   // one of Claude's own sites, the only ones that tell on a route
+	ownProbe      bool   // a check of Furci's
+	routeKey      string
+	isBackup      bool
+	isChain       bool
+	localAddr     string
+	clientSent    atomic.Int64
+	upstreamRx    atomic.Int64
+	rxNoted       atomic.Bool
+	closed        atomic.Bool
 }
 
 func (c *healthTrackedConn) Read(p []byte) (int, error) {
@@ -1319,6 +1372,9 @@ func (r *RelayServer) noteRoutePayloadRx(routeKey string, toClaude, isBackup, is
 			st.refusals = 0
 			st.backoffUntil = time.Time{}
 		}
+		if !isBackup && !r.usingBackup {
+			r.primaryFailures = 0
+		}
 	}
 	if isChain {
 		if isBackup {
@@ -1428,17 +1484,14 @@ func (r *RelayServer) dialLocalGatewayTarget(ctx context.Context, targetAddr str
 		addr := prof.Addr()
 		rKey := "local:" + addr
 		started := time.Now()
-		var check *exitCheck
 		if checkExit {
-			check = r.checkExit(prof, targetAddr)
-		}
-		conn, err := dialViaLocalProxyProfile(ctx, prof, targetAddr)
-		if err == nil && check != nil {
-			if refusal := check.wait(ctx); refusal != nil {
-				_ = conn.Close()
-				return nil, refusal
+			if check := r.checkExit(prof, targetAddr); check != nil {
+				if refusal := check.wait(ctx); refusal != nil {
+					return nil, refusal
+				}
 			}
 		}
+		conn, err := dialViaLocalProxyProfile(ctx, prof, targetAddr)
 		if err == nil {
 			r.clearLocalProxyDialBackoff(rKey, addr)
 			r.lastChainPort.Store(int32(prof.Port))
@@ -1512,27 +1565,52 @@ func (r *RelayServer) dialUpstreamTarget(ctx context.Context, targetAddr string)
 
 	hasBackup := backup.IsValid()
 
-	// Sticky backup mode: stay on BackupUpstream until the 5-minute primary retry window elapses
+	// Sticky backup mode: stay on BackupUpstream until the 5-minute primary retry window elapses.
+	// Single-flight guard ensures only one concurrent Claude dial probes the primary so dials
+	// do not stampede or clobber a concurrent UpdateUpstream swap.
 	if usingBackup && hasBackup {
-		if !toClaude || now.Sub(backupSince) < retryInterval {
+		primaryKey := primary.Key()
+		shouldProbePrimary := false
+		if toClaude && now.Sub(backupSince) >= retryInterval {
+			r.mu.Lock()
+			if r.usingBackup && r.upstream.Key() == primaryKey && !r.primaryRecoveryProbing && time.Since(r.backupSince) >= retryInterval {
+				r.primaryRecoveryProbing = true
+				shouldProbePrimary = true
+			}
+			r.mu.Unlock()
+		}
+		if !shouldProbePrimary {
 			conn, err := r.dialSingleNode(ctx, backup, true, selfPort, targetAddr)
 			if err == nil || !isCallerCanceled(ctx) {
 				r.recordDialOutcome(err, targetAddr)
 			}
 			return conn, err
 		}
+
+		epochBeforeDial := r.tunnelEpoch.Load()
 		conn, err := r.dialSingleNode(ctx, primary, false, selfPort, targetAddr)
 		if err == nil {
-			r.notePrimaryReachedClaude()
+			if failedBack := r.notePrimaryReachedClaudeForKey(primaryKey, true); failedBack {
+				if tracked, ok := conn.(*healthTrackedConn); ok && r.tunnelEpoch.Load() == epochBeforeDial+1 {
+					tracked.epoch = epochBeforeDial + 1
+					tracked.switchedRoute = true
+				}
+			}
 			r.recordDialResult(nil)
 			return conn, nil
 		}
 		if isCallerCanceled(ctx) {
+			r.mu.Lock()
+			r.primaryRecoveryProbing = false
+			r.mu.Unlock()
 			return nil, err
 		}
 		r.mu.Lock()
-		r.usingBackup = true
-		r.backupSince = time.Now()
+		r.primaryRecoveryProbing = false
+		if r.upstream.Key() == primaryKey && r.backup.IsValid() {
+			r.usingBackup = true
+			r.backupSince = time.Now()
+		}
 		r.mu.Unlock()
 		if ctx.Err() != nil {
 			r.recordDialResult(err)
@@ -1546,10 +1624,14 @@ func (r *RelayServer) dialUpstreamTarget(ctx context.Context, targetAddr string)
 	}
 
 	// Normal mode: 100% sticky to primary static IP
+	primaryKey := primary.Key()
 	conn, err := r.dialSingleNode(ctx, primary, false, selfPort, targetAddr)
 	if err == nil {
-		if toClaude {
-			r.notePrimaryReachedClaude()
+		// Only reset primaryFailures on dial success when there is no active primary
+		// blackhole streak; optimistic CONNECT 200 on a blackholed primary must not
+		// clear zero-byte primaryFailures (real payload bytes clear it via noteRoutePayloadRx).
+		if toClaude && r.zeroByteTunnels.Load() == 0 {
+			r.notePrimaryReachedClaudeForKey(primaryKey, false)
 		}
 		r.recordDialResult(nil)
 		return conn, nil
@@ -1564,24 +1646,42 @@ func (r *RelayServer) dialUpstreamTarget(ctx context.Context, targetAddr string)
 	}
 
 	r.mu.Lock()
-	r.primaryFailures++
-	fails := r.primaryFailures
-	shouldFailover := hasBackup && fails >= defaultPrimaryFailoverThreshold
-	if shouldFailover {
-		r.usingBackup = true
-		r.backupSince = time.Now()
-		r.routeGeneration.Add(1)
+	var transitionedToBackup bool
+	var alreadyUsingBackup bool
+	if r.upstream.Key() == primaryKey {
+		if r.usingBackup && r.backup.IsValid() {
+			alreadyUsingBackup = true
+		} else {
+			r.primaryFailures++
+			fails := r.primaryFailures
+			if hasBackup && r.backup.IsValid() && !r.usingBackup && fails >= defaultPrimaryFailoverThreshold {
+				r.usingBackup = true
+				r.backupSince = time.Now()
+				r.routeGeneration.Add(1)
+				transitionedToBackup = true
+			}
+		}
 	}
 	r.mu.Unlock()
 
-	if shouldFailover {
+	if transitionedToBackup {
+		r.CloseAllTunnels()
 		AppendEvent("warn", "主静态 IP 连续异常，已切换备用节点", backup.MaskedSummary())
+	}
+	if transitionedToBackup || alreadyUsingBackup {
 		if ctx.Err() != nil {
 			r.recordDialResult(err)
 			return nil, err
 		}
+		epochBeforeBackupDial := r.tunnelEpoch.Load()
 		bConn, bErr := r.dialSingleNode(ctx, backup, true, selfPort, targetAddr)
 		if bErr == nil {
+			if transitionedToBackup {
+				if tracked, ok := bConn.(*healthTrackedConn); ok && r.tunnelEpoch.Load() == epochBeforeBackupDial {
+					tracked.epoch = epochBeforeBackupDial
+					tracked.switchedRoute = true
+				}
+			}
 			r.recordDialResult(nil)
 			return bConn, nil
 		}
@@ -1595,16 +1695,36 @@ func (r *RelayServer) dialUpstreamTarget(ctx context.Context, targetAddr string)
 	return nil, err
 }
 
-// notePrimaryReachedClaude puts the primary node, which just reached Claude, back in use.
-func (r *RelayServer) notePrimaryReachedClaude() {
+// notePrimaryReachedClaudeForKey puts the primary node, which just reached Claude, back in use
+// if primaryKey still matches the configured primary upstream, cutting stale backup tunnels on failback.
+func (r *RelayServer) notePrimaryReachedClaudeForKey(primaryKey string, clearRecoveryProbe bool) bool {
 	r.mu.Lock()
-	r.primaryFailures = 0
-	if r.usingBackup {
-		r.usingBackup = false
-		r.backupSince = time.Time{}
-		r.routeGeneration.Add(1)
+	if clearRecoveryProbe {
+		r.primaryRecoveryProbing = false
+	}
+	failedBack := false
+	if r.upstream.Key() == primaryKey {
+		r.primaryFailures = 0
+		if r.usingBackup {
+			r.usingBackup = false
+			r.backupSince = time.Time{}
+			r.routeGeneration.Add(1)
+			failedBack = true
+		}
 	}
 	r.mu.Unlock()
+	if failedBack {
+		r.CloseAllTunnels()
+	}
+	return failedBack
+}
+
+// notePrimaryReachedClaude puts the primary node, which just reached Claude, back in use.
+func (r *RelayServer) notePrimaryReachedClaude() {
+	r.mu.RLock()
+	pk := r.upstream.Key()
+	r.mu.RUnlock()
+	r.notePrimaryReachedClaudeForKey(pk, false)
 }
 
 // DialUpstream connects to addr through the active backend (dedicated IP or local gateway),
@@ -1615,6 +1735,9 @@ func (r *RelayServer) DialUpstream(ctx context.Context, _ string, addr string) (
 }
 
 func (r *RelayServer) noteRouteZeroByte(routeKey string, isBackup, isChain bool, localAddr string) {
+	var transitionedToBackup bool
+	var backupSummary string
+
 	r.mu.Lock()
 	if r.routeStats == nil {
 		r.routeStats = make(map[string]*routeHealthState)
@@ -1630,6 +1753,16 @@ func (r *RelayServer) noteRouteZeroByte(routeKey string, isBackup, isChain bool,
 		if !isChain && localAddr == "" {
 			st.backoffUntil = time.Now().Add(directRouteZeroByteBackoff)
 		}
+		if r.backendMode != BackendLocalAuto && !isBackup && !r.usingBackup {
+			r.primaryFailures++
+			if r.backup.IsValid() && r.primaryFailures >= defaultPrimaryFailoverThreshold {
+				r.usingBackup = true
+				r.backupSince = time.Now()
+				r.routeGeneration.Add(1)
+				transitionedToBackup = true
+				backupSummary = r.backup.MaskedSummary()
+			}
+		}
 	}
 	r.mu.Unlock()
 
@@ -1640,6 +1773,10 @@ func (r *RelayServer) noteRouteZeroByte(routeKey string, isBackup, isChain bool,
 		if localAddr != "" {
 			r.markLocalProxyBackoff(localAddr)
 		}
+	}
+	if transitionedToBackup {
+		r.CloseAllTunnels()
+		AppendEvent("warn", "主静态 IP 连续黑洞无回包，已切换备用节点", backupSummary)
 	}
 }
 
@@ -2447,6 +2584,7 @@ func (r *RelayServer) dialAutoNegotiateWithCarrier(
 ) (net.Conn, error) {
 	// If port is 443/8443 or SNI/SPKIPin is configured, probe TLS-encrypted protocols first.
 	tlsPinned := strings.TrimSpace(u.SNI) != "" || strings.TrimSpace(u.SPKIPin) != ""
+	hasCreds := u.Username != "" || u.Password != ""
 	if shouldTryTLSAuto(u) {
 		tlsCtx, cancelTLS := context.WithTimeout(ctx, 6500*time.Millisecond)
 		carrier, dialErr := carrierFn(tlsCtx)
@@ -2478,14 +2616,15 @@ func (r *RelayServer) dialAutoNegotiateWithCarrier(
 					r.cacheDetectedProto(isBackup, chainPort, UpstreamProtoSOCKS5S)
 					return sConn, nil
 				}
-				if isProxyAuthError(sErr) {
+				if nodeAnswered(sErr) {
 					return nil, sErr
 				}
-				// If SNI/SPKIPin was explicitly configured, never silently downgrade to plaintext.
-				if tlsPinned {
+				// Once TLS handshake succeeded on 443/8443 and credentials are present, site error occurred,
+				// or TLS is pinned, never silently downgrade to plaintext TCP.
+				if tlsPinned || hasCreds || isSiteError(hErr) {
 					return nil, fmt.Errorf("连接加密专属 IP 失败 (HTTPS: %w; SOCKS5S: %w)", hErr, sErr)
 				}
-			} else if tlsPinned {
+			} else if tlsPinned || hasCreds || isSiteError(hErr) {
 				return nil, fmt.Errorf("连接加密专属 IP 失败 (HTTPS: %w; SOCKS5S: %w)", hErr, sDialErr)
 			}
 		} else {
@@ -2523,7 +2662,7 @@ func (r *RelayServer) dialAutoNegotiateWithCarrier(
 		r.cacheDetectedProto(isBackup, chainPort, firstProto)
 		return conn, nil
 	}
-	if isProxyAuthError(err) {
+	if nodeAnswered(err) {
 		return nil, err
 	}
 	if ctx.Err() != nil {
@@ -2539,7 +2678,7 @@ func (r *RelayServer) dialAutoNegotiateWithCarrier(
 		r.cacheDetectedProto(isBackup, chainPort, secondProto)
 		return sConn, nil
 	}
-	if isProxyAuthError(sErr) {
+	if nodeAnswered(sErr) {
 		return nil, sErr
 	}
 	return nil, fmt.Errorf("连接专属 IP 失败 (%s: %w; %s: %w)", strings.ToUpper(firstProto), err, strings.ToUpper(secondProto), sErr)
@@ -2839,6 +2978,10 @@ func (r *RelayServer) ForgetLocalProxy() {
 	r.localProxyBackoff = make(map[string]time.Time)
 	r.zeroByteTunnels.Store(0)
 	r.mu.Unlock()
+
+	r.exitChecksMu.Lock()
+	clear(r.exitChecks)
+	r.exitChecksMu.Unlock()
 
 	if r.registry != nil {
 		r.registry.Invalidate()
@@ -3198,6 +3341,11 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
+// spliceHalfCloseDeadline bounds how long spliceBidirectional waits for the opposite side
+// after one direction finishes and half-closes, preventing silent blackholes or stalled
+// optimistic-200 tunnels from leaking sockets/goroutines and defeating zero-byte accounting.
+var spliceHalfCloseDeadline = 15 * time.Second
+
 func spliceBidirectional(a, b net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -3206,6 +3354,9 @@ func spliceBidirectional(a, b net.Conn) {
 		_, _ = io.Copy(dst, src)
 		if cw, ok := dst.(closeWriter); ok {
 			_ = cw.CloseWrite()
+		}
+		if d := spliceHalfCloseDeadline; d > 0 {
+			_ = dst.SetReadDeadline(time.Now().Add(d))
 		}
 	}
 	go pipe(a, b)

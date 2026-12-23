@@ -425,3 +425,78 @@ func TestWatchdogThawProbeThrottlingAndRelayBudgets(t *testing.T) {
 		t.Fatalf("due frozen tick must probe and thaw: countryCalls=%d frozen=%v thaws=%d", countryCalls, ctrl.isFrozen(), adapter.thaws)
 	}
 }
+
+func TestShutdownPreservesDesktopFreezeOnUpdateRestart(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
+
+	// Update restart while frozen MUST preserve ClaudeFrozenMark and skip ThawClaudeDesktop().
+	adpUpdate := &mockWatchdogAdapter{}
+	ctrlUpdate := &Controller{adapter: adpUpdate, profileRelays: map[string]*core.RelayServer{}}
+	ctrlUpdate.markFrozen("受限区急停")
+	ctrlUpdate.RestartIntoUpdate()
+	ctrlUpdate.Shutdown()
+	if adpUpdate.thaws != 0 {
+		t.Fatalf("P1-6 regression: update restart must not thaw frozen Claude Desktop, thaws=%d", adpUpdate.thaws)
+	}
+	if reason, ok := core.ClaudeFrozenMark(); !ok || reason != "受限区急停" {
+		t.Fatalf("P1-6 regression: update restart must preserve ClaudeFrozenMark, ok=%v reason=%q", ok, reason)
+	}
+
+	// Normal Shutdown (not update restart) MUST thaw and clear ClaudeFrozenMark.
+	adpQuit := &mockWatchdogAdapter{}
+	ctrlQuit := &Controller{adapter: adpQuit, profileRelays: map[string]*core.RelayServer{}}
+	ctrlQuit.markFrozen("受限区急停")
+	ctrlQuit.Shutdown()
+	if adpQuit.thaws != 1 {
+		t.Fatalf("normal Shutdown must thaw Claude Desktop, thaws=%d", adpQuit.thaws)
+	}
+	if _, ok := core.ClaudeFrozenMark(); ok {
+		t.Fatal("normal Shutdown must clear ClaudeFrozenMark")
+	}
+}
+
+func TestStopWatchdogJoinsLoopAndCancelledCtxNeverFreezes(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
+
+	port := listenLoopback(t)
+	cfg := core.DefaultConfig()
+	cfg.Enabled = true
+	cfg.AutoPort = false
+	cfg.CustomPort = port
+	cfg.BlockRestrictedRegions = true
+	if err := core.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	adp := &mockWatchdogAdapter{}
+	ctrl := &Controller{
+		adapter:       adp,
+		profileRelays: map[string]*core.RelayServer{},
+	}
+
+	// Cancelled context before freezeOnWatchdogExit must never freeze or mark frozen.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ctrl.freezeOnWatchdogExit(cancelledCtx, exitIn("HK", "203.0.113.10"))
+	if adp.freezes != 0 || ctrl.isFrozen() {
+		t.Fatalf("cancelled ctx must not freeze Claude Desktop: freezes=%d frozen=%v", adp.freezes, ctrl.isFrozen())
+	}
+
+	// ensureWatchdogRunning + stopWatchdog cleanly joins watchdogLoop without leaving watchdogDone open.
+	ctrl.adapter = &gatewayTestAdapter{appRunning: false}
+	ctrl.ensureWatchdogRunning()
+	ctrl.mu.RLock()
+	done := ctrl.watchdogDone
+	ctrl.mu.RUnlock()
+	if done == nil {
+		t.Fatal("expected watchdogDone channel created")
+	}
+	ctrl.stopWatchdog()
+	select {
+	case <-done:
+	default:
+		t.Fatal("stopWatchdog returned before watchdogLoop exited")
+	}
+}

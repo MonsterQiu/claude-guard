@@ -64,6 +64,10 @@ type mainDesktopTerminator interface {
 	TerminateMainClaudeDesktop(appPath string, proxyPort int, proxyURL string) bool
 }
 
+type isolatedDesktopLauncher interface {
+	LaunchIsolatedClaudeDesktopSafe(appPath string, userDataDir string, proxyPort int, proxyURL string, effectiveTZ string, localeAlign bool) error
+}
+
 type ideWrapperExecutor interface {
 	ExecProtectedClaudeIDEWithProto(realClaude string, args []string, proxyPort int, proto core.ProxyProtocol, effectiveTZ string, localeAlign bool, keepAliveProcess bool) int
 }
@@ -266,6 +270,7 @@ type Controller struct {
 	wfpLocked         bool
 	watchdogRun       bool
 	cancelWatch       context.CancelFunc
+	watchdogDone      chan struct{}
 	cancelUpkeep      context.CancelFunc
 	lastTakeover      time.Time
 	lastSnapshot      core.StatusSnapshot
@@ -1642,6 +1647,10 @@ func (c *Controller) UpdateGuardPolicy(ctx context.Context, policyKey string, en
 		c.kickDuet()
 	}
 	c.syncIDEProtection(cfg)
+	if policyKey == "protectIDE" && cfg.Enabled {
+		port, _ := c.resolveActiveChannelPort(cfg)
+		c.applyKernelFirewall(port)
+	}
 	return c.RefreshStatus(ctx), err
 }
 
@@ -1847,8 +1856,8 @@ func (c *Controller) UninstallAll() error {
 	return os.RemoveAll(core.HomeDir())
 }
 
-// RestartIntoUpdate has Shutdown leave Claude Duet stopped if it is. The new version is up within
-// seconds, and finds out whether Duet may go on.
+// RestartIntoUpdate has Shutdown leave Claude Desktop and Claude Duet stopped if they are.
+// The new version is up within seconds, and finds out whether they may go on.
 func (c *Controller) RestartIntoUpdate() {
 	c.mu.Lock()
 	c.restarting = true
@@ -1864,14 +1873,17 @@ func (c *Controller) Shutdown() {
 	c.stopRelay()
 	c.stopAllProfileRelays()
 	c.adapter.DisableKernelFirewall()
-	c.adapter.ThawClaudeDesktop()
 	c.mu.RLock()
 	restarting := c.restarting
 	c.mu.RUnlock()
+	preserveDesktopFreeze := restarting && c.isFrozen()
+	if !preserveDesktopFreeze {
+		c.adapter.ThawClaudeDesktop()
+		core.ClearClaudeFrozen()
+	}
 	if !restarting || !c.DuetStopped() {
 		c.thawClaudeDuet()
 	}
-	core.ClearClaudeFrozen()
 	core.ClearVerifiedExit()
 }
 
@@ -2432,12 +2444,14 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 	}
 
 	nowSnap := c.now()
+	settlingExpiredSnap := false
 	c.mu.Lock()
 	if !c.frozen && c.watchdogState == WatchdogSettling && !c.settlingUntil.IsZero() && !nowSnap.Before(c.settlingUntil) {
 		c.settlingUntil = time.Time{}
 		c.watchdogState = WatchdogHealthy
 		c.degradedReason = ""
 		c.freezeReason = ""
+		settlingExpiredSnap = true
 	}
 	frozen := c.frozen
 	freezeReason := c.freezeReason
@@ -2448,6 +2462,9 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 	wfpLocked := c.wfpLocked
 	r := c.relay
 	c.mu.Unlock()
+	if settlingExpiredSnap {
+		c.clearGatewaySoftBlock()
+	}
 
 	if frozen && freezeReason == "" {
 		if diskReason, ok := core.ClaudeFrozenMark(); ok {
@@ -3009,8 +3026,15 @@ func (c *Controller) LaunchProfile(ctx context.Context, id string) error {
 		profCfg.TimezoneMode = prof.TimezoneMode
 	}
 	effectiveTZ := core.ResolveEffectiveTimezone(profCfg, exitInfo)
-	if err := LaunchIsolatedClaudeDesktop(appPath, dataDir, core.ProxyURL(port, exitInfo.Protocol), effectiveTZ, cfg.LocaleAlign); err != nil {
-		return err
+	proxyURL := core.ProxyURL(port, exitInfo.Protocol)
+	var launchErr error
+	if launcher, ok := c.adapter.(isolatedDesktopLauncher); ok {
+		launchErr = launcher.LaunchIsolatedClaudeDesktopSafe(appPath, dataDir, port, proxyURL, effectiveTZ, cfg.LocaleAlign)
+	} else {
+		launchErr = LaunchIsolatedClaudeDesktop(appPath, dataDir, proxyURL, effectiveTZ, cfg.LocaleAlign)
+	}
+	if launchErr != nil {
+		return launchErr
 	}
 
 	prof.LastUsedAt = time.Now().Format("2006-01-02 15:04")
@@ -3554,7 +3578,9 @@ func (c *Controller) ensureWatchdogRunning() {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	c.cancelWatch = cancel
+	c.watchdogDone = done
 	c.watchdogRun = true
 	if !c.frozen && c.watchdogState == "" {
 		c.watchdogState = WatchdogHealthy
@@ -3563,7 +3589,10 @@ func (c *Controller) ensureWatchdogRunning() {
 	c.duetKick = kick
 	c.mu.Unlock()
 
-	go c.watchdogLoop(ctx)
+	go func() {
+		defer close(done)
+		c.watchdogLoop(ctx)
+	}()
 	if _, ok := c.duetAdapter(); ok {
 		go c.duetLoop(ctx, kick)
 		c.kickDuet()
@@ -3573,13 +3602,18 @@ func (c *Controller) ensureWatchdogRunning() {
 func (c *Controller) stopWatchdog() {
 	c.mu.Lock()
 	cancel := c.cancelWatch
+	done := c.watchdogDone
 	c.cancelWatch = nil
+	c.watchdogDone = nil
 	c.watchdogRun = false
 	c.watchdogRefreshCh = nil
 	c.duetKick = nil
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
@@ -3624,6 +3658,9 @@ func (c *Controller) enterDegraded(ctx context.Context, reason string) {
 }
 
 func (c *Controller) freezeOnWatchdogExit(ctx context.Context, exitInfo core.ExitInfo) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	core.ClearVerifiedExit()
 	c.clearSettling()
 	if exitInfo.Restricted {
@@ -3643,7 +3680,14 @@ func (c *Controller) freezeOnWatchdogExit(ctx context.Context, exitInfo core.Exi
 			r.CloseAllTunnels()
 		}
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	if c.adapter.FreezeClaudeDesktop() {
+		if ctx != nil && ctx.Err() != nil {
+			c.adapter.ThawClaudeDesktop()
+			return
+		}
 		c.markFrozen(exitInfo.Message)
 		title := "节点异常触发急停"
 		body := "检测到代理出口不可达，已暂停 Claude 桌面端。"
@@ -3707,7 +3751,14 @@ func (c *Controller) evaluateWatchdogProbe(
 			return false
 		}
 		if !currentlyFrozen {
+			if ctx != nil && ctx.Err() != nil {
+				return false
+			}
 			if c.adapter.FreezeClaudeDesktop() {
+				if ctx != nil && ctx.Err() != nil {
+					c.adapter.ThawClaudeDesktop()
+					return false
+				}
 				c.markFrozen("代理断开急停")
 				core.AppendEvent("block", "代理断开触发急停", "已暂停 Claude 桌面端发包，恢复代理后自动解冻")
 				if c.notify != nil {
@@ -3793,6 +3844,7 @@ func (c *Controller) evaluateWatchdogProbe(
 	if !probeDue {
 		if !inSettling && wdState == WatchdogSettling {
 			c.clearSettling()
+			c.clearGatewaySoftBlock()
 			c.setWatchdogState(WatchdogHealthy, "")
 		}
 		return false
@@ -3811,6 +3863,7 @@ func (c *Controller) evaluateWatchdogProbe(
 	if exitInfo.Reachable {
 		*consecutiveProbeFails = 0
 		c.clearSettling()
+		c.clearGatewaySoftBlock()
 		c.setWatchdogSoftWarning("")
 		c.setWatchdogState(WatchdogHealthy, "")
 		if !exitInfo.Restricted {
@@ -3831,6 +3884,7 @@ func (c *Controller) evaluateWatchdogProbe(
 	// within 15s and zero consecutive dial errors, record soft warning and skip freeze/degrade.
 	if shouldSuppressUpstreamProbeTimeout(cfg, c.relayHealthSnapshot(), now) {
 		*consecutiveProbeFails = 0
+		c.clearGatewaySoftBlock()
 		c.setWatchdogSoftWarning("外部出口探测超时，但专属通道实时流量正常")
 		c.setWatchdogState(WatchdogHealthy, "")
 		return true
@@ -3852,6 +3906,7 @@ func (c *Controller) evaluateWatchdogProbe(
 	}
 	if retryInfo.Reachable {
 		*consecutiveProbeFails = 0
+		c.clearGatewaySoftBlock()
 		c.setWatchdogSoftWarning("")
 		c.setWatchdogState(WatchdogHealthy, "")
 		if !retryInfo.Restricted {
@@ -3865,6 +3920,7 @@ func (c *Controller) evaluateWatchdogProbe(
 
 	if shouldSuppressUpstreamProbeTimeout(cfg, c.relayHealthSnapshot(), c.now()) {
 		*consecutiveProbeFails = 0
+		c.clearGatewaySoftBlock()
 		c.setWatchdogSoftWarning("外部出口探测超时，但专属通道实时流量正常")
 		c.setWatchdogState(WatchdogHealthy, "")
 		return true
@@ -3879,6 +3935,138 @@ func (c *Controller) evaluateWatchdogProbe(
 		return true
 	}
 	c.freezeOnWatchdogExit(ctx, exitInfo)
+	return true
+}
+
+func (c *Controller) handleBareDesktopLaunch(
+	ctx context.Context,
+	cfg core.Config,
+	port int,
+	channelHealthy bool,
+	local detectedLocalProxy,
+) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if !channelHealthy {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		if c.adapter.FreezeClaudeDesktop() {
+			if ctx != nil && ctx.Err() != nil {
+				c.adapter.ThawClaudeDesktop()
+				return false
+			}
+			c.markFrozen("无代理裸开急停")
+			core.AppendEvent("block", "阻止桌面端裸开直连", "检测到未开代理直接打开 Claude，已紧急冻结进程")
+			if c.notify != nil {
+				c.notify("已阻止 Claude 裸奔发包", "检测到代理未就绪时直接打开了 Claude，已自动暂停进程防止真实 IP 暴露。")
+			}
+			c.triggerWatchdogRefresh(ctx)
+		}
+		return true
+	}
+
+	var exitInfo core.ExitInfo
+	reused := false
+	if cached, ok := c.loadFreshExit(cfg, port, local, core.DefaultVerifiedExitMaxAge); ok {
+		exitInfo = cached
+		reused = true
+	}
+	if !reused {
+		probeCtx, cancel := context.WithTimeout(ctx, fullExitProbeTimeout(port))
+		exitInfo = c.probeExit(probeCtx, port)
+		cancel()
+		if core.IsGuardRelayPort(port) {
+			exitInfo.Protocol = core.ProtoHTTP
+		}
+		if exitInfo.Reachable && !exitInfo.Restricted && cfg.ChannelMode == core.ChannelLocal {
+			_ = c.applyClaudeSplitRoutingCheck(ctx, cfg, port, &exitInfo, false)
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if exitInfo.Reachable && (!cfg.BlockRestrictedRegions || !exitInfo.Restricted) {
+		if !exitInfo.Restricted {
+			_ = core.SaveVerifiedExit(cfg, port, exitInfo)
+		}
+		if appPath := c.adapter.FindClaudeDesktopApp(); appPath != "" {
+			proxyURL := core.ProxyURL(port, exitInfo.Protocol)
+			if term, ok := c.adapter.(mainDesktopTerminator); ok {
+				term.TerminateMainClaudeDesktop(appPath, port, proxyURL)
+			} else {
+				c.adapter.TerminateClaudeDesktop()
+			}
+			effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
+			if c.adapter.LaunchClaudeDesktopSafe(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign) == nil {
+				c.recordDesktopLaunch(appPath, port, proxyURL, effectiveTZ, cfg.LocaleAlign)
+				core.AppendEvent("info", "桌面端裸开自动接管", fmt.Sprintf("已自动重启并锁定至 127.0.0.1:%d (%s)", port, exitInfo.CountryCode))
+				if c.notify != nil {
+					c.notify("Claude 已自动切换为受保护模式", fmt.Sprintf("已自动注入防直连代理锁与虚拟时区 (%s)。", exitInfo.CountryName))
+				}
+				c.triggerWatchdogRefresh(ctx)
+				return true
+			}
+		}
+		return false
+	}
+	if exitInfo.Restricted && cfg.BlockRestrictedRegions {
+		c.freezeOnWatchdogExit(ctx, exitInfo)
+		return true
+	}
+
+	// P0-2: Proxy port is listening, but exit is unreachable (non-restricted).
+	// Never leave bare-launched Claude Desktop running unprotected and leaking direct!
+	core.ClearVerifiedExit()
+	c.mu.RLock()
+	r := c.relay
+	c.mu.RUnlock()
+	relayPort := 0
+	if r != nil && r.Port() > 0 {
+		relayPort = r.Port()
+	}
+	if relayPort > 0 {
+		if appPath := c.adapter.FindClaudeDesktopApp(); appPath != "" {
+			r.SetSoftBlocked(true, "代理出口暂不可达，网关已锁定等待恢复")
+			proxyURL := core.ProxyURL(relayPort, core.ProtoHTTP)
+			if term, ok := c.adapter.(mainDesktopTerminator); ok {
+				term.TerminateMainClaudeDesktop(appPath, relayPort, proxyURL)
+			} else {
+				c.adapter.TerminateClaudeDesktop()
+			}
+			effectiveTZ := core.ResolveEffectiveTimezone(cfg, core.ExitInfo{})
+			if c.adapter.LaunchClaudeDesktopSafe(appPath, relayPort, proxyURL, effectiveTZ, cfg.LocaleAlign) == nil {
+				c.recordDesktopLaunch(appPath, relayPort, proxyURL, effectiveTZ, cfg.LocaleAlign)
+				c.setWatchdogState(WatchdogDegraded, "代理出口暂不可达，网关已锁定等待恢复")
+				core.AppendEvent("block", "桌面端裸开已接管并锁定", fmt.Sprintf("出口暂不可达，已切入本地守护网关 127.0.0.1:%d 防止直连", relayPort))
+				if c.notify != nil {
+					c.notify("Claude 已接管并防直连锁定", "检测到直接打开了 Claude 但当前出口暂不可达，已接入本地守护网关暂停放行，恢复后自动连通。")
+				}
+				c.triggerWatchdogRefresh(ctx)
+				return true
+			}
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if c.adapter.FreezeClaudeDesktop() {
+		if ctx != nil && ctx.Err() != nil {
+			c.adapter.ThawClaudeDesktop()
+			return false
+		}
+		reason := strings.TrimSpace(exitInfo.Message)
+		if reason == "" {
+			reason = "代理出口不可达，裸开急停"
+		}
+		c.markFrozen(reason)
+		core.AppendEvent("block", "阻止桌面端裸开直连", "检测到代理出口不可达时直接打开 Claude，已紧急冻结进程")
+		if c.notify != nil {
+			c.notify("已阻止 Claude 裸奔发包", "检测到代理出口暂不可达时直接打开了 Claude，已自动暂停进程防止真实 IP 暴露。")
+		}
+		c.triggerWatchdogRefresh(ctx)
+	}
 	return true
 }
 
@@ -3962,6 +4150,9 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		}
 		lastTO := c.lastTakeover
 		c.mu.Unlock()
+		if settlingExpired {
+			c.clearGatewaySoftBlock()
+		}
 
 		appRunning := c.adapter.IsClaudeDesktopRunning()
 		gatewayActive := c.hasActiveGatewayTraffic(now)
@@ -4032,64 +4223,8 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 				c.mu.Lock()
 				c.lastTakeover = time.Now()
 				c.mu.Unlock()
-
-				if !channelHealthy {
-					if c.adapter.FreezeClaudeDesktop() {
-						c.markFrozen("无代理裸开急停")
-						core.AppendEvent("block", "阻止桌面端裸开直连", "检测到未开代理直接打开 Claude，已紧急冻结进程")
-						if c.notify != nil {
-							c.notify("已阻止 Claude 裸奔发包", "检测到代理未就绪时直接打开了 Claude，已自动暂停进程防止真实 IP 暴露。")
-						}
-						c.triggerWatchdogRefresh(ctx)
-					}
+				if c.handleBareDesktopLaunch(ctx, cfg, st.port, channelHealthy, detectedLocalProxy{Host: st.localHost, Port: st.localPort}) {
 					return
-				}
-
-				var exitInfo core.ExitInfo
-				reused := false
-				local := detectedLocalProxy{Host: st.localHost, Port: st.localPort}
-				if cached, ok := c.loadFreshExit(cfg, st.port, local, core.DefaultVerifiedExitMaxAge); ok {
-					exitInfo = cached
-					reused = true
-				}
-				if !reused {
-					probeCtx, cancel := context.WithTimeout(ctx, fullExitProbeTimeout(st.port))
-					exitInfo = c.probeExit(probeCtx, st.port)
-					cancel()
-					if core.IsGuardRelayPort(st.port) {
-						exitInfo.Protocol = core.ProtoHTTP
-					}
-					if exitInfo.Reachable && !exitInfo.Restricted && cfg.ChannelMode == core.ChannelLocal {
-						_ = c.applyClaudeSplitRoutingCheck(ctx, cfg, st.port, &exitInfo, false)
-					}
-				}
-				if exitInfo.Reachable && (!cfg.BlockRestrictedRegions || !exitInfo.Restricted) {
-					if !exitInfo.Restricted {
-						_ = core.SaveVerifiedExit(cfg, st.port, exitInfo)
-					}
-					if appPath := c.adapter.FindClaudeDesktopApp(); appPath != "" {
-						proxyURL := core.ProxyURL(st.port, exitInfo.Protocol)
-						if term, ok := c.adapter.(mainDesktopTerminator); ok {
-							term.TerminateMainClaudeDesktop(appPath, st.port, proxyURL)
-						} else {
-							c.adapter.TerminateClaudeDesktop()
-						}
-						effectiveTZ := core.ResolveEffectiveTimezone(cfg, exitInfo)
-						if c.adapter.LaunchClaudeDesktopSafe(appPath, st.port, proxyURL, effectiveTZ, cfg.LocaleAlign) == nil {
-							c.recordDesktopLaunch(appPath, st.port, proxyURL, effectiveTZ, cfg.LocaleAlign)
-							core.AppendEvent("info", "桌面端裸开自动接管", fmt.Sprintf("已自动重启并锁定至 127.0.0.1:%d (%s)", st.port, exitInfo.CountryCode))
-							if c.notify != nil {
-								c.notify("Claude 已自动切换为受保护模式", fmt.Sprintf("已自动注入防直连代理锁与虚拟时区 (%s)。", exitInfo.CountryName))
-							}
-							c.triggerWatchdogRefresh(ctx)
-							return
-						}
-					}
-				} else if exitInfo.Restricted {
-					c.freezeOnWatchdogExit(ctx, exitInfo)
-					return
-				} else {
-					core.ClearVerifiedExit()
 				}
 			}
 		}
@@ -4108,6 +4243,7 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 			lastRegionProbe = now
 		}
 		if settlingExpired && c.getWatchdogState() == WatchdogHealthy {
+			c.clearGatewaySoftBlock()
 			c.triggerWatchdogRefresh(ctx)
 		}
 	}

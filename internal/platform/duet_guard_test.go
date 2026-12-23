@@ -800,6 +800,43 @@ func TestCurrentMainExitForDuetChannelLocalNoGeneralFallback(t *testing.T) {
 	}
 }
 
+func TestCheckDuetChecksAltRouteForAPIAnthropicCom(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
+
+	cfg := core.DefaultConfig()
+	cfg.Enabled = true
+	cfg.BlockRestrictedRegions = true
+	mainUS := exitIn("US", "198.51.100.7")
+
+	altProxy := duetRoute{
+		Kind:  duetRouteProxy,
+		Proxy: OSProxyCandidate{Host: "127.0.0.1", Port: 7894, Scheme: "https"},
+		PAC:   true,
+	}
+	route := duetRoute{
+		Kind:  duetRouteProxy,
+		Proxy: OSProxyCandidate{Host: "127.0.0.1", Port: 7893, Scheme: "https"},
+		PAC:   true,
+		Alt:   &altProxy,
+	}
+
+	c := &Controller{
+		adapter: &duetMockAdapter{duetAppPath: "/Applications/Claude Duet.app"},
+		probeDuetTraceFn: func(_ context.Context, ep core.LocalProxyEndpoint, _ string) core.DomainTraceResult {
+			if ep.Port == 7894 {
+				return core.DomainTraceResult{Reachable: true, Country: "HK", RawIP: "203.0.113.10"}
+			}
+			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "198.51.100.7"}
+		},
+	}
+
+	check := c.checkDuet(t.Context(), cfg, route, mainUS)
+	if check.status != core.DuetStatusRestricted || check.region.CountryCode != "HK" {
+		t.Fatalf("expected restricted HK from Alt api.anthropic.com route, got %+v", check)
+	}
+}
+
 func TestDuetOnlyDisconnectFreezeDedup(t *testing.T) {
 	t.Setenv("FURCI_HOME", t.TempDir())
 	t.Setenv("FURCI_SKIP_RC", "1")
@@ -857,4 +894,72 @@ func TestDuetOnlyDisconnectFreezeDedup(t *testing.T) {
 	if blockCount != 1 {
 		t.Fatalf("expected exactly 1 block event across repeated ticks, got %d", blockCount)
 	}
+}
+
+func TestCheckDuetProxyStatusCodeReportsUnverifiedWithoutFalsePACFreeze(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
+
+	cfg := core.DefaultConfig()
+	cfg.Enabled = true
+	cfg.GuardDesktopLaunch = true
+	cfg.BlockRestrictedRegions = true
+	mainUS := exitIn("US", "192.0.2.89")
+
+	t.Run("system proxy returns HTTP 502 on CONNECT", func(t *testing.T) {
+		adapter := &duetMockAdapter{duetAppPath: "/Applications/Claude Duet.app", duetRunning: true}
+		adapter.setSysProxies([]OSProxyCandidate{{Host: "127.0.0.1", Port: 7890, Scheme: "http"}}, false)
+		probeCalls := 0
+		c := &Controller{
+			adapter: adapter,
+			probeDuetTraceFn: func(context.Context, core.LocalProxyEndpoint, string) core.DomainTraceResult {
+				probeCalls++
+				return core.DomainTraceResult{Reachable: false, ProxyStatusCode: 502}
+			},
+		}
+
+		st, detail, exit := c.checkClaudeDuetExit(t.Context(), cfg, mainUS)
+		wantDetail := "未能核验 Claude Duet 经系统代理 :7890 的 claude.ai 出口（代理返回 HTTP 502，请检查代理软件对应策略组或节点）"
+		if st != core.DuetStatusUnverified || exit.Reachable || probeCalls != 1 {
+			t.Fatalf("got status=%q exit=%+v calls=%d detail=%q", st, exit, probeCalls, detail)
+		}
+		if detail != wantDetail {
+			t.Fatalf("detail mismatch:\n got: %q\nwant: %q", detail, wantDetail)
+		}
+	})
+
+	t.Run("PAC route with DIRECT fallback avoids false freeze when proxy responds HTTP 403", func(t *testing.T) {
+		adapter := &duetMockAdapter{duetAppPath: "/Applications/Claude Duet.app", duetRunning: true}
+		pacRoute := duetRoute{
+			Kind:  duetRouteProxy,
+			Proxy: OSProxyCandidate{Host: "127.0.0.1", Port: 7890, Scheme: "http"},
+			PAC:   true,
+			Next:  &duetRoute{Kind: duetRouteDirect, PAC: true},
+		}
+		adapter.setRoute(pacRoute)
+		c := &Controller{
+			adapter:       adapter,
+			profileRelays: map[string]*core.RelayServer{},
+			probeDuetTraceFn: func(context.Context, core.LocalProxyEndpoint, string) core.DomainTraceResult {
+				return core.DomainTraceResult{Reachable: false, ProxyStatusCode: 403}
+			},
+		}
+
+		check := c.checkDuet(t.Context(), cfg, pacRoute, mainUS)
+		if check.status != core.DuetStatusUnverified {
+			t.Fatalf("expected DuetStatusUnverified (not DuetStatusUnprotected), got %+v", check)
+		}
+		if !strings.Contains(check.detail, "代理返回 HTTP 403") || !strings.Contains(check.detail, "请检查代理软件对应策略组或节点") {
+			t.Fatalf("unexpected detail: %q", check.detail)
+		}
+		if check.region.Reachable {
+			t.Fatalf("expected unreachable region on proxy CONNECT error, got %+v", check.region)
+		}
+
+		c.evaluateDuetWatchdog(t.Context(), cfg, mainUS, true)
+		freezes, _ := adapter.duetCounts()
+		if freezes != 0 || c.DuetStopped() {
+			t.Fatalf("proxy CONNECT HTTP 403 on PAC route must not trigger false PAC-direct freeze: freezes=%d stopped=%v", freezes, c.DuetStopped())
+		}
+	})
 }

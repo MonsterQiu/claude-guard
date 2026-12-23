@@ -716,9 +716,15 @@ func sameUpstreamEndpoint(a, b UpstreamConfig) bool {
 }
 
 func poolDedupKey(u UpstreamConfig) string {
-	return strings.ToLower(strings.TrimSpace(u.Host)) +
+	proto := strings.ToLower(strings.TrimSpace(u.Protocol))
+	if proto == "" {
+		proto = UpstreamProtoAuto
+	}
+	return proto +
+		"|" + strings.ToLower(strings.TrimSpace(u.Host)) +
 		":" + strconv.Itoa(u.Port) +
-		"|" + u.Username
+		"|" + u.Username +
+		"|" + u.Password
 }
 
 // splitInlinePoolComment separates an optional trailing " # label" comment from a proxy line.

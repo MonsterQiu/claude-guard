@@ -1324,3 +1324,284 @@ func TestUpstreamRoutePathSummaryDirectAndChained(t *testing.T) {
 		t.Fatalf("direct RoutePathSummary = %q, want 直连专属 IP", snapDirect.RoutePathSummary)
 	}
 }
+
+func TestGatewaySoftBlockClearedOnSettlingAndStep4Recovery(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
+	origCommon := core.CommonProxyPorts
+	core.CommonProxyPorts = nil
+	t.Cleanup(func() { core.CommonProxyPorts = origCommon })
+	core.InvalidateProxyProtocolCache()
+
+	localProxyPort, _ := startMockHTTPConnectProxy(t)
+	echoAddr := startEchoTarget(t)
+	adp := &gatewayTestAdapter{
+		sysProxies: []OSProxyCandidate{{Host: "127.0.0.1", Port: localProxyPort, Scheme: "http"}},
+		appRunning: true,
+	}
+	cfg := core.DefaultConfig()
+	cfg.Enabled = true
+	cfg.ChannelMode = core.ChannelLocal
+	cfg.AutoPort = true
+	if err := core.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	usExit := exitIn("US", "198.51.100.10")
+	ctrl := &Controller{
+		adapter:        adp,
+		selfExe:        "furci",
+		profileRelays:  make(map[string]*core.RelayServer),
+		nowFn:          func() time.Time { return now },
+		countryProbeFn: func(context.Context, int) core.ExitInfo { return usExit },
+		probeExitFn:    func(context.Context, int) core.ExitInfo { return usExit },
+		domainTraceFn: func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
+			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "198.51.100.10"}
+		},
+	}
+	defer ctrl.Shutdown()
+
+	gwPort, err := ctrl.ensureRelayRunning(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate P0-1 deadlock sequence: Degraded (softBlocked=true) -> network event enters Settling ->
+	// probe succeeds in step 4 -> Healthy MUST clear relay.softBlocked!
+	strikes := 0
+	ctrl.enterDegraded(context.Background(), "simulated outage")
+	if blocked, _ := ctrl.relay.IsSoftBlocked(); !blocked {
+		t.Fatal("expected relay softBlocked=true in Degraded")
+	}
+	ctrl.enterSettling(now)
+	if ctrl.getWatchdogState() != WatchdogSettling {
+		t.Fatalf("expected WatchdogSettling, got %q", ctrl.getWatchdogState())
+	}
+	ctrl.evaluateWatchdogProbe(context.Background(), cfg, gwPort, true, true, &strikes)
+	if ctrl.getWatchdogState() != WatchdogHealthy {
+		t.Fatalf("expected WatchdogHealthy after step-4 recovery, got %q", ctrl.getWatchdogState())
+	}
+	if blocked, _ := ctrl.relay.IsSoftBlocked(); blocked {
+		t.Fatal("P0-1 regression: relay remained softBlocked=true after transitioning to WatchdogHealthy in step 4")
+	}
+	conn, code, err := dialHTTPConnect(gwPort, echoAddr)
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("gateway must forward traffic after step-4 recovery, got code=%d err=%v", code, err)
+	}
+	_ = conn.Close()
+
+	// Also verify settling expiration with probeDue=false clears softBlocked.
+	ctrl.enterDegraded(context.Background(), "simulated outage 2")
+	ctrl.enterSettling(now)
+	now = now.Add(watchdogSettlingWindow + time.Second)
+	ctrl.evaluateWatchdogProbe(context.Background(), cfg, gwPort, true, false, &strikes)
+	if ctrl.getWatchdogState() != WatchdogHealthy {
+		t.Fatalf("expected WatchdogHealthy after settling expired, got %q", ctrl.getWatchdogState())
+	}
+	if blocked, _ := ctrl.relay.IsSoftBlocked(); blocked {
+		t.Fatal("P0-1 regression: relay remained softBlocked=true after settling expiration")
+	}
+
+	// Also verify RefreshStatus settling expiration clears softBlocked.
+	ctrl.enterDegraded(context.Background(), "simulated outage 3")
+	ctrl.enterSettling(now)
+	now = now.Add(watchdogSettlingWindow + time.Second)
+	_ = ctrl.RefreshStatus(context.Background())
+	if blocked, _ := ctrl.relay.IsSoftBlocked(); blocked {
+		t.Fatal("P0-1 regression: RefreshStatus settling expiry left relay softBlocked=true")
+	}
+}
+
+func TestBareLaunchUnreachableExitTakesOverRelayOrFreezes(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
+	origCommon := core.CommonProxyPorts
+	core.CommonProxyPorts = nil
+	t.Cleanup(func() { core.CommonProxyPorts = origCommon })
+	core.InvalidateProxyProtocolCache()
+
+	localProxyPort, _ := startMockHTTPConnectProxy(t)
+	cfg := core.DefaultConfig()
+	cfg.Enabled = true
+	cfg.GuardDesktopLaunch = true
+	cfg.ChannelMode = core.ChannelLocal
+	cfg.AutoPort = false
+	cfg.CustomPort = localProxyPort
+	if err := core.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	unreachable := core.ExitInfo{Reachable: false, Message: "代理节点超时不可达"}
+
+	// Case A: Local Fail-Closed relay is running -> take over & relaunch Claude pointing to soft-blocked relay!
+	adpRelay := &gatewayTestAdapter{
+		sysProxies:  []OSProxyCandidate{{Host: "127.0.0.1", Port: localProxyPort, Scheme: "http"}},
+		appRunning:  true,
+		unprotected: true,
+	}
+	ctrlRelay := &Controller{
+		adapter:       adpRelay,
+		selfExe:       "furci",
+		profileRelays: make(map[string]*core.RelayServer),
+		probeExitFn:   func(context.Context, int) core.ExitInfo { return unreachable },
+	}
+	defer ctrlRelay.Shutdown()
+	gwPort, err := ctrlRelay.ensureRelayRunning(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handled := ctrlRelay.handleBareDesktopLaunch(context.Background(), cfg, gwPort, true, detectedLocalProxy{Host: "127.0.0.1", Port: localProxyPort, Open: true})
+	if !handled {
+		t.Fatal("expected handleBareDesktopLaunch to handle unreachable-exit bare launch")
+	}
+	if adpRelay.launches != 1 || adpRelay.lastLaunchPort != gwPort {
+		t.Fatalf("expected relaunch onto Fail-Closed relay port %d, got launches=%d port=%d", gwPort, adpRelay.launches, adpRelay.lastLaunchPort)
+	}
+	if blocked, _ := ctrlRelay.relay.IsSoftBlocked(); !blocked {
+		t.Fatal("expected relay soft-blocked Fail-Closed after unreachable-exit bare-launch takeover")
+	}
+	if ctrlRelay.getWatchdogState() != WatchdogDegraded {
+		t.Fatalf("expected WatchdogDegraded after Fail-Closed relay takeover, got %q", ctrlRelay.getWatchdogState())
+	}
+
+	// Case B: No local relay running -> must freeze Claude Desktop instead of leaving it unprotected!
+	adpFreeze := &gatewayTestAdapter{
+		sysProxies:  []OSProxyCandidate{{Host: "127.0.0.1", Port: localProxyPort, Scheme: "http"}},
+		appRunning:  true,
+		unprotected: true,
+	}
+	ctrlFreeze := &Controller{
+		adapter:       adpFreeze,
+		selfExe:       "furci",
+		profileRelays: make(map[string]*core.RelayServer),
+		probeExitFn:   func(context.Context, int) core.ExitInfo { return unreachable },
+	}
+	defer ctrlFreeze.Shutdown()
+
+	handled = ctrlFreeze.handleBareDesktopLaunch(context.Background(), cfg, localProxyPort, true, detectedLocalProxy{Host: "127.0.0.1", Port: localProxyPort, Open: true})
+	if !handled || adpFreeze.freezes != 1 || !ctrlFreeze.isFrozen() {
+		t.Fatalf("expected freeze when no local relay runs: handled=%v freezes=%d frozen=%v", handled, adpFreeze.freezes, ctrlFreeze.isFrozen())
+	}
+}
+
+type protectIDEFirewallAdapter struct {
+	gatewayTestAdapter
+	firewallCalls int
+}
+
+func (a *protectIDEFirewallAdapter) EnableKernelFirewall(_ []string, _ int) bool {
+	a.mu.Lock()
+	a.firewallCalls++
+	a.mu.Unlock()
+	return true
+}
+
+func TestUpdateGuardPolicyProtectIDERefreshesKernelFirewall(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
+
+	cfg := core.DefaultConfig()
+	cfg.Enabled = true
+	cfg.ProtectIDEExtensions = false
+	if err := core.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	adp := &protectIDEFirewallAdapter{}
+	ctrl := &Controller{
+		adapter:       adp,
+		selfExe:       "furci",
+		profileRelays: make(map[string]*core.RelayServer),
+		probeExitFn:   func(context.Context, int) core.ExitInfo { return core.ExitInfo{} },
+	}
+	defer ctrl.Shutdown()
+
+	if _, err := ctrl.UpdateGuardPolicy(context.Background(), "protectIDE", true); err != nil {
+		t.Fatal(err)
+	}
+	adp.mu.Lock()
+	callsAfterOn := adp.firewallCalls
+	adp.mu.Unlock()
+	if callsAfterOn != 1 {
+		t.Fatalf("expected EnableKernelFirewall called once when toggling protectIDE on, got %d", callsAfterOn)
+	}
+
+	if _, err := ctrl.UpdateGuardPolicy(context.Background(), "protectIDE", false); err != nil {
+		t.Fatal(err)
+	}
+	adp.mu.Lock()
+	callsAfterOff := adp.firewallCalls
+	adp.mu.Unlock()
+	if callsAfterOff != 2 {
+		t.Fatalf("expected EnableKernelFirewall called again when toggling protectIDE off to drop removed IDE paths, got %d", callsAfterOff)
+	}
+}
+
+type isolatedProfileMockAdapter struct {
+	gatewayTestAdapter
+	launched     bool
+	lastDir      string
+	lastPort     int
+	lastProxyURL string
+}
+
+func (a *isolatedProfileMockAdapter) LaunchIsolatedClaudeDesktopSafe(_ string, userDataDir string, proxyPort int, proxyURL string, _ string, _ bool) error {
+	a.mu.Lock()
+	a.launched = true
+	a.lastDir = userDataDir
+	a.lastPort = proxyPort
+	a.lastProxyURL = proxyURL
+	a.mu.Unlock()
+	return nil
+}
+
+func TestLaunchProfileDelegatesToAdapterIsolatedLauncher(t *testing.T) {
+	t.Setenv("FURCI_HOME", t.TempDir())
+	t.Setenv("FURCI_SKIP_RC", "1")
+
+	localProxyPort, _ := startMockHTTPConnectProxy(t)
+	cfg := core.DefaultConfig()
+	cfg.Enabled = true
+	cfg.ChannelMode = core.ChannelLocal
+	cfg.AutoPort = false
+	cfg.CustomPort = localProxyPort
+	if err := core.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	list, err := core.UpsertProfile(core.AccountProfile{
+		ID:          "work",
+		Name:        "工作号",
+		ChannelMode: core.ProfileChannelDefault,
+	})
+	if err != nil || len(list) == 0 {
+		t.Fatalf("UpsertProfile failed: %v", err)
+	}
+
+	adp := &isolatedProfileMockAdapter{
+		gatewayTestAdapter: gatewayTestAdapter{
+			sysProxies: []OSProxyCandidate{{Host: "127.0.0.1", Port: localProxyPort, Scheme: "http"}},
+		},
+	}
+	ctrl := &Controller{
+		adapter:       adp,
+		selfExe:       "furci",
+		profileRelays: make(map[string]*core.RelayServer),
+		probeExitFn: func(context.Context, int) core.ExitInfo {
+			return exitIn("US", "198.51.100.33")
+		},
+		domainTraceFn: func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
+			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "198.51.100.33"}
+		},
+	}
+	defer ctrl.Shutdown()
+
+	if err := ctrl.LaunchProfile(context.Background(), "work"); err != nil {
+		t.Fatalf("LaunchProfile failed: %v", err)
+	}
+	if !adp.launched || adp.lastDir != core.ProfileDataDir("work") || !core.IsGuardRelayPort(adp.lastPort) {
+		t.Fatalf("expected isolated launcher called with profile dir and relay port, got launched=%v dir=%q port=%d url=%q",
+			adp.launched, adp.lastDir, adp.lastPort, adp.lastProxyURL)
+	}
+}
