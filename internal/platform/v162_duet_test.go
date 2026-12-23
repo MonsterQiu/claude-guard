@@ -125,9 +125,10 @@ func TestV162_DuetBehindPACOrFurciRuns(t *testing.T) {
 	}
 }
 
-// Tried out on macOS: where a PAC file names a proxy, and none is set by hand, macOS goes online
-// directly as soon as that proxy refuses, though its port is open. So Duet may run only while the
-// proxy works, and the user should know.
+// Tried out on macOS: where a PAC file names a proxy, and none is set by hand, a program that has just
+// started goes online directly if that proxy refuses, though its port is open. One that had been
+// using the proxy did not, for as long as it was watched. So Duet may run only while the proxy
+// works, and the user should know.
 func TestV162_DuetBehindPACThatFallsBack(t *testing.T) {
 	b := newDuetBench(t)
 	us := exitIn("US", "198.51.100.7")
@@ -135,7 +136,7 @@ func TestV162_DuetBehindPACThatFallsBack(t *testing.T) {
 	b.mac.setRoute(pac)
 	b.pass(duetNormalProbeInterval + duetThawProbeInterval) // so that it has just been asked
 	b.want("the proxy works", false)
-	if status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, us); status != core.DuetStatusFallback || !strings.Contains(detail, "一致；但代理一连不上节点") {
+	if status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, us); status != core.DuetStatusFallback || !strings.Contains(detail, "一致；但代理连不上节点时") {
 		t.Errorf("the proxy works: %q %q", status, detail)
 	}
 

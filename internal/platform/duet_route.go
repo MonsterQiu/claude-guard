@@ -52,7 +52,7 @@ type duetRoute struct {
 	Next *duetRoute
 }
 
-// fallsBack reports whether Duet goes online directly as soon as the proxies fail.
+// fallsBack reports whether Duet may go online directly once the proxies fail.
 func (r duetRoute) fallsBack() bool {
 	for ; r.Next != nil; r = *r.Next {
 	}

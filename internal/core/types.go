@@ -458,7 +458,7 @@ const (
 	DuetStatusRestricted  = "restricted"
 	DuetStatusUnprotected = "unprotected"
 	DuetStatusUnverified  = "unverified"
-	DuetStatusFallback    = "fallback" // matched, but it goes online directly as soon as the proxy fails
+	DuetStatusFallback    = "fallback" // matched, but it may go online directly once the proxy fails
 )
 
 // SelfTestResult holds the result of a comprehensive 5-point anti-leak and IP purity drill.

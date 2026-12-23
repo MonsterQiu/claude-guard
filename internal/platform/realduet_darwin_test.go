@@ -221,7 +221,7 @@ func TestRealDuetDarwin(t *testing.T) {
 	down.Store(true)
 	wire.cut()
 	took, before, after := duet.expect(true)
-	t.Logf("the node goes down: stopped after %.1fs, %d direct requests before that", took.Seconds(), count(before, "direct"))
+	t.Logf("the node goes down: stopped after %.1fs, %d direct requests and %d errors before that", took.Seconds(), count(before, "direct"), count(before, "error"))
 	if len(after) > 0 {
 		t.Errorf("the node is down: a stopped Duet says %q", after)
 	}

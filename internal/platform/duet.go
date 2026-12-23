@@ -524,7 +524,7 @@ func (c *Controller) checkDuet(ctx context.Context, cfg core.Config, route duetR
 
 // duetFallbackProblem is for a route by a PAC file whose proxies do not lead to claude.ai.
 func duetFallbackProblem(route duetRoute) string {
-	return fmt.Sprintf("经%s连不上 claude.ai，这时 macOS 会让 Claude Duet 改用本机真实 IP 直连。请换个节点，并在代理软件里把 PAC 模式换成「系统代理」", route.via())
+	return fmt.Sprintf("经%s连不上 claude.ai，这时 macOS 可能让 Claude Duet 改用本机真实 IP 直连。请换个节点，并在代理软件里把 PAC 模式换成「系统代理」", route.via())
 }
 
 func duetRestricted(route duetRoute, exit core.ExitInfo) duetCheck {
@@ -580,7 +580,7 @@ func (c *Controller) checkClaudeDuetExit(ctx context.Context, cfg core.Config, m
 	check := c.checkDuet(ctx, cfg, route, mainExit)
 	if check.status == core.DuetStatusMatched && route.fallsBack() {
 		check.status = core.DuetStatusFallback
-		check.detail += "；但代理一连不上节点，macOS 就会让它改用真实 IP 直连。请在代理软件里把 PAC 模式换成「系统代理」"
+		check.detail += "；但代理连不上节点时，macOS 可能让它改用真实 IP 直连。请在代理软件里把 PAC 模式换成「系统代理」"
 	}
 	if _, stopped := core.DuetFrozenMark(); stopped { // by the app, if this is a command
 		check.detail += "（Furci 已把它暂停）"

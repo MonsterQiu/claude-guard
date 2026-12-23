@@ -25,7 +25,7 @@
    - **启动前红线拦截与运行中途急停**：未连通道或出口落入 **中国大陆 / 香港 / 澳门 / 俄罗斯** 等受限地区时直接拦截启动；运行中途断连或误切受限节点时毫秒级冻结桌面端发包（macOS `Seatbelt` + `SIGSTOP` / Windows 动态 `WFP` + `NtSuspendProcess`），崩溃重启亦能安全恢复；Windows 支持登录计划任务静默拉起 WFP 守护助手，免重复弹出 UAC 且保持 Claude 普通权限运行。
    - **每次新连接前先核对出口**：本地代理模式下，网关在 Claude 每次新连 `claude.ai` / `claude.com` / `anthropic.com` 前，先经同一代理问清该网站看到的出口（`/cdn-cgi/trace`，结果保留 3 秒），在受限地区即拒绝；代理软件按域名分流到不同节点时逐个判断。出口 IP 变化会提醒。
    - **内核级拦截的范围**：macOS 的 Seatbelt 沙盒只覆盖终端 `claude`，桌面端按启动参数走网关，但检查更新时只认系统代理（自检会如实显示）；Windows 的 WFP 规则覆盖终端、编辑器插件、桌面端和它的更新程序 `Update.exe`，MSIX 版的更新包由系统的 `svchost.exe` 下载，不在其内。每周用真正的 Claude 在 GitHub 的 Windows 和 macOS 上复查一遍（`.github/workflows/real-claude.yml`）。
-   - **macOS 的 Claude Duet**：它没有代理设置，只认系统代理或虚拟网卡，进不了 Furci 的网关，所以只能看着它：按 macOS 自己的规则读系统设置（PAC、HTTPS、SOCKS、忽略名单，只设 HTTP 不算；指向 Furci 网关也算；PAC 里的代理一拒绝连接，macOS 就会直连），再经同一条路问 claude.ai 它从哪里出去。会直连、在受限地区或 Claude 已急停时用 `SIGSTOP` 暂停，它自己的出口合规后才恢复；和 Claude 不是同一个 IP 时提醒。这是尽力而为：每 2 秒看一次，语音通话（自带 WebRTC）是否走代理没法保证。
+   - **macOS 的 Claude Duet**：它没有代理设置，只认系统代理或虚拟网卡，进不了 Furci 的网关，所以只能看着它：按 macOS 自己的规则读系统设置（PAC、HTTPS、SOCKS、忽略名单，只设 HTTP 不算；指向 Furci 网关也算；PAC 里的代理拒绝连接时，macOS 可能直连），再经同一条路问 claude.ai 它从哪里出去。会直连、在受限地区或 Claude 已急停时用 `SIGSTOP` 暂停，它自己的出口合规后才恢复；和 Claude 不是同一个 IP 时提醒。这是尽力而为：每 2 秒看一次，语音通话（自带 WebRTC）是否走代理没法保证。
    - **受保护的浏览器（登录 / 网页版）**：借用已安装的 Chrome / Edge / Brave / Vivaldi，以独立用户目录和窗口经网关打开 claude.ai 或刚复制的 Claude 登录链接；终端 `claude` 的登录页通过 `$BROWSER` 自动在这里打开（macOS 上由沙盒外的网关代开：沙盒里的程序打开应用时，启动参数会被系统丢掉）；关闭 WebRTC 直连、QUIC、DoH 与扩展，跳过被管理策略指定了代理的浏览器，`localhost` 回调保持直连。
    - **终端 `claude` 快速启动 + 五合一体检**：复用 60 秒内合规出口缓存与 `40ms` 本地回环端口快探，网络或代理关闭时即刻失效重检；内置五项防漏与纯净度自检、自检历史记录及一键复制脱敏诊断单。
 
