@@ -57,6 +57,7 @@ type darwinAdapter struct {
 	unprotIs   bool
 	duetRunFor string
 	duetRunIs  bool
+	pac        pacAnswers
 	// pidPattern overrides `/Claude\.app/Contents/` in tests so real SIGSTOP /
 	// SIGCONT crash-recovery drills never touch a user's running Claude.app.
 	pidPattern string
