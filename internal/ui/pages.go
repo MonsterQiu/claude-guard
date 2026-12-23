@@ -1002,7 +1002,7 @@ func (d *DesktopUI) checkItems() []checkItem {
 		duet := checkItem{name: "Claude Duet", detail: res.DuetDetail}
 		switch res.DuetStatus {
 		case core.DuetStatusMatched:
-			duet.result, duet.tone = "同 IP 一致", toneGood
+			duet.result, duet.tone = "同一出口", toneGood
 		case core.DuetStatusMismatch:
 			duet.result, duet.tone = "串 IP 风险", toneWarn
 		case core.DuetStatusFallback:

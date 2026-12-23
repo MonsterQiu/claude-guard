@@ -551,6 +551,10 @@ func compareDuetExit(cfg core.Config, route duetRoute, exit, mainExit core.ExitI
 	case addr == mainAddr:
 		check.status = core.DuetStatusMatched
 		check.detail = from + "，与 Furci 出口一致"
+	case !v6 && !mainV6 && addr[:strings.LastIndexByte(addr, '.')] == mainAddr[:strings.LastIndexByte(mainAddr, '.')]:
+		// A node may hand out one of several addresses for every connection.
+		check.status = core.DuetStatusMatched
+		check.detail = fmt.Sprintf("%s，和 Furci 出口 %s 在同一个网段", from, mainExit.DisplayIP())
 	case v6 != mainV6: // a node that has both may be seen with either
 		check.detail = fmt.Sprintf("%s（合规），Furci 主出口是 %s；一个是 IPv6、一个是 IPv4，无法比对是否同一个节点", from, mainExit.DisplayIP())
 	case cfg.ChannelMode == core.ChannelUpstream:

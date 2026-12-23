@@ -118,7 +118,7 @@ func TestCheckClaudeDuetExitBranches(t *testing.T) {
 
 	cfg := core.DefaultConfig()
 	cfg.Enabled = true
-	mainUS := exitIn("US", "198.51.100.89")
+	mainUS := exitIn("US", "192.0.2.89")
 
 	// 1. Adapter without duetGuardAdapter -> skipped cleanly.
 	t.Run("non-duet adapter skipped", func(t *testing.T) {
@@ -200,14 +200,14 @@ func TestCheckClaudeDuetExitBranches(t *testing.T) {
 			probeDuetTraceFn: func(_ context.Context, ep core.LocalProxyEndpoint, traceURL string) core.DomainTraceResult {
 				probedEP = ep
 				probedURL = traceURL
-				return core.DomainTraceResult{Reachable: true, RawIP: "198.51.100.89", Country: "US"}
+				return core.DomainTraceResult{Reachable: true, RawIP: "192.0.2.89", Country: "US"}
 			},
 		}
 		st, detail, exit := c.checkClaudeDuetExit(t.Context(), cfg, mainUS)
 		if st != core.DuetStatusMatched || !exit.Reachable || probedEP.Port != 7890 || probedURL != core.ClaudeTraceURL(claudeMainSite) {
 			t.Fatalf("got status=%q detail=%q exit=%+v ep=%+v url=%q", st, detail, exit, probedEP, probedURL)
 		}
-		if !strings.Contains(detail, ":7890") || !strings.Contains(detail, "198.51.100.89") || !strings.Contains(detail, "一致") {
+		if !strings.Contains(detail, ":7890") || !strings.Contains(detail, "192.0.2.89") || !strings.Contains(detail, "一致") {
 			t.Fatalf("unexpected matched detail: %q", detail)
 		}
 
@@ -235,7 +235,7 @@ func TestCheckClaudeDuetExitBranches(t *testing.T) {
 		if st != core.DuetStatusMismatch || !exit.Reachable || exit.CountryCode != "JP" {
 			t.Fatalf("got status=%q detail=%q exit=%+v", st, detail, exit)
 		}
-		if !strings.Contains(detail, "串 IP 风险") || !strings.Contains(detail, "198.51.100.22") || !strings.Contains(detail, "198.51.100.89") {
+		if !strings.Contains(detail, "串 IP 风险") || !strings.Contains(detail, "198.51.100.22") || !strings.Contains(detail, "192.0.2.89") {
 			t.Fatalf("unexpected mismatch detail: %q", detail)
 		}
 	})
@@ -275,7 +275,7 @@ func TestCheckClaudeDuetExitBranches(t *testing.T) {
 		}
 
 		c.probeDuetTraceFn = func(context.Context, core.LocalProxyEndpoint, string) core.DomainTraceResult {
-			return core.DomainTraceResult{Reachable: true, RawIP: "198.51.100.89", Country: "US"}
+			return core.DomainTraceResult{Reachable: true, RawIP: "192.0.2.89", Country: "US"}
 		}
 		st2, detail2, exit2 := c.checkClaudeDuetExit(t.Context(), cfg, core.ExitInfo{})
 		if st2 != core.DuetStatusUnverified || !exit2.Reachable || !strings.Contains(detail2, "Furci 主出口") {
@@ -298,8 +298,8 @@ func TestRunSelfTestPopulatesClaudeDuetStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Main port open: general exit is US IP A, claude.ai split rule is US IP B (198.51.100.89),
-	//    and Claude Duet via :7890 also exits via 198.51.100.89 -> MUST report DuetStatusMatched!
+	// 1. Main port open: general exit is US IP A, claude.ai split rule is US IP B (192.0.2.89),
+	//    and Claude Duet via :7890 also exits via 192.0.2.89 -> MUST report DuetStatusMatched!
 	adapter := &duetMockAdapter{duetAppPath: "/Applications/Claude Duet.app", duetRunning: true}
 	adapter.setSysProxies([]OSProxyCandidate{{Host: "127.0.0.1", Port: 7890, Scheme: "http"}}, false)
 
@@ -310,16 +310,16 @@ func TestRunSelfTestPopulatesClaudeDuetStatus(t *testing.T) {
 			return exitIn("US", "198.51.100.1")
 		},
 		domainTraceFn: func(context.Context, int, core.ProxyProtocol, string) core.DomainTraceResult {
-			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "198.51.100.89"}
+			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "192.0.2.89"}
 		},
 		probeDuetTraceFn: func(context.Context, core.LocalProxyEndpoint, string) core.DomainTraceResult {
-			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "198.51.100.89"}
+			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "192.0.2.89"}
 		},
 	}
 	t.Cleanup(c.Shutdown)
 
 	res := c.RunSelfTest(t.Context())
-	if !res.ProxyPassOK || res.DuetStatus != core.DuetStatusMatched || !strings.Contains(res.DuetDetail, "198.51.100.89") {
+	if !res.ProxyPassOK || res.DuetStatus != core.DuetStatusMatched || !strings.Contains(res.DuetDetail, "192.0.2.89") {
 		t.Fatalf("expected matched duet status aligned to claude.ai split IP, got status=%q detail=%q res=%+v", res.DuetStatus, res.DuetDetail, res)
 	}
 
@@ -368,7 +368,7 @@ func TestDuetWatchdogSyncFreezeThawAndDisable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	usExit := exitIn("US", "198.51.100.89")
+	usExit := exitIn("US", "192.0.2.89")
 	hkExit := exitIn("HK", "203.0.113.10")
 	var currentCountry core.ExitInfo
 
@@ -389,7 +389,7 @@ func TestDuetWatchdogSyncFreezeThawAndDisable(t *testing.T) {
 			return core.DomainTraceResult{Reachable: true, Country: currentCountry.CountryCode, RawIP: currentCountry.RawIP}
 		},
 		probeDuetTraceFn: func(context.Context, core.LocalProxyEndpoint, string) core.DomainTraceResult {
-			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "198.51.100.89"}
+			return core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "192.0.2.89"}
 		},
 	}
 	t.Cleanup(c.Shutdown)
@@ -477,7 +477,7 @@ func TestDuetWatchdogUnprotectedRestrictedFreezeAndAutoThaw(t *testing.T) {
 	cfg.Enabled = true
 	cfg.GuardDesktopLaunch = true
 	cfg.BlockRestrictedRegions = true
-	mainUS := exitIn("US", "198.51.100.89")
+	mainUS := exitIn("US", "192.0.2.89")
 
 	adapter := &duetMockAdapter{duetAppPath: "/Applications/Claude Duet.app", duetRunning: true}
 	told := &notes{}
@@ -524,7 +524,7 @@ func TestDuetWatchdogUnprotectedRestrictedFreezeAndAutoThaw(t *testing.T) {
 	if !c.DuetStopped() || probeCalls != 1 || len(told.all()) != 1 {
 		t.Fatalf("TUN without an answer must not thaw Duet: frozen=%v probes=%d notices=%v", c.DuetStopped(), probeCalls, told.all())
 	}
-	traceRes = core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "198.51.100.89"}
+	traceRes = core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "192.0.2.89"}
 	now = now.Add(duetThawProbeInterval)
 	c.evaluateDuetWatchdog(t.Context(), cfg, mainUS, false)
 	_, dt = adapter.duetCounts()
@@ -558,7 +558,7 @@ func TestDuetWatchdogUnprotectedRestrictedFreezeAndAutoThaw(t *testing.T) {
 
 	// Switch to compliant US -> +10s tick probes and auto-thaws cleanly.
 	now = now.Add(duetThawProbeInterval)
-	traceRes = core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "198.51.100.89"}
+	traceRes = core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "192.0.2.89"}
 	c.evaluateDuetWatchdog(t.Context(), cfg, mainUS, false)
 	_, dt = adapter.duetCounts()
 	if c.DuetStopped() || dt != 2 || probeCalls != 3 || len(told.all()) != 4 {
@@ -577,7 +577,7 @@ func TestDuetWatchdogMismatchWarnsWithDedupAndNeverFreezes(t *testing.T) {
 	cfg.CustomPort = listenLoopback(t)
 	cfg.GuardDesktopLaunch = true
 	cfg.BlockRestrictedRegions = true
-	mainUS := exitIn("US", "198.51.100.89")
+	mainUS := exitIn("US", "192.0.2.89")
 
 	adapter := &duetMockAdapter{duetAppPath: "/Applications/Claude Duet.app", duetRunning: true}
 	adapter.setSysProxies([]OSProxyCandidate{{Host: "127.0.0.1", Port: 7890, Scheme: "http"}}, false)
@@ -605,7 +605,7 @@ func TestDuetWatchdogMismatchWarnsWithDedupAndNeverFreezes(t *testing.T) {
 	if c.DuetStopped() || df != 0 || probeCalls != 1 || len(told.all()) != 1 {
 		t.Fatalf("mismatch must warn without freezing: frozen=%v df=%d probes=%d notices=%v", c.DuetStopped(), df, probeCalls, told.all())
 	}
-	told.expect(t, "initial mismatch", "Claude Duet 串 IP 风险|…198.51.100.77…198.51.100.89")
+	told.expect(t, "initial mismatch", "Claude Duet 串 IP 风险|…198.51.100.77…192.0.2.89")
 
 	// 2. +2s tick: throttled by 30s normal probe cadence (0 extra probes).
 	now = now.Add(2 * time.Second)
@@ -639,7 +639,7 @@ func TestDuetWatchdogMismatchWarnsWithDedupAndNeverFreezes(t *testing.T) {
 
 	// 6. Matches for a while, then drifts again -> resets dedup and warns again.
 	now = now.Add(duetNormalProbeInterval)
-	traceRes = core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "198.51.100.89"}
+	traceRes = core.DomainTraceResult{Reachable: true, Country: "US", RawIP: "192.0.2.89"}
 	c.evaluateDuetWatchdog(t.Context(), cfg, mainUS, false)
 	now = now.Add(duetAlertQuietWindow)
 	traceRes = core.DomainTraceResult{Reachable: true, Country: "JP", RawIP: "198.51.100.88"}
@@ -676,7 +676,7 @@ func TestDuetWatchdogCancelledContextDuringProbeNeverFreezes(t *testing.T) {
 	cfg.Enabled = true
 	cfg.GuardDesktopLaunch = true
 	cfg.BlockRestrictedRegions = true
-	mainUS := exitIn("US", "198.51.100.89")
+	mainUS := exitIn("US", "192.0.2.89")
 
 	adapter := &duetMockAdapter{duetAppPath: "/Applications/Claude Duet.app", duetRunning: true}
 	adapter.setSysProxies([]OSProxyCandidate{{Host: "127.0.0.1", Port: 7890, Scheme: "http"}}, false)
@@ -748,7 +748,7 @@ func TestCurrentMainExitForDuetChannelLocalNoGeneralFallback(t *testing.T) {
 	t.Setenv("FURCI_SKIP_RC", "1")
 
 	generalUS := exitIn("US", "198.51.100.1")
-	splitUS := exitIn("US", "198.51.100.89")
+	splitUS := exitIn("US", "192.0.2.89")
 
 	adapter := &duetMockAdapter{duetAppPath: "/Applications/Claude Duet.app", duetRunning: true}
 	adapter.setSysProxies([]OSProxyCandidate{{Host: "127.0.0.1", Port: 7890, Scheme: "http"}}, false)

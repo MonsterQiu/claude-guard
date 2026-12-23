@@ -1060,7 +1060,7 @@ func TestCheckItemsClaudeDuetVerdicts(t *testing.T) {
 		wantResult string
 		wantTone   tone
 	}{
-		{"matched", core.DuetStatusMatched, "经系统代理 :7890 → 美国 (198.51.100.89)，与 Furci 出口一致", "同 IP 一致", toneGood},
+		{"matched", core.DuetStatusMatched, "经系统代理 :7890 → 美国 (198.51.100.89)，与 Furci 出口一致", "同一出口", toneGood},
 		{"mismatch", core.DuetStatusMismatch, "串 IP 风险：经系统代理 :7890 出口为 日本 (198.51.100.2)，但 Furci 主出口是 美国 (198.51.100.89)", "串 IP 风险", toneWarn},
 		{"fallback", core.DuetStatusFallback, "经自动代理（PAC）:7890 → 美国 (198.51.100.89)，与 Furci 出口一致；但代理一连不上节点，macOS 就会让它改用真实 IP 直连", "断线时会直连", toneWarn},
 		{"restricted", core.DuetStatusRestricted, "经系统代理 :7890 出口位于受限区：中国香港 (203.0.113.10)", "受限地区", toneBad},
