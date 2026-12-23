@@ -78,7 +78,7 @@ func duetNoProxyAlert(route duetRoute) duetAlert {
 		title:  "Claude Duet 无代理触发急停",
 		detail: route.problem(),
 		notice: "Claude Duet 防直连急停已触发",
-		body:   "检测到系统代理与虚拟网卡均已关闭，已暂停 Claude Duet 防止本机真实 IP 直连。",
+		body:   "检测到系统代理与虚拟网卡均已关闭，已暂停 Claude Duet 防止本机真实 IP 直连。可以点 Furci 的「打开 Duet」，改用网页版。",
 	}
 	if route.Cause != duetNoProxySet {
 		a.body = "已暂停 Claude Duet。" + a.detail + "。"
@@ -559,7 +559,7 @@ func compareDuetExit(cfg core.Config, route duetRoute, exit, mainExit core.ExitI
 		check.detail = fmt.Sprintf("%s（合规），Furci 主出口是 %s；一个是 IPv6、一个是 IPv4，无法比对是否同一个节点", from, mainExit.DisplayIP())
 	case cfg.ChannelMode == core.ChannelUpstream:
 		check.status = core.DuetStatusMismatch
-		check.detail = fmt.Sprintf("串 IP 风险：经%s出口为 %s (%s)，但 Furci 走的是专属 IP %s (%s)。Claude Duet 用不上专属 IP；想用同一个 IP，请改用网页版：复制 https://claude.ai/duet，再点 Furci 的「登录 / 网页版」",
+		check.detail = fmt.Sprintf("串 IP 风险：经%s出口为 %s (%s)，但 Furci 走的是专属 IP %s (%s)。Claude Duet 用不上专属 IP；想用同一个 IP，请点 Furci 的「打开 Duet」，改用网页版",
 			route.via(), exit.CountryName, exit.DisplayIP(), mainExit.CountryName, mainExit.DisplayIP())
 	default:
 		check.status = core.DuetStatusMismatch
