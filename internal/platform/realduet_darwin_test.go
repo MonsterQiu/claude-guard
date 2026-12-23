@@ -276,6 +276,56 @@ func TestRealDuetDarwin(t *testing.T) {
 	}
 }
 
+// The official app, as far as it goes without an account: with a system proxy it goes online through
+// that alone, without one it is stopped, and then it goes on.
+func TestRealDuetAppDarwin(t *testing.T) {
+	realMachine(t)
+	network := newMacNetwork(t)
+	rec := startRecorder(t)
+	https := fmt.Sprintf("-setsecurewebproxy %%s 127.0.0.1 %d", rec.port)
+	network.use(https)
+	c := startFurci(t, rec, "")
+	d := c.adapter.(*darwinAdapter)
+	app := d.FindClaudeDuetApp()
+	if app == "" {
+		t.Fatal("Claude Duet is not installed")
+	}
+	t.Cleanup(func() { _ = exec.Command("pkill", "-9", "-f", "/Claude Duet.app/").Run() })
+	isDuet := func(path string) bool {
+		return strings.Contains(path, "/Claude Duet.app/") || strings.HasPrefix(filepath.Base(path), "Aibo") // packets come with bare names
+	}
+	during := func(name string, stopped bool, change func(), wait time.Duration) {
+		t.Helper()
+		rec.take()
+		start := time.Now()
+		stop := watchMachine(t)
+		change()
+		time.Sleep(wait)
+		l := stop()
+		screenshot(t, "duet "+name)
+		past := table{start: start}
+		for _, conn := range l.conns {
+			if l.from(conn.pid, conn.program, conn.at, isDuet) {
+				past.add(conn.at, fmt.Sprintf("%s %s %s by %s", conn.proto, conn.addr, conn.host, conn.program))
+			}
+		}
+		t.Logf("%s: pids %v, stopped=%v\npast the proxy:%v\nthrough it: %v", name, d.claudeDuetPIDs(), c.DuetStopped(), &past, rec.take())
+		if !d.IsClaudeDuetRunning() || c.DuetStopped() != stopped {
+			t.Errorf("%s: running=%v, stopped=%v", name, d.IsClaudeDuetRunning(), c.DuetStopped())
+		}
+		if !stopped && len(past.n) > 0 {
+			t.Errorf("%s: it went online past the proxy", name)
+		}
+	}
+	during("with a proxy", false, func() {
+		if out, err := exec.Command("open", "-a", app).CombinedOutput(); err != nil {
+			t.Fatalf("open: %v, %s", err, out)
+		}
+	}, 45*time.Second)
+	during("without a proxy", true, func() { network.use() }, 12*time.Second)
+	during("with the proxy again", false, func() { network.use(https) }, 20*time.Second)
+}
+
 // cutListener can cut the connections it has accepted, those of a proxy included.
 type cutListener struct {
 	net.Listener

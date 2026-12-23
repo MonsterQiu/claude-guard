@@ -91,7 +91,7 @@ jobs:
 
   duet:
     name: Claude Duet's guard (macOS)
-    runs-on: macos-15-intel # Duet itself needs a newer macOS and a sign-in, so a stand-in takes its place
+    runs-on: macos-15-intel # with a stand-in for Duet, which needs a newer macOS
     timeout-minutes: 15
     env:
       REAL_CLAUDE_OUT: ${{ github.workspace }}/out
@@ -101,4 +101,30 @@ jobs:
         with:
           go-version: "1.27.x"
       - name: Change the proxy settings under the stand-in
-        run: go test -tags realclaude -run TestRealDuet -v -timeout 12m ./internal/platform/
+        run: go test -tags realclaude -run 'TestRealDuetDarwin$' -v -timeout 12m ./internal/platform/
+
+  duet-app:
+    name: Claude Duet (macOS)
+    runs-on: macos-26 # it runs on nothing older, nor on Intel
+    timeout-minutes: 25
+    env:
+      REAL_CLAUDE_OUT: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+      - name: Install Claude Duet
+        run: |
+          mkdir -p "$REAL_CLAUDE_OUT"
+          curl -fsSL -o "$RUNNER_TEMP/duet.dmg" https://downloads.claude.ai/claude-duet/mac/latest/Claude-Duet.dmg
+          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/duet" "$RUNNER_TEMP/duet.dmg" | tail -1
+          ditto "$RUNNER_TEMP/duet/Claude Duet.app" "/Applications/Claude Duet.app"
+      - name: Run it under Furci
+        run: go test -tags realclaude -run 'TestRealDuetAppDarwin$' -v -timeout 15m ./internal/platform/
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: screenshots-duet
+          path: out
+          retention-days: 7
