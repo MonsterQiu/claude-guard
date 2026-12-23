@@ -9,41 +9,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel, macos-26]
-        part: [rights, mute, gone]
+        os: [macos-26-intel, macos-15-intel]
+        part: [misc, cut]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: bash scripts/dev/duet/exp2.sh ${{ matrix.part }}
-        timeout-minutes: 14
+      - run: bash scripts/dev/duet/exp3.sh ${{ matrix.part }}
+        timeout-minutes: 8
         continue-on-error: true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: ${{ matrix.part }}-${{ matrix.os }}
-          path: out
-          retention-days: 3
-  app:
-    runs-on: macos-26
-    timeout-minutes: 20
-    env:
-      REAL_CLAUDE_OUT: ${{ github.workspace }}/out
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.27.x"
-      - run: |
-          mkdir -p out
-          curl -fsSL -o "$RUNNER_TEMP/duet.dmg" https://downloads.claude.ai/claude-duet/mac/latest/Claude-Duet.dmg
-          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/duet" "$RUNNER_TEMP/duet.dmg" | tail -1
-          ditto "$RUNNER_TEMP/duet/Claude Duet.app" "/Applications/Claude Duet.app"
-      - run: go test -tags realclaude -run 'TestExpDuetPAC' -v -timeout 12m ./internal/platform/ 2>&1 | tee out/app.log
-        shell: bash
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: app
           path: out
           retention-days: 3

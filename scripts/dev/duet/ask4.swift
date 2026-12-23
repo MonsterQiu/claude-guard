@@ -42,7 +42,30 @@ func raw(_ host: String) {
     }
     c.start(queue: .global()); if done.wait(timeout: .now() + limit + 20) == .timedOut { print("  connection: gave up waiting") }; c.cancel()
 }
+final class Many: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ s: URLSession, task: URLSessionTask, didFinishCollecting m: URLSessionTaskMetrics) {
+        let t = m.transactionMetrics.map { "\($0.isProxyConnection ? "PROXY" : "DIRECT") \($0.remoteAddress ?? "-"):\($0.remotePort ?? 0) \($0.networkProtocolName ?? "-")\($0.isReusedConnection ? " reused" : "")" }.joined(separator: " then ")
+        print("  \(at()) \(task.originalRequest?.httpMethod ?? "") \(t) status \((task.response as? HTTPURLResponse)?.statusCode ?? 0) \(task.error.map { "error \(($0 as NSError).code)" } ?? "ok")")
+    }
+}
+func many(_ url: String, _ seconds: Double, _ method: String) { // one session for all requests, as in an app
+    let c = URLSessionConfiguration.default; c.timeoutIntervalForRequest = limit; c.urlCache = nil
+    let s = URLSession(configuration: c, delegate: Many(), delegateQueue: nil)
+    while Date().timeIntervalSince(start) < seconds {
+        var r = URLRequest(url: URL(string: url)!); r.httpMethod = method; if method == "POST" { r.httpBody = Data("x".utf8) }
+        let done = DispatchSemaphore(value: 0); s.dataTask(with: r) { _, _, _ in done.signal() }.resume(); done.wait(); usleep(700_000)
+    }
+    usleep(300_000)
+}
+func udp(_ host: String, _ seconds: Double) {
+    let p = NWParameters.udp; p.preferNoProxies = true
+    let c = NWConnection(host: .init(host), port: 3478, using: p); c.stateUpdateHandler = { print("  \(at()) udp \($0)") }; c.start(queue: .global())
+    while Date().timeIntervalSince(start) < seconds { c.send(content: Data(repeating: 0, count: 20), completion: .idempotent); usleep(300_000) }
+    c.cancel()
+}
 switch args[1] {
+case "many": many(args[2], Double(args[3])!, args.count > 4 ? args[4] : "GET")
+case "udp": udp(args[2], Double(args[3])!)
 case "data": data(args[2])
 case "ws": socket(args[2])
 case "raw": raw(args[2])
