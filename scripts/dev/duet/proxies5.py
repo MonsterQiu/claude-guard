@@ -1,7 +1,7 @@
 # HTTP proxies on 17001 and 17002, a SOCKS5 one on 17003, PAC files on 17004, and on 17020 an HTTP proxy that does what the file "mode" says.
 import socket, threading, sys, struct, time
-W = sys.argv[1]; T0 = time.time()
-def log(*a): sys.stdout.write(' '.join(map(str, a)) + '\n'); sys.stdout.flush()
+W = sys.argv[1]; T0 = time.time(); PORTS = sys.argv[2].split(',')
+def log(*a): sys.stdout.write('%7.3f ' % (time.time() - T0) + ' '.join(map(str, a)) + '\n'); sys.stdout.flush()
 def pump(a, b):
     try:
         while (d := a.recv(65536)): b.sendall(d)
@@ -17,7 +17,12 @@ def http(c, name, mode='good'):
         data += d
     line = data.split(b'\r\n')[0].decode(); log(name, mode if name == 'GATEWAY' else '', line)
     if mode == 'close': c.close(); return
-    if mode == 'mute': time.sleep(30); c.close(); return
+    if mode == 'mute':
+        c.settimeout(200)
+        try: d = c.recv(10)
+        except OSError as e: d = e
+        log(name, 'the client of the mute proxy says', d); c.close(); return
+    if mode.startswith('hold'): time.sleep(int(mode[4:])); log(name, 'answers now')
     if mode.isdigit(): c.sendall(b'HTTP/1.1 %s No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' % mode.encode()); c.close(); return
     if mode.startswith('ok'):
         c.sendall(b'HTTP/1.1 200 OK\r\n\r\n')
@@ -39,9 +44,12 @@ def socks(c, name):
     u = socket.create_connection((host, port), 8); c.sendall(b'\5\0\0\1\0\0\0\0\0\0')
     threading.Thread(target=pump, args=(c, u), daemon=True).start(); pump(u, c)
 def pac(c, name):
-    path = c.recv(4096).split(b' ')[1].decode(); log(name, path)
-    body = open(W + path.split('?')[0]).read().encode()
-    c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: %d\r\nConnection: close\r\n\r\n' % len(body) + body); c.close()
+    data = c.recv(4096); log(name, 'got', data[:60])
+    if not data.startswith(b'GET '):
+        if name == 'PAC-400': c.sendall(b'HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request')
+        c.close(); log(name, 'closed'); return
+    body = open(W + data.split(b' ')[1].decode().split('?')[0]).read().encode()
+    c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: %d\r\nConnection: close\r\n\r\n' % len(body) + body); c.close(); log(name, 'served')
 def serve(port, f, name):
     s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', port)); s.listen(50)
     def one(c):
@@ -49,6 +57,6 @@ def serve(port, f, name):
         except Exception as e: log(name, 'error', e)
     while True:
         c, _ = s.accept(); threading.Thread(target=one, args=(c,), daemon=True).start()
-for p, f, n in ((17001, http, 'HTTP-A'), (17002, http, 'HTTP-B'), (17003, socks, 'SOCKS'), (17004, pac, 'PAC'), (17020, gateway, 'GATEWAY')):
-    threading.Thread(target=serve, args=(p, f, n), daemon=True).start()
-log('ready'); time.sleep(3600)
+KINDS = {'17001': (http, 'HTTP-A'), '17002': (http, 'HTTP-B'), '17003': (socks, 'SOCKS'), '17004': (pac, 'PAC-close'), '17005': (pac, 'PAC-400'), '17020': (gateway, 'GATEWAY')}
+for p in PORTS: threading.Thread(target=serve, args=(int(p), *KINDS[p]), daemon=True).start()
+log('ready', *PORTS); time.sleep(3600)

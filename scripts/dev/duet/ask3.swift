@@ -5,6 +5,7 @@ import Network
 setvbuf(stdout, nil, _IOLBF, 0)
 let args = CommandLine.arguments
 let start = Date()
+let limit = Double(ProcessInfo.processInfo.environment["T"] ?? "6")! // of a request, as an app would set it
 func at() -> String { String(format: "%5.1f", Date().timeIntervalSince(start)) }
 
 final class Watcher: NSObject, URLSessionWebSocketDelegate {
@@ -19,14 +20,14 @@ final class Watcher: NSObject, URLSessionWebSocketDelegate {
     }
 }
 func session(_ w: Watcher) -> URLSession {
-    let c = URLSessionConfiguration.ephemeral; c.timeoutIntervalForRequest = 6
+    let c = URLSessionConfiguration.ephemeral; c.timeoutIntervalForRequest = limit
     return URLSession(configuration: c, delegate: w, delegateQueue: nil)
 }
 func data(_ url: String) { let w = Watcher("data"), s = session(w); s.dataTask(with: URL(string: url)!).resume(); w.done.wait(); s.invalidateAndCancel() }
 func socket(_ url: String) {
     let w = Watcher("websocket"), s = session(w), t = s.webSocketTask(with: URL(string: url)!)
     t.resume(); t.receive { _ in }
-    if w.done.wait(timeout: .now() + 9) == .timedOut { print("  \(at()) websocket: nothing after 9 s") }
+    if w.done.wait(timeout: .now() + limit + 20) == .timedOut { print("  \(at()) websocket: gave up waiting") }
     s.invalidateAndCancel()
 }
 func raw(_ host: String) {
@@ -39,12 +40,16 @@ func raw(_ host: String) {
         default: break
         }
     }
-    c.start(queue: .global()); if done.wait(timeout: .now() + 8) == .timedOut { print("  connection: nothing after 8 s") }; c.cancel()
+    c.start(queue: .global()); if done.wait(timeout: .now() + limit + 20) == .timedOut { print("  connection: gave up waiting") }; c.cancel()
 }
 switch args[1] {
 case "data": data(args[2])
 case "ws": socket(args[2])
 case "raw": raw(args[2])
+case "burst": // a request every 3 s, whether the ones before have ended or not
+    let all = DispatchGroup()
+    while Date().timeIntervalSince(start) < Double(args[3])! { all.enter(); DispatchQueue.global().async { data(args[2]); all.leave() }; sleep(3) }
+    all.wait()
 case "loop": while Date().timeIntervalSince(start) < Double(args[3])! { data(args[2]); usleep(500_000) }
 default: break
 }
