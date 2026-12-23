@@ -36,6 +36,11 @@ var viaProxy = duetRoute{Kind: duetRouteProxy, Proxy: OSProxyCandidate{Host: "12
 func newDuetBench(t *testing.T) *duetBench {
 	cfg, _ := setupHome(t, true)
 	b := &duetBench{t: t, c: testController(), mac: &duetMockAdapter{}, cfg: cfg, told: &notes{}, now: time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)}
+	first := b.c
+	t.Cleanup(func() { // a refresh of the status starts a gateway, and there are only ten ports for those
+		first.stopRelay()
+		b.c.stopRelay()
+	})
 	b.mac.setDuetState("/Applications/Claude Duet.app", true)
 	b.mac.setRoute(viaProxy)
 	b.sees(trace("US", "198.51.100.7"))
