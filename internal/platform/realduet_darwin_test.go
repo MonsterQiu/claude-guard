@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,15 +202,36 @@ func TestRealDuetDarwin(t *testing.T) {
 	step("PAC, direct", true, pac("DIRECT"))
 	step("PAC, closed port", true, pac("PROXY 127.0.0.1:9"))
 	step("PAC, closed port, HTTPS", false, pac("PROXY 127.0.0.1:9"), https)
-	step("PAC, the node is down", true, pac("PROXY "+refuses))
 	step("PAC, the node is down, HTTPS", false, pac("PROXY "+refuses), https)
+
+	// Now the node goes down while Duet is at it.
+	var down atomic.Bool
+	flaky := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			http.Error(w, "the node is down", http.StatusBadGateway)
+			return
+		}
+		rec.ServeHTTP(w, r)
+	}))
+	wire := &cutListener{Listener: flaky.Listener}
+	flaky.Listener = wire
+	flaky.Start()
+	defer flaky.Close()
+	step("PAC, a node that is up", false, pac("PROXY "+strings.TrimPrefix(flaky.URL, "http://")))
+	down.Store(true)
+	wire.cut()
+	took, before, after := duet.expect(true)
+	t.Logf("the node goes down: stopped after %.1fs, %d direct requests before that", took.Seconds(), count(before, "direct"))
+	if len(after) > 0 {
+		t.Errorf("the node is down: a stopped Duet says %q", after)
+	}
 	step("HTTPS, claude.ai excepted", true, https, "-setproxybypassdomains %s claude.ai")
 	step("Furci's gateway", false, fmt.Sprintf("-setsecurewebproxy %%s 127.0.0.1 %d", c.relay.Port()))
 
 	// Whoever finds Duet hanging quits it by force, and opens it again.
 	step("no proxy again", true)
 	duet.open()
-	took, before, after := duet.expect(true)
+	took, before, after = duet.expect(true)
 	t.Logf("opened again: stopped after %.1fs, %d requests before that", took.Seconds(), len(before))
 	if len(after) > 0 {
 		t.Errorf("opened again: a stopped Duet says %q", after)
@@ -250,6 +273,31 @@ func TestRealDuetDarwin(t *testing.T) {
 	next.Shutdown()
 	if duet.stopped() {
 		t.Error("Furci has quit, and Duet is still stopped")
+	}
+}
+
+// cutListener can cut the connections it has accepted, those of a proxy included.
+type cutListener struct {
+	net.Listener
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func (l *cutListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		l.mu.Lock()
+		l.conns = append(l.conns, conn)
+		l.mu.Unlock()
+	}
+	return conn, err
+}
+
+func (l *cutListener) cut() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, conn := range l.conns {
+		_ = conn.Close()
 	}
 }
 

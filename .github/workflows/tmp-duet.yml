@@ -5,9 +5,9 @@ on:
 permissions:
   contents: read
 jobs:
-  app:
-    runs-on: macos-26
-    timeout-minutes: 30
+  guard:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
     env:
       REAL_CLAUDE_OUT: ${{ github.workspace }}/out
     steps:
@@ -15,18 +15,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.27.x"
-      - run: |
-          sw_vers; mkdir -p out
-          curl -fsSL -o "$RUNNER_TEMP/duet.dmg" https://downloads.claude.ai/claude-duet/mac/latest/Claude-Duet.dmg
-          ls -la "$RUNNER_TEMP/duet.dmg"
-          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/duet" "$RUNNER_TEMP/duet.dmg" | tail -2
-          ls "$RUNNER_TEMP/duet"; ditto "$RUNNER_TEMP/duet/Claude Duet.app" "/Applications/Claude Duet.app"
-          plutil -extract LSMinimumSystemVersion raw "/Applications/Claude Duet.app/Contents/Info.plist"
-      - run: go test -tags realclaude -run 'TestRealDuetApp' -v -timeout 12m ./internal/platform/ 2>&1 | tee out/app.log
+      - run: mkdir -p out && go test -tags realclaude -run 'TestRealDuet' -v -timeout 12m ./internal/platform/ 2>&1 | tee out/guard.log
         shell: bash
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: app
+          name: guard
           path: out
           retention-days: 3

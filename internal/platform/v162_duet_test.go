@@ -173,8 +173,8 @@ func TestV162_DuetBehindPACThatFallsBack(t *testing.T) {
 	if status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, us); b.c.DuetStopped() || status != core.DuetStatusMatched || !strings.Contains(detail, ":7891 → 美国") {
 		t.Errorf("the second proxy works: %q %q", status, detail)
 	}
-	b.main = trace("JP", "198.51.100.20")
-	b.c.recordMainClaudeExit(exitIn("JP", "198.51.100.20"))
+	b.main = trace("JP", "203.0.113.20")
+	b.c.recordMainClaudeExit(exitIn("JP", "203.0.113.20"))
 	b.pass(duetNormalProbeInterval)
 	if told := b.told.all(); !strings.Contains(told[len(told)-1], "经系统代理 :7891 出口为") {
 		t.Errorf("the second proxy leads elsewhere: %q", told)
@@ -421,7 +421,8 @@ func TestV162_DuetExitsAreComparedFairly(t *testing.T) {
 		{"IPv6 and IPv4", "2001:db8:1:2::7", "198.51.100.7", core.DuetStatusUnverified, "一个是 IPv6、一个是 IPv4"},
 		{"IPv4 and IPv6", "198.51.100.7", "2001:db8:1:2::7", core.DuetStatusUnverified, "一个是 IPv6、一个是 IPv4"},
 		{"another network", "2001:db8:1:2::7", "2001:db8:1:3::7", core.DuetStatusMismatch, "串 IP 风险"},
-		{"another", "198.51.100.8", "198.51.100.7", core.DuetStatusMismatch, "串 IP 风险"},
+		{"a neighbour", "198.51.100.8", "198.51.100.7", core.DuetStatusMatched, "同一个网段"},
+		{"another", "203.0.113.7", "198.51.100.7", core.DuetStatusMismatch, "串 IP 风险"},
 	} {
 		b.sees(trace("US", tc.duet))
 		status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, exitIn("US", tc.main))
@@ -431,8 +432,8 @@ func TestV162_DuetExitsAreComparedFairly(t *testing.T) {
 	}
 
 	b.c.recordMainClaudeExit(exitIn("US", "198.51.100.7")) // hours ago, on node A
-	b.sees(trace("JP", "198.51.100.20"))                   // node B, for both
-	b.main = trace("JP", "198.51.100.20")
+	b.sees(trace("JP", "203.0.113.20"))                    // node B, for both
+	b.main = trace("JP", "203.0.113.20")
 	b.pass(2 * time.Minute)
 	b.want("the user switched to another node", false)
 	if b.asks != 1 {
@@ -442,13 +443,13 @@ func TestV162_DuetExitsAreComparedFairly(t *testing.T) {
 	b.sees(trace("US", "198.51.100.8"))
 	b.pass(2 * time.Minute)
 	b.want("Claude's exit is unknown", false)
-	b.main = trace("JP", "198.51.100.20")
+	b.main = trace("JP", "203.0.113.20")
 	b.pass(2 * time.Minute)
-	b.want("they do differ", false, "Claude Duet 串 IP 风险|…198.51.100.8…198.51.100.20…固定到同一个节点")
+	b.want("they do differ", false, "Claude Duet 串 IP 风险|…198.51.100.8…203.0.113.20…固定到同一个节点")
 
 	// A proxy client that spreads connections over many nodes.
 	for i := range 20 {
-		b.sees(trace("US", "198.51.100."+string(rune('0'+i%10))))
+		b.sees(trace("US", []string{"198.51.100.9", "192.0.2.9"}[i%2]))
 		b.pass(duetNormalProbeInterval)
 	}
 	b.want("many nodes", false, "Claude Duet 串 IP 风险|")
