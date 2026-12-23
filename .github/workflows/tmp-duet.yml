@@ -5,21 +5,21 @@ on:
 permissions:
   contents: read
 jobs:
-  guard:
-    runs-on: macos-15-intel
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
-    env:
-      REAL_CLAUDE_OUT: ${{ github.workspace }}/out
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.27.x"
-      - run: mkdir -p out && go test -tags realclaude -run 'TestRealDuet' -v -timeout 12m ./internal/platform/ 2>&1 | tee out/guard.log
-        shell: bash
+      - run: bash scripts/dev/duet/exp.sh
+        timeout-minutes: 14
+        continue-on-error: true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: guard
+          name: exp-${{ matrix.os }}
           path: out
           retention-days: 3

@@ -124,11 +124,18 @@ func TestRealBrowser(t *testing.T) {
 
 			port := c.relay.Port()
 			c.stopRelay()
-			taken, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-			if err != nil {
-				t.Fatal(err)
+			// Someone else takes the port. The tests of the other packages, which run at the same time,
+			// start gateways, too, so that it may be one of those for a moment.
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+				taken, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+				if err == nil {
+					defer taken.Close()
+					break
+				}
+				if time.Now().After(deadline) {
+					break // it is taken for good
+				}
 			}
-			defer taken.Close()
 			if moved, cmdline := open("https://console.anthropic.com/"); moved == first || c.relay.Port() == port || extractProxyServerArg(cmdline) != core.ProxyURL(c.relay.Port(), core.ProtoHTTP) {
 				t.Errorf("the gateway went from port %d to %d, the browser from process %d to %d: %q", port, c.relay.Port(), first, moved, cmdline)
 			}

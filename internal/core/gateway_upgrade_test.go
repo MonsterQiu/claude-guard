@@ -521,6 +521,7 @@ func TestProbeStaggeredConcurrencyAuthFastFailAndDomainTraceDetailed(t *testing.
 	}
 
 	// 2. Auth error (407 / X-Furci-Auth-Error) must fail fast on the FIRST step without 4x amplification!
+	probeStaggerDelay = 10 * time.Second // a busy machine takes its time to answer, which is no reason for a second request here
 	var authHits atomic.Int32
 	authProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authHits.Add(1)

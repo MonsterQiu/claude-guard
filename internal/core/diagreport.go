@@ -12,8 +12,8 @@ import (
 var (
 	reDiagCGToken    = regexp.MustCompile(`(?i)\bcg1://[^\s,;'"` + "`" + `)\]]+`)
 	reDiagSealed     = regexp.MustCompile(`(?i)\benc1:[^\s,;'"` + "`" + `)\]]+`)
-	reDiagSchemeAuth = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@`)
-	reDiagBareAuth   = regexp.MustCompile(`([^\s/@:]+:/?[^\s/]\S*)@([a-zA-Z0-9.\[\]:-]+)`) // not a scheme, whose colon has // after it
+	reDiagSchemeAuth = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)\S*@([^\s"'<>，。；、）」]*)`)
+	reDiagBareAuth   = regexp.MustCompile(`()[^\s/@:]+:/?[^\s/]\S*@([^\s"'<>，。；、）」]*)`) // not a scheme, whose colon has // after it
 	reDiagAuthHeader = regexp.MustCompile(`(?i)(proxy-authorization|authorization)\s*:\s*(basic|bearer)\s+[^\s,;)\]]+`)
 	reDiagKVSecret   = regexp.MustCompile(`(?i)\b(password|passwd|pwd|pass|secret|token|api[_-]?key)\s*([=:])\s*([^\s,;'"` + "`" + `)\]]+)`)
 	reDiagIPv4       = regexp.MustCompile(`\d{1,3}(?:\.\d{1,3}){3}`) // also within a node's name, as in "US_203.0.113.9"
@@ -21,6 +21,7 @@ var (
 	reDiagLink       = regexp.MustCompile(`(?i)(https?://)[^\s"'<>，。；、）」]+`)
 	// reDiagColonAuth matches the end of a host:port:user:pass that runs into the text around it.
 	reDiagColonAuth = regexp.MustCompile(`(:\d{2,5}):[^\s:]+:\S+`)
+	reDiagHost      = regexp.MustCompile(`^(?:\[[0-9a-fA-F:.]+\]|\d{1,3}(?:\.\d{1,3}){3}|(?:[a-zA-Z0-9_-]+\.)+[a-zA-Z][a-zA-Z0-9-]+|localhost)(?::\d{1,5})?(?:[/),;:\]].*)?$`)
 	reDiagDomain    = regexp.MustCompile(`(?i)(?:[a-z0-9_-]+\.)+[a-z][a-z0-9_-]+`)
 	// reDiagNotDomain matches what only looks like a domain name: files, "Client.Timeout" in Go's
 	// errors, and the network adapter of Clash.Meta.
@@ -256,8 +257,8 @@ func SanitizeDiagText(s string) string {
 	s = strings.Join(fields, " ")
 
 	// 3. Scrub any remaining URL userinfo (e.g. non-proxy schemes or URLs without explicit port) and key=secret pairs
-	s = reDiagSchemeAuth.ReplaceAllString(s, "${1}[REDACTED]@")
-	s = reDiagBareAuth.ReplaceAllString(s, "[REDACTED]@${2}")
+	s = hideDiagAuth(reDiagSchemeAuth, s)
+	s = hideDiagAuth(reDiagBareAuth, s)
 	s = reDiagColonAuth.ReplaceAllString(s, "${1}:[REDACTED]")
 	s = reDiagKVSecret.ReplaceAllString(s, "${1}${2}[REDACTED]")
 
@@ -293,6 +294,18 @@ func SanitizeDiagText(s string) string {
 	})
 
 	return s
+}
+
+// hideDiagAuth hides what comes before the last @ in the matches of re. What comes after it stays only
+// if it is a host: it may also be the rest of a password that contains an @.
+func hideDiagAuth(re *regexp.Regexp, s string) string {
+	return re.ReplaceAllStringFunc(s, func(m string) string {
+		parts := re.FindStringSubmatch(m)
+		if reDiagHost.MatchString(parts[2]) {
+			return parts[1] + "[REDACTED]@" + parts[2]
+		}
+		return parts[1] + "[REDACTED]"
+	})
 }
 
 func sanitizeMaskedIPField(v string) string {

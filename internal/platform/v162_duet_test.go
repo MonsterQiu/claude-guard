@@ -36,6 +36,11 @@ var viaProxy = duetRoute{Kind: duetRouteProxy, Proxy: OSProxyCandidate{Host: "12
 func newDuetBench(t *testing.T) *duetBench {
 	cfg, _ := setupHome(t, true)
 	b := &duetBench{t: t, c: testController(), mac: &duetMockAdapter{}, cfg: cfg, told: &notes{}, now: time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)}
+	first := b.c
+	t.Cleanup(func() { // a refresh of the status starts a gateway, and there are only ten ports for those
+		first.stopRelay()
+		b.c.stopRelay()
+	})
 	b.mac.setDuetState("/Applications/Claude Duet.app", true)
 	b.mac.setRoute(viaProxy)
 	b.sees(trace("US", "198.51.100.7"))
@@ -125,9 +130,10 @@ func TestV162_DuetBehindPACOrFurciRuns(t *testing.T) {
 	}
 }
 
-// Tried out on macOS: where a PAC file names a proxy, and none is set by hand, macOS goes online
-// directly as soon as that proxy refuses, though its port is open. So Duet may run only while the
-// proxy works, and the user should know.
+// Tried out on macOS: where a PAC file names a proxy, and none is set by hand, a program that has just
+// started goes online directly if that proxy refuses, though its port is open. One that had been
+// using the proxy did not, for as long as it was watched. So Duet may run only while the proxy
+// works, and the user should know.
 func TestV162_DuetBehindPACThatFallsBack(t *testing.T) {
 	b := newDuetBench(t)
 	us := exitIn("US", "198.51.100.7")
@@ -135,7 +141,7 @@ func TestV162_DuetBehindPACThatFallsBack(t *testing.T) {
 	b.mac.setRoute(pac)
 	b.pass(duetNormalProbeInterval + duetThawProbeInterval) // so that it has just been asked
 	b.want("the proxy works", false)
-	if status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, us); status != core.DuetStatusFallback || !strings.Contains(detail, "一致；但代理一连不上节点") {
+	if status, detail, _ := b.c.checkClaudeDuetExit(t.Context(), b.cfg, us); status != core.DuetStatusFallback || !strings.Contains(detail, "一致；但代理连不上节点时") {
 		t.Errorf("the proxy works: %q %q", status, detail)
 	}
 
@@ -545,7 +551,7 @@ func TestV162_DuetAndTheDedicatedIP(t *testing.T) {
 	t.Cleanup(b.c.stopRelay)
 	b.main = trace("US", "192.0.2.30")
 	b.pass(3 * time.Hour)
-	b.want("for three hours", false, "Claude Duet 串 IP 风险|…198.51.100.20…专属 IP…192.0.2.30…https://claude.ai/duet…「登录 / 网页版」")
+	b.want("for three hours", false, "Claude Duet 串 IP 风险|…198.51.100.20…专属 IP…192.0.2.30…「打开 Duet」…网页版")
 	b.sees(trace("US", "198.51.100.21")) // the user picks another node, which does not help
 	b.pass(time.Hour)
 	b.want("another node", false, "Claude Duet 串 IP 风险|")

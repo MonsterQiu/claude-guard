@@ -78,7 +78,7 @@ func duetNoProxyAlert(route duetRoute) duetAlert {
 		title:  "Claude Duet 无代理触发急停",
 		detail: route.problem(),
 		notice: "Claude Duet 防直连急停已触发",
-		body:   "检测到系统代理与虚拟网卡均已关闭，已暂停 Claude Duet 防止本机真实 IP 直连。",
+		body:   "检测到系统代理与虚拟网卡均已关闭，已暂停 Claude Duet 防止本机真实 IP 直连。可以点 Furci 的「打开 Duet」，改用网页版。",
 	}
 	if route.Cause != duetNoProxySet {
 		a.body = "已暂停 Claude Duet。" + a.detail + "。"
@@ -524,7 +524,7 @@ func (c *Controller) checkDuet(ctx context.Context, cfg core.Config, route duetR
 
 // duetFallbackProblem is for a route by a PAC file whose proxies do not lead to claude.ai.
 func duetFallbackProblem(route duetRoute) string {
-	return fmt.Sprintf("经%s连不上 claude.ai，这时 macOS 会让 Claude Duet 改用本机真实 IP 直连。请换个节点，并在代理软件里把 PAC 模式换成「系统代理」", route.via())
+	return fmt.Sprintf("经%s连不上 claude.ai，这时 macOS 可能让 Claude Duet 改用本机真实 IP 直连。请换个节点，并在代理软件里把 PAC 模式换成「系统代理」", route.via())
 }
 
 func duetRestricted(route duetRoute, exit core.ExitInfo) duetCheck {
@@ -559,7 +559,7 @@ func compareDuetExit(cfg core.Config, route duetRoute, exit, mainExit core.ExitI
 		check.detail = fmt.Sprintf("%s（合规），Furci 主出口是 %s；一个是 IPv6、一个是 IPv4，无法比对是否同一个节点", from, mainExit.DisplayIP())
 	case cfg.ChannelMode == core.ChannelUpstream:
 		check.status = core.DuetStatusMismatch
-		check.detail = fmt.Sprintf("串 IP 风险：经%s出口为 %s (%s)，但 Furci 走的是专属 IP %s (%s)。Claude Duet 用不上专属 IP；想用同一个 IP，请改用网页版：复制 https://claude.ai/duet，再点 Furci 的「登录 / 网页版」",
+		check.detail = fmt.Sprintf("串 IP 风险：经%s出口为 %s (%s)，但 Furci 走的是专属 IP %s (%s)。Claude Duet 用不上专属 IP；想用同一个 IP，请点 Furci 的「打开 Duet」，改用网页版",
 			route.via(), exit.CountryName, exit.DisplayIP(), mainExit.CountryName, mainExit.DisplayIP())
 	default:
 		check.status = core.DuetStatusMismatch
@@ -580,7 +580,7 @@ func (c *Controller) checkClaudeDuetExit(ctx context.Context, cfg core.Config, m
 	check := c.checkDuet(ctx, cfg, route, mainExit)
 	if check.status == core.DuetStatusMatched && route.fallsBack() {
 		check.status = core.DuetStatusFallback
-		check.detail += "；但代理一连不上节点，macOS 就会让它改用真实 IP 直连。请在代理软件里把 PAC 模式换成「系统代理」"
+		check.detail += "；但代理连不上节点时，macOS 可能让它改用真实 IP 直连。请在代理软件里把 PAC 模式换成「系统代理」"
 	}
 	if _, stopped := core.DuetFrozenMark(); stopped { // by the app, if this is a command
 		check.detail += "（Furci 已把它暂停）"

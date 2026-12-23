@@ -23,6 +23,11 @@ import (
 
 const claudeWebURL = "https://claude.ai"
 
+// DuetWebURL is Claude Duet without its app. In the protected browser it has the same exit as Claude,
+// which the app may not have, as that follows the system's proxy. The app needs macOS 26.5 on Apple
+// silicon; everyone else has only this.
+const DuetWebURL = "https://claude.ai/duet"
+
 // Browser is an installed browser the protected one can be a window of. Firefox and Safari cannot
 // be started with a proxy and a profile like this.
 type Browser struct {

@@ -16,6 +16,7 @@ import (
 var claudeEcosystemDomains = []string{
 	"claude.ai",
 	"claude.com",
+	"claude.app", // live previews; it is on Anthropic's list of what has to get through
 	"clau.de",
 	"anthropic.com",
 	"claudeusercontent.com",

@@ -1019,7 +1019,7 @@ func renderPreviewFiles(outDir string) int {
 	macTest := *test
 	macTest.DesktopDetail = "它检查更新时只认系统代理，会用真实 IP 直连，macOS 拦不住。请在代理软件里打开「系统代理」或「虚拟网卡」"
 	macTest.DuetStatus = core.DuetStatusUnprotected
-	macTest.DuetDetail = "Claude Duet 只认系统代理；当前无系统代理且无虚拟网卡，会用本机真实 IP 直连。请在代理软件里打开「系统代理」或「虚拟网卡」"
+	macTest.DuetDetail = "Claude Duet 只认系统代理；当前无系统代理且无虚拟网卡，会用本机真实 IP 直连。请在代理软件里打开「系统代理」或「虚拟网卡」，或者点「打开 Duet」用网页版"
 	snapMac := snapLocal
 	snapMac.Platform = "darwin"
 	unverified := &core.SelfTestResult{

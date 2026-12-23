@@ -275,6 +275,7 @@ type Controller struct {
 	cancelUpdates     context.CancelFunc
 	updateKick        chan struct{}
 	updateCtx         context.Context // the update loop's, which Shutdown cancels
+	updatesEnded      <-chan struct{} // closed once the update loop has ended
 	cfg               core.ConfigCache
 	savedRelay        core.RelayState // what relay.json should hold while this app runs
 
@@ -1827,7 +1828,10 @@ func (c *Controller) SelectBestFromPool(ctx context.Context) (core.PoolSelection
 }
 
 func (c *Controller) UninstallAll() error {
-	c.stopUpdateLoop() // its downloads would recreate ~/.furci
+	select { // its downloads would recreate ~/.furci
+	case <-c.stopUpdateLoop():
+	case <-time.After(5 * time.Second):
+	}
 	c.mu.Lock()
 	c.upd = updateStatus{}
 	c.mu.Unlock()

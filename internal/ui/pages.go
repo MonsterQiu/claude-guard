@@ -927,10 +927,20 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 			})
 			return
 		}
-		desc := "用单独的 " + d.snap.BrowserName + " 窗口登录 Claude 或使用网页版，和 Claude 走同一个出口"
+		desc := "用单独的 " + d.snap.BrowserName + " 窗口登录或使用网页版，和 Claude 走同一个出口"
 		descRow(c, p, "受保护的浏览器", desc, func() {
 			if button(c, p, buttonPlain, GlobeSVG, "打开", d.busy).Tooltip(browserTip).Clicked() {
 				d.triggerOpenBrowser()
+			}
+		})
+		rowSeparator(c, p)
+		desc = "在这个窗口里打开网页版，和 Claude 走同一个出口"
+		if d.snap.Platform == "darwin" {
+			desc = "在这个窗口里打开网页版。它的 App 不经过 Furci，只认系统代理"
+		}
+		descRow(c, p, "Claude Duet", desc, func() {
+			if button(c, p, buttonPlain, ChatSVG, "打开 Duet", d.busy).Tooltip(duetTip).Clicked() {
+				d.triggerOpenDuet()
 			}
 		})
 	})
@@ -1006,7 +1016,7 @@ func (d *DesktopUI) checkItems() []checkItem {
 		case core.DuetStatusMismatch:
 			duet.result, duet.tone = "串 IP 风险", toneWarn
 		case core.DuetStatusFallback:
-			duet.result, duet.tone = "断线时会直连", toneWarn
+			duet.result, duet.tone = "断线时可能直连", toneWarn
 		case core.DuetStatusRestricted:
 			duet.result, duet.tone = "受限地区", toneBad
 		case core.DuetStatusUnprotected:
@@ -1196,12 +1206,20 @@ func (d *DesktopUI) checkSummary(c *ui.Context, p palette, items []checkItem) {
 	})
 }
 
+// maxProblemLines is enough for any explanation of Furci's own in the smallest window, and keeps an error
+// from elsewhere within bounds.
+const maxProblemLines = 8
+
 // checkRow shows a check's verdict; the detail line appears only where it
 // needs attention, and shows on hover otherwise.
 func checkRow(c *ui.Context, p palette, it checkItem) {
 	base, fg := p.tint(it.tone)
 	icon := map[tone]*ui.SVG{toneGood: PassSVG, toneWarn: WarnSVG, toneBad: FailSVG}[it.tone]
 	showDetail := (it.tone != toneGood || it.alwaysShowDetail) && it.detail != ""
+	lines := 2
+	if it.tone != toneGood {
+		lines = maxProblemLines // what to do about it comes last
+	}
 	r := ui.Row(c).MinHeight(46).Padding(12, rowPadX).Gap(12).AlignItems(ui.Center)
 	if showDetail {
 		r.AlignItems(ui.Start)
@@ -1213,7 +1231,7 @@ func checkRow(c *ui.Context, p palette, it checkItem) {
 		ui.Column(c).Grow(1).Shrink(1).Gap(3).Children(func() {
 			ui.Text(c, it.name).FontSize(textBody).TextColor(p.label).SingleLine()
 			if showDetail {
-				ui.Text(c, it.detail).FontSize(textSmall).LineHeight(1.4).TextColor(p.secondary).MaxLines(2)
+				ui.Text(c, it.detail).FontSize(textSmall).LineHeight(1.4).TextColor(p.secondary).MaxLines(lines)
 			}
 		})
 		ui.Text(c, it.result).FontSize(13).FontWeight(medium).TextColor(fg).SingleLine().Shrink(0)

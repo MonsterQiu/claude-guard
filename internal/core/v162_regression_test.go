@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -49,5 +50,36 @@ func TestV162_DuetFrozenMark(t *testing.T) {
 	MarkDuetFrozen("没有代理")
 	if _, err := os.Stat(home); err == nil {
 		t.Error("the mark brought back a removed ~/.furci")
+	}
+}
+
+// CI came upon this by chance: what follows an @ in a password stayed in the exported event log, if
+// the address of the proxy came right after other text.
+func TestV162_PasswordsWithAnAtSignAreHidden(t *testing.T) {
+	const user, pass = "uAAAA", "p:BBBB@CCCC"
+	for _, text := range []string{
+		"操作失败：socks5://" + user + ":" + pass + "@203.0.113.9:8000",
+		"节点「socks5://" + user + ":" + pass + "@203.0.113.9:8000」连不上",
+		"failed: socks5://" + user + ":" + pass + "@gate.isp.example:8000",
+		"操作失败：socks5://" + user + ":p@BB/BB@CCCC@gate.isp.example:8000",
+		"操作失败：socks5://AAAA@example.com:" + pass + "@gate.isp.example:8000",
+		"操作失败：" + user + ":" + pass + "@gate.isp.example:8000",
+		"操作失败：gate.isp.example:8000:" + user + ":" + pass,
+		"节点[2001:db8::9]:10002:" + user + ":" + pass + "，请重试",
+		"节点[2001:db8::9]:10002:" + user + ":" + pass + "!CC",
+		"操作失败：socks5://gate.isp.example:8000:" + user + ":" + pass,
+		"主用socks5://" + user + ":" + pass + "@203.0.113.9:8000、备用socks5://" + user + ":" + pass + "@203.0.113.8:8000",
+	} {
+		got := SanitizeDiagText(text)
+		for _, secret := range []string{"AAAA", "BB", "CC", "113."} {
+			if strings.Contains(got, secret) {
+				t.Errorf("%q shows %q: %q", text, secret, got)
+			}
+		}
+	}
+	// What helps to understand the event stays.
+	got := SanitizeDiagText("操作失败：socks5://" + user + ":" + pass + "@203.0.113.9:8000/，请重试")
+	if want := "操作失败：socks5://[REDACTED]@203.0.*.*:8000/，请重试"; got != want {
+		t.Errorf("%q, want %q", got, want)
 	}
 }

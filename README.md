@@ -4,12 +4,12 @@
 >
 > **只是想用它？看[使用说明](docs/GUIDE.md)**（安装、设置、登录和常见问题，带截图）。下面是写给开发者的。
 
-仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude`、macOS `Claude Duet`、VS Code / Cursor / Windsurf 内置 Claude Code 插件及网页版 claude.ai）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.6.2`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
+仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude`、macOS `Claude Duet`、VS Code / Cursor / Windsurf 内置 Claude Code 插件及网页版 claude.ai）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.6.3`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
 基于 `Go 1.27 + egoist/mygo` 原生 GPU 视图与系统托盘构建（`CGO_ENABLED=0`，无 WebView 进程；后台守护由系统网络事件驱动，不修改系统全局代理或路由，与本机代理工具零冲突）。
 
 ---
 
-## 一、核心能力（v1.6.2）
+## 一、核心能力（v1.6.3）
 
 1. **双通道零冲突架构 + 多节点池测速择优与同国容灾**
    - **专属静态 IP 模式**：支持粘贴 `gate.isp.example:10002:<账号>:<密码>` 等格式静态住宅/ISP 节点或 `cg1://` 加密激活码，由本地隔离回环中转（`127.0.0.1:17890+`）单独供给 Claude，不改系统代理、不开虚拟网卡。
@@ -25,22 +25,22 @@
    - **启动前红线拦截与运行中途急停**：未连通道或出口落入 **中国大陆 / 香港 / 澳门 / 俄罗斯** 等受限地区时直接拦截启动；运行中途断连或误切受限节点时毫秒级冻结桌面端发包（macOS `Seatbelt` + `SIGSTOP` / Windows 动态 `WFP` + `NtSuspendProcess`），崩溃重启亦能安全恢复；Windows 支持登录计划任务静默拉起 WFP 守护助手，免重复弹出 UAC 且保持 Claude 普通权限运行。
    - **每次新连接前先核对出口**：本地代理模式下，网关在 Claude 每次新连 `claude.ai` / `claude.com` / `anthropic.com` 前，先经同一代理问清该网站看到的出口（`/cdn-cgi/trace`，结果保留 3 秒），在受限地区即拒绝；代理软件按域名分流到不同节点时逐个判断。出口 IP 变化会提醒。
    - **内核级拦截的范围**：macOS 的 Seatbelt 沙盒只覆盖终端 `claude`，桌面端按启动参数走网关，但检查更新时只认系统代理（自检会如实显示）；Windows 的 WFP 规则覆盖终端、编辑器插件、桌面端和它的更新程序 `Update.exe`，MSIX 版的更新包由系统的 `svchost.exe` 下载，不在其内。每周用真正的 Claude 在 GitHub 的 Windows 和 macOS 上复查一遍（`.github/workflows/real-claude.yml`）。
-   - **macOS 的 Claude Duet**：它没有代理设置，只认系统代理或虚拟网卡，进不了 Furci 的网关，所以只能看着它：按 macOS 自己的规则读系统设置（PAC、HTTPS、SOCKS、忽略名单，只设 HTTP 不算；指向 Furci 网关也算；PAC 里的代理一拒绝连接，macOS 就会直连），再经同一条路问 claude.ai 它从哪里出去。会直连、在受限地区或 Claude 已急停时用 `SIGSTOP` 暂停，它自己的出口合规后才恢复；和 Claude 不是同一个 IP 时提醒。这是尽力而为：每 2 秒看一次，语音通话（自带 WebRTC）是否走代理没法保证。
-   - **受保护的浏览器（登录 / 网页版）**：借用已安装的 Chrome / Edge / Brave / Vivaldi，以独立用户目录和窗口经网关打开 claude.ai 或刚复制的 Claude 登录链接；终端 `claude` 的登录页通过 `$BROWSER` 自动在这里打开（macOS 上由沙盒外的网关代开：沙盒里的程序打开应用时，启动参数会被系统丢掉）；关闭 WebRTC 直连、QUIC、DoH 与扩展，跳过被管理策略指定了代理的浏览器，`localhost` 回调保持直连。
+   - **macOS 的 Claude Duet**：它没有代理设置，只认系统代理或虚拟网卡，进不了 Furci 的网关，所以只能看着它（想和 Claude 用同一个出口，用「打开 Duet」里的网页版）：按 macOS 自己的规则读系统设置（PAC、HTTPS、SOCKS、忽略名单，只设 HTTP 不算；指向 Furci 网关也算；PAC 里的代理拒绝连接时，macOS 可能直连），再经同一条路问 claude.ai 它从哪里出去。会直连、在受限地区或 Claude 已急停时用 `SIGSTOP` 暂停，它自己的出口合规后才恢复；和 Claude 不是同一个 IP 时提醒。这是尽力而为：每 2 秒看一次，语音通话（自带 WebRTC）是否走代理没法保证。
+   - **受保护的浏览器（登录 / 网页版、打开 Duet）**：借用已安装的 Chrome / Edge / Brave / Vivaldi，以独立用户目录和窗口经网关打开 claude.ai、claude.ai/duet 或刚复制的 Claude 登录链接；终端 `claude` 的登录页通过 `$BROWSER` 自动在这里打开（macOS 上由沙盒外的网关代开：沙盒里的程序打开应用时，启动参数会被系统丢掉）；关闭 WebRTC 直连、QUIC、DoH 与扩展，跳过被管理策略指定了代理的浏览器，`localhost` 回调保持直连。
    - **终端 `claude` 快速启动 + 五合一体检**：复用 60 秒内合规出口缓存与 `40ms` 本地回环端口快探，网络或代理关闭时即刻失效重检；内置五项防漏与纯净度自检、自检历史记录及一键复制脱敏诊断单。
 
 ---
 
 ## 二、界面结构
 
-控制面板采用「侧边导航 + 页面」结构，操作进度与结果以底部浮动提示显示，几秒后自动消失（`⌘1`–`⌘6` / `Ctrl+1`–`Ctrl+6` 切换页面，`⌘R` 刷新，快捷键在导航项的悬停提示里；托盘菜单可直接打开 Claude、网页版和分身；有新版本时，页面右上角刷新按钮旁会出现「更新到 vX」，下载好后变为「重启并更新 vX」）：
+控制面板采用「侧边导航 + 页面」结构，操作进度与结果以底部浮动提示显示，几秒后自动消失（`⌘1`–`⌘6` / `Ctrl+1`–`Ctrl+6` 切换页面，`⌘R` 刷新，快捷键在导航项的悬停提示里；托盘菜单可直接打开 Claude、网页版、网页版 Duet 和分身；有新版本时，页面右上角刷新按钮旁会出现「更新到 vX」，下载好后变为「重启并更新 vX」）：
 
 | 页面 | 内容 |
 | --- | --- |
-| 概览 (`⌘1`) | 打开 Claude、「登录 / 网页版」、防护状态与总开关、连接通道 / 出口 / 运行时区 / 终端与插件、流量与到期、最近活动 |
+| 概览 (`⌘1`) | 打开 Claude、「登录 / 网页版」、「打开 Duet」、防护状态与总开关、连接通道 / 出口 / 运行时区 / 终端与插件、流量与到期、最近活动 |
 | 网络 (`⌘2`) | 本地代理 / 专属静态 IP 切换、`cg1://` 激活码、候选节点池测速择优（高级设置）、只放行 Claude 域名、订阅更新、出口与虚拟网卡、虚拟时区与英文环境 |
 | 分身 (`⌘3`) | 多账号独立 Claude 桌面端分身列表、新建 / 编辑 / 删除（删除前确认）、一键启动 |
-| 防护 (`⌘4`) | 防护总开关、急停守护与开机自启、Windows 管理员启用 WFP 内核拦截与开机免弹窗计划任务、终端 claude 快速启动与编辑器插件、桌面端直接打开接管、受保护的浏览器 |
+| 防护 (`⌘4`) | 防护总开关、急停守护与开机自启、Windows 管理员启用 WFP 内核拦截与开机免弹窗计划任务、终端 claude 快速启动与编辑器插件、桌面端直接打开接管、受保护的浏览器（登录、网页版 Claude Duet） |
 | 诊断 (`⌘5`) | 五项自检清单（通过项只显示结论，异常项附原因）、自检历史（最近 7 次的通过项、延迟与纯净度）、复制脱敏诊断单、事件日志（界面操作与后台守护的记录，可筛选、导出） |
 | 系统 (`⌘6`) | 软件更新（当前版本与最近一次检查结果、检查更新、自动更新开关；开发版另有更新源地址）、使用说明、关于、受限地区清单、还原卸载与退出 |
 
@@ -83,7 +83,7 @@ chmod +x ./scripts/bundle-ip.sh
 # 5. 自动更新：生成 Ed25519 更新密钥（一次性）；之后把版本号改动合并到 main，CI 通过后自动打 tag、构建、签名并发布
 #    （改 mygo.json 与 internal/core/types.go 的版本号，更新内容写在 docs/releases/v<版本号>.md）
 go run ./cmd/furci gen-update-key
-git tag -a v1.6.2 -F docs/releases/v1.6.2.md && git push origin v1.6.2   # 也可手动打 tag 发版
+git tag -a v1.6.3 -F docs/releases/v1.6.3.md && git push origin v1.6.3   # 也可手动打 tag 发版
 # 本地构建时内置更新源：UPDATE_MANIFEST_URL=... UPDATE_PUBLIC_KEY=... ./scripts/package.sh
 # 完整步骤（发布位置、仓库变量与密钥、老版本过渡）见 docs/UPDATES.md
 # 让系统第一次打开时不再拦的正式签名：见 docs/SIGNING.md

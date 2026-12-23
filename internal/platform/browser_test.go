@@ -77,7 +77,7 @@ func TestOpenBrowser(t *testing.T) {
 	us := exitIn("US", "203.0.113.1")
 	us.Timezone = "America/New_York"
 
-	t.Run("opens claude.ai, then a link in the same window", func(t *testing.T) {
+	t.Run("opens claude.ai, then links in the same window", func(t *testing.T) {
 		c, a := browserController(t, us)
 		name, err := c.OpenBrowser(t.Context(), "")
 		if err != nil || name != "Chrome" || len(a.starts) != 1 {
@@ -98,12 +98,13 @@ func TestOpenBrowser(t *testing.T) {
 			t.Errorf("opened %s", page)
 		}
 
-		const link = "https://claude.com/cai/oauth/authorize?code=true&state=a"
-		if _, err := c.OpenBrowser(t.Context(), link); err != nil {
-			t.Fatal(err)
-		}
-		if again := a.starts[1]; again[len(again)-2] != link || !slices.Contains(again, "--proxy-server="+core.ProxyURL(c.relay.Port(), core.ProtoHTTP)) {
-			t.Errorf("handed over %q", again)
+		for _, link := range []string{"https://claude.com/cai/oauth/authorize?code=true&state=a", DuetWebURL} {
+			if _, err := c.OpenBrowser(t.Context(), link); err != nil {
+				t.Fatal(err)
+			}
+			if again := a.starts[len(a.starts)-1]; again[len(again)-2] != link || !slices.Contains(again, "--proxy-server="+core.ProxyURL(c.relay.Port(), core.ProtoHTTP)) {
+				t.Errorf("handed over %q, not %s", again, link)
+			}
 		}
 		if a.quits != 0 {
 			t.Error("the browser was quit for no reason")

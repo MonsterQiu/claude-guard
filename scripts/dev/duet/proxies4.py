@@ -1,0 +1,54 @@
+# HTTP proxies on 17001 and 17002, a SOCKS5 one on 17003, PAC files on 17004, and on 17020 an HTTP proxy that does what the file "mode" says.
+import socket, threading, sys, struct, time
+W = sys.argv[1]; T0 = time.time()
+def log(*a): sys.stdout.write(' '.join(map(str, a)) + '\n'); sys.stdout.flush()
+def pump(a, b):
+    try:
+        while (d := a.recv(65536)): b.sendall(d)
+    except OSError: pass
+    for s in (a, b):
+        try: s.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+def http(c, name, mode='good'):
+    data = b''
+    while b'\r\n\r\n' not in data:
+        d = c.recv(4096)
+        if not d: return
+        data += d
+    line = data.split(b'\r\n')[0].decode(); log(name, mode if name == 'GATEWAY' else '', line)
+    if mode == 'close': c.close(); return
+    if mode == 'mute': time.sleep(30); c.close(); return
+    if mode.isdigit(): c.sendall(b'HTTP/1.1 %s No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' % mode.encode()); c.close(); return
+    if mode.startswith('ok'):
+        c.sendall(b'HTTP/1.1 200 OK\r\n\r\n')
+        if mode == 'okrst': c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+        if mode == 'okread': c.recv(4096)
+        if mode == 'okalert': c.recv(4096); c.sendall(b'\x15\x03\x03\x00\x02\x02\x28')
+        if mode == 'okmute': time.sleep(30)
+        c.close(); return
+    if line.startswith('CONNECT'):
+        host, port = line.split()[1].rsplit(':', 1)
+        u = socket.create_connection((host, int(port)), 8); c.sendall(b'HTTP/1.1 200 OK\r\n\r\n')
+        threading.Thread(target=pump, args=(c, u), daemon=True).start(); pump(u, c)
+    else: c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain'); c.close()
+def gateway(c, name): http(c, name, open(W + '/mode').read().strip())
+def socks(c, name):
+    n = c.recv(2)[1]; c.recv(n); c.sendall(b'\5\0'); h = c.recv(4)
+    host = c.recv(c.recv(1)[0]).decode() if h[3] == 3 else socket.inet_ntoa(c.recv(4)) if h[3] == 1 else socket.inet_ntop(socket.AF_INET6, c.recv(16))
+    port = struct.unpack('>H', c.recv(2))[0]; log(name, host, port)
+    u = socket.create_connection((host, port), 8); c.sendall(b'\5\0\0\1\0\0\0\0\0\0')
+    threading.Thread(target=pump, args=(c, u), daemon=True).start(); pump(u, c)
+def pac(c, name):
+    path = c.recv(4096).split(b' ')[1].decode(); log(name, path)
+    body = open(W + path.split('?')[0]).read().encode()
+    c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: %d\r\nConnection: close\r\n\r\n' % len(body) + body); c.close()
+def serve(port, f, name):
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', port)); s.listen(50)
+    def one(c):
+        try: f(c, name)
+        except Exception as e: log(name, 'error', e)
+    while True:
+        c, _ = s.accept(); threading.Thread(target=one, args=(c,), daemon=True).start()
+for p, f, n in ((17001, http, 'HTTP-A'), (17002, http, 'HTTP-B'), (17003, socks, 'SOCKS'), (17004, pac, 'PAC'), (17020, gateway, 'GATEWAY')):
+    threading.Thread(target=serve, args=(p, f, n), daemon=True).start()
+log('ready'); time.sleep(3600)

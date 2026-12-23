@@ -60,6 +60,7 @@ var (
 	// Data rows
 	LinkSVG   = glyph(`<path d="M10.5 13.5a3.75 3.75 0 0 0 5.3 0l3.2-3.2a3.75 3.75 0 0 0-5.3-5.3l-1.15 1.15"/><path d="M13.5 10.5a3.75 3.75 0 0 0-5.3 0L5 13.7a3.75 3.75 0 0 0 5.3 5.3l1.15-1.15"/>`)
 	GlobeSVG  = glyph(`<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.45 2.55 3.7 5.55 3.7 9s-1.25 6.45-3.7 9c-2.45-2.55-3.7-5.55-3.7-9S9.55 5.55 12 3z"/>`)
+	ChatSVG   = glyph(`<path d="M6.75 4.5h10.5a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3h-4.9l-4.1 3.35v-3.35h-1.5a3 3 0 0 1-3-3v-6a3 3 0 0 1 3-3z"/><path d="M8.5 9h7M8.5 12h4.25"/>`)
 	PromptSVG = glyph(`<rect x="3" y="4.5" width="18" height="15" rx="3.25"/><path d="m7.25 9.5 2.75 2.5-2.75 2.5"/><path d="M12.5 14.75h4.25"/>`)
 	LockSVG   = glyph(`<rect x="5" y="10.25" width="14" height="10.25" rx="2.5"/><path d="M8.25 10.25V7.5a3.75 3.75 0 0 1 7.5 0v2.75"/><path d="M12 14.25v2.25"/>`)
 	ClockSVG  = glyph(`<circle cx="12" cy="12" r="9"/><path d="M12 7.25V12l3.25 2.1"/>`)
