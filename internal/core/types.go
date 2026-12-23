@@ -270,6 +270,7 @@ type Config struct {
 	ProtectIDEExtensions   bool             `json:"protectIdeExtensions"`
 	FastTerminalLaunch     *bool            `json:"fastTerminalLaunch,omitempty"`
 	AutoUpdate             *bool            `json:"autoUpdate,omitempty"`
+	DuetLine               *bool            `json:"duetLine,omitempty"`
 	KernelAutoTask         bool             `json:"kernelAutoTask,omitempty"`
 	// OnboardingDone is set once the first-use guide was finished or skipped.
 	OnboardingDone  bool   `json:"onboardingDone,omitempty"`
@@ -300,6 +301,18 @@ func (c Config) AutoUpdateEnabled() bool {
 func (c *Config) SetAutoUpdate(enabled bool) {
 	v := enabled
 	c.AutoUpdate = &v
+}
+
+// DuetLineEnabled reports whether macOS may be told to send Claude's sites to Furci's line, which is
+// how Claude Duet gets to use it. Defaults to true when unset.
+func (c Config) DuetLineEnabled() bool {
+	return c.DuetLine == nil || *c.DuetLine
+}
+
+// SetDuetLine sets DuetLine without mutating any shared bool pointer.
+func (c *Config) SetDuetLine(enabled bool) {
+	v := enabled
+	c.DuetLine = &v
 }
 
 func DefaultConfig() Config {

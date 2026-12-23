@@ -44,6 +44,7 @@ type duetRoute struct {
 	Kind  duetRouteKind
 	Proxy OSProxyCandidate // the one in use or, of duetRouteNone, the one that does not answer
 	PAC   bool             // a PAC file named Proxy
+	Line  bool             // that is Furci's own, and Proxy its line
 	Cause duetDirectCause  // of duetRouteTUN and duetRouteDirect
 	Host  string           // the site this is about, of duetHostExcepted and duetPACDirect
 
@@ -64,6 +65,8 @@ func (r duetRoute) via() string {
 	switch {
 	case r.Kind == duetRouteTUN:
 		return "虚拟网卡"
+	case r.Line:
+		return "Furci 的专线"
 	case r.PAC:
 		return "自动代理（PAC）" + r.Proxy.label() + " "
 	}
@@ -93,12 +96,16 @@ func (c OSProxyCandidate) label() string {
 
 // darwinProxySettings is what macOS's settings say of the way to https sites.
 type darwinProxySettings struct {
-	pac        bool // a PAC file is asked first
-	pacURL     string
-	fixed      []OSProxyCandidate // the proxies to try then, in this order. Furci's gateway may be one.
-	httpOnly   bool               // there is one for http sites, but none of these
-	exceptions []string           // hosts to reach without any of these
+	pac          bool // a PAC file is asked first
+	pacURL       string
+	fixed        []OSProxyCandidate // the proxies to try then, in this order. Furci's gateway may be one.
+	fixedHTTP    []OSProxyCandidate // the same for http sites
+	exceptions   []string           // hosts to reach without any of these
+	exceptSimple bool               // and those without a dot
 }
+
+// httpOnly reports whether there is a proxy for http sites, but none for https ones.
+func (s darwinProxySettings) httpOnly() bool { return len(s.fixedHTTP) > 0 && len(s.fixed) == 0 }
 
 // parseDarwinProxySettings reads the output of `scutil --proxy`.
 func parseDarwinProxySettings(scutilOut string) darwinProxySettings {
@@ -122,16 +129,18 @@ func parseDarwinProxySettings(scutilOut string) darwinProxySettings {
 			s.exceptions = append(s.exceptions, value)
 		}
 	}
-	proxy := func(kind, scheme string) {
+	proxy := func(kind, scheme string) []OSProxyCandidate {
 		port, _ := strconv.Atoi(values[kind+"Port"])
 		host := normalizeOSProxyHost(values[kind+"Proxy"], false)
-		if values[kind+"Enable"] == "1" && host != "" && port > 0 && port <= 65535 {
-			s.fixed = append(s.fixed, OSProxyCandidate{Host: host, Port: port, Scheme: scheme})
+		if values[kind+"Enable"] != "1" || host == "" || port <= 0 || port > 65535 {
+			return nil
 		}
+		return []OSProxyCandidate{{Host: host, Port: port, Scheme: scheme}}
 	}
-	proxy("HTTPS", "https")
-	proxy("SOCKS", "socks5")
-	s.httpOnly = values["HTTPEnable"] == "1" && len(s.fixed) == 0
+	socks := proxy("SOCKS", "socks5")
+	s.fixed = append(proxy("HTTPS", "https"), socks...)
+	s.fixedHTTP = append(proxy("HTTP", "http"), socks...)
+	s.exceptSimple = values["ExcludeSimpleHostnames"] == "1"
 	s.pac, s.pacURL = values["ProxyAutoConfigEnable"] == "1", values["ProxyAutoConfigURLString"]
 	return s
 }
@@ -178,7 +187,7 @@ func (s darwinProxySettings) routeTo(host string, pac []OSProxyCandidate, answer
 	switch {
 	case s.pac:
 		direct.Cause, direct.Host = duetPACDirect, host
-	case s.httpOnly:
+	case s.httpOnly():
 		direct.Cause = duetHTTPProxyOnly
 	}
 	var ways []duetRoute
@@ -188,7 +197,7 @@ func (s darwinProxySettings) routeTo(host string, pac []OSProxyCandidate, answer
 			break // whatever else there is comes too late
 		}
 		if answers(p) {
-			ways = append(ways, duetRoute{Kind: duetRouteProxy, Proxy: p, PAC: true})
+			ways = append(ways, duetRoute{Kind: duetRouteProxy, Proxy: p, PAC: true, Line: p.IsLoopback() && p.Port == linePort(s.pacURL)})
 		}
 	}
 	for _, p := range s.fixed {
@@ -212,6 +221,15 @@ func (s darwinProxySettings) routeTo(host string, pac []OSProxyCandidate, answer
 		ways[i-1].Next = &ways[i]
 	}
 	return ways[0]
+}
+
+// lineAnswers is what the PAC file of the line at port answers for each of duetHosts.
+func lineAnswers(port int) [][]OSProxyCandidate {
+	answers := make([][]OSProxyCandidate, len(duetHosts))
+	for i := range answers {
+		answers[i] = []OSProxyCandidate{{Host: "127.0.0.1", Port: port, Scheme: "https"}}
+	}
+	return answers
 }
 
 // parsePACAnswers reads what CFNetwork says a PAC file answers for each of some hosts, as JSON.

@@ -526,6 +526,13 @@ func (r *RelayServer) IsSoftBlocked() (bool, string) {
 	return r.softBlocked, r.softBlockReason
 }
 
+// refusesTunnels reports whether trackTunnel would refuse whatever is dialed now.
+func (r *RelayServer) refusesTunnels() bool {
+	r.tunnelsMu.Lock()
+	defer r.tunnelsMu.Unlock()
+	return r.tunnelsSoftBlocked || r.stopped.Load()
+}
+
 // ActiveTunnelCount returns the number of currently tracked hijacked tunnel connections.
 func (r *RelayServer) ActiveTunnelCount() int {
 	r.tunnelsMu.Lock()
