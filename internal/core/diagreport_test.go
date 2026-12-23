@@ -10,7 +10,8 @@ import (
 // What goes to support must not lead anybody to a node: not by its name, nor by the link of a
 // subscription, which hands out the node's account to whoever opens it.
 func TestSanitizeDiagTextHidesNodes(t *testing.T) {
-	user, pass, path := "u"+randomFixtureVal(t), "p:"+randomFixtureVal(t)+"@"+randomFixtureVal(t), randomFixtureVal(t)
+	user, half, rest, path := "u"+randomFixtureVal(t), randomFixtureVal(t), randomFixtureVal(t), randomFixtureVal(t)
+	pass := "p:" + half + "@" + rest
 	node := UpstreamConfig{Protocol: UpstreamProtoSOCKS5, Host: "gate.isp.example", Port: 10002, Username: user, Password: pass}
 	labeled := node
 	labeled.Label = "美西"
@@ -45,7 +46,7 @@ func TestSanitizeDiagTextHidesNodes(t *testing.T) {
 		"订阅 https://sub.isp.example:8443/" + path + "，稍后再试",
 	} {
 		got := SanitizeDiagText(text)
-		for _, secret := range []string{"gate", "isp.example", user, pass, path} {
+		for _, secret := range []string{"gate", "isp.example", user, half, rest, path} {
 			if strings.Contains(got, secret) {
 				t.Errorf("%q shows %q: %q", text, secret, got)
 			}

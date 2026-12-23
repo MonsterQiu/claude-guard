@@ -121,7 +121,8 @@ func TestExportText(t *testing.T) {
 		_, _ = rand.Read(b[:])
 		return prefix + hex.EncodeToString(b[:])
 	}
-	user, pass, link := random("u"), random("p:")+"@"+random("w"), random("sub")
+	user, half, rest, link := random("u"), random("p"), random("w"), random("sub")
+	pass := half + ":@" + rest
 	node := core.UpstreamConfig{Protocol: core.UpstreamProtoSOCKS5, Host: "gate.isp.example", Port: 10002, Username: user, Password: pass}
 	byIP := core.UpstreamConfig{Protocol: core.UpstreamProtoHTTP, Host: "203.0.113.9", Port: 8000, Username: user, Password: pass, Label: "备用"}
 	line := strings.Join([]string{node.Host, "10002", user, pass}, ":")
@@ -167,7 +168,7 @@ func TestExportText(t *testing.T) {
 				t.Errorf("%s: event %d is %q, want it to begin with %q", goos, i, list[i], want)
 			}
 		}
-		for _, secret := range []string{"gate", "isp.example", "113.9", "198.51.100", "85a3", "7334", user, pass, link} {
+		for _, secret := range []string{"gate", "isp.example", "113.9", "198.51.100", "85a3", "7334", user, half, rest, link} {
 			if strings.Contains(text, secret) {
 				t.Errorf("%s: the file shows %q:\n%s", goos, secret, text)
 			}
