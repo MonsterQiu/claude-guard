@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -62,6 +63,25 @@ var claudeEcosystemDomains = []string{
 	"ip.net.coffee",
 	"cloudflare.com",
 	"www.cloudflare.com",
+	// Common IP-echo endpoints (kept on Dedicated IP so IP checks inside Claude never split-leak)
+	"ipify.org",
+	"ifconfig.me",
+	"icanhazip.com",
+	"ident.me",
+	"ipecho.net",
+	"checkip.amazonaws.com",
+	"ipip.net",
+	"webshare.io",
+	"ip.sb",
+	"ifconfig.co",
+	"myip.com",
+}
+
+// anthropicIPPrefixes lists Anthropic's official IP CIDRs so IP-literal requests
+// to Anthropic always remain locked to the Dedicated IP.
+var anthropicIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("160.79.104.0/21"),
+	netip.MustParsePrefix("2607:6bc0::/32"),
 }
 
 // claudeSites are the sites, with their subdomains, on which people sign in to Claude and use it.
@@ -109,8 +129,17 @@ func IsClaudeEcosystemHost(host string) bool {
 	if h == "" {
 		return false
 	}
-	if h == "1.1.1.1" {
-		return true
+	if ip, err := netip.ParseAddr(h); err == nil {
+		ip = ip.Unmap()
+		if ip == netip.AddrFrom4([4]byte{1, 1, 1, 1}) {
+			return true
+		}
+		for _, pfx := range anthropicIPPrefixes {
+			if pfx.Contains(ip) {
+				return true
+			}
+		}
+		return false
 	}
 	if net.ParseIP(h) != nil {
 		return false
