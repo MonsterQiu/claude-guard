@@ -4,19 +4,19 @@
 >
 > **只是想用它？看[使用说明](docs/GUIDE.md)**（安装、设置、登录和常见问题，带截图）。下面是写给开发者的。
 
-仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude`、macOS `Claude Duet`、VS Code / Cursor / Windsurf 内置 Claude Code 插件及网页版 claude.ai）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.6.4`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
+仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude`、macOS `Claude Duet`、VS Code / Cursor / Windsurf 内置 Claude Code 插件及网页版 claude.ai）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.6.5`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。  
 基于 `Go 1.27 + egoist/mygo` 原生 GPU 视图与系统托盘构建（`CGO_ENABLED=0`，无 WebView 进程；后台守护由系统网络事件驱动，不修改系统全局代理或路由，与本机代理工具零冲突）。
 
 ---
 
-## 一、核心能力（v1.6.4）
+## 一、核心能力（v1.6.5）
 
 1. **双通道零冲突架构 + 多节点池测速择优与同国容灾**
    - **专属静态 IP 模式**：支持粘贴 `gate.isp.example:10002:<账号>:<密码>` 等格式静态住宅/ISP 节点或 `cg1://` 加密激活码，由本地隔离回环中转（`127.0.0.1:17890+`）单独供给 Claude，不改系统代理、不开虚拟网卡。
    - **多节点池自动择优与主备故障切换**：支持导入多个候选静态 IP 或 `cg1://` 激活码，按 **70% IP 纯净度 + 30% 延迟** 并发测速评分，采用防关联粘性切换策略（当前节点健康时仅当候选节点高出 18 分以上才切换），并自动配对同国家合规节点作为备用容灾；只有 Claude 自己的网站连续 3 次连不上才切到备用节点，其他网站连不上不影响出口 IP。
    - **智能防冲突拨号**：本机运行 Clash / Shadowrocket / v2rayN 时可自动借道前置穿墙并从专属美/日纯净静态 IP 落地；借道连不上节点时（如 FlClash / Clash 当前线路到不了该节点）自动改走直连，5 分钟后再优先试借道；无本地代理时自动直连上游专线；亦支持直接复用本地代理端口（识别 HTTP / SOCKS5 / Mixed 协议与默认路由 TUN）。
 2. **Claude 专属域名锁、凭证密文保护与 Ed25519 签名更新**
-   - **Claude 域名白名单锁（防跑流量）**：启用后本地中转仅放行 `claude.ai`、`anthropic.com`、登录鉴权与连通探测等 Claude 生态必需域名，拦截无关流量，并持久化统计今日流量、累计流量与拦截请求数。
+   - **Claude 域名白名单锁与非 Claude 网站智能分流**：Claude 全家桶始终锁死专属静态住宅 IP 且内核防直连沙盒不降级；在 Claude 里访问非 Claude 网站（`curl`、`npm`、`git`、MCP 等）时自动分流走本机代理，更快且不耗住宅流量；未开本地代理时按「只放行 Claude 域名」开关拦截或回落专属 IP，绝不裸连，并持久化统计今日流量、累计流量与拦截请求数。macOS 终端 Claude 内直接运行 `ssh` / `scp` / `sftp` / `git` SSH 时自动经本地网关隧道连通，无需改动 `~/.ssh/config`。
    - **`cg1://` 加密激活码与全量落盘密文**：支持 `AES-256-GCM` 加密的 `cg1://` 激活码（含主备与候选节点池）签发与导入；所有预置节点在 `config.json` 与 `preset.json` 中均以 `enc1:` 密文存储（`sealedSecret`），界面不回显真实上游主机与密码。
    - **到期提醒、远程订阅续期与签名自动更新**：专属 IP 模式下定时拉取远程订阅（续费仅更新到期日、不中断连接）；后台自动检查并下载新版本（`Ed25519` 双层签名 + `SHA-256` 校验，验证不通过一律拒绝），重启后生效，更新包可发布到 GitHub 公开仓库或 S3 / Cloudflare R2（见 `docs/UPDATES.md`）。
 3. **多账号独立分身（Isolated Profiles）**
@@ -83,7 +83,7 @@ chmod +x ./scripts/bundle-ip.sh
 # 5. 自动更新：生成 Ed25519 更新密钥（一次性）；之后把版本号改动合并到 main，CI 通过后自动打 tag、构建、签名并发布
 #    （改 mygo.json 与 internal/core/types.go 的版本号，更新内容写在 docs/releases/v<版本号>.md）
 go run ./cmd/furci gen-update-key
-git tag -a v1.6.4 -F docs/releases/v1.6.4.md && git push origin v1.6.4   # 也可手动打 tag 发版
+git tag -a v1.6.5 -F docs/releases/v1.6.5.md && git push origin v1.6.5   # 也可手动打 tag 发版
 # 本地构建时内置更新源：UPDATE_MANIFEST_URL=... UPDATE_PUBLIC_KEY=... ./scripts/package.sh
 # 完整步骤（发布位置、仓库变量与密钥、老版本过渡）见 docs/UPDATES.md
 # 让系统第一次打开时不再拦的正式签名：见 docs/SIGNING.md

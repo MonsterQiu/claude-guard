@@ -123,6 +123,9 @@ var (
 	errGatewaySoftBlocked = errors.New("Furci Gateway Fail-Closed")
 	// A connection still being dialed when the user switched to another route.
 	errRouteSwitched = errors.New("线路刚刚切换，请重试")
+	// Returned from handlePlainHTTP's DialContext when non-Claude offload finds no local proxy
+	// and AllowClaudeOnly forbids falling back to the Dedicated IP.
+	errBlockedByAllowClaudeOnly = errors.New("Furci: Blocked non-Claude domain by AllowClaudeOnly policy")
 )
 
 type softBlockedError struct {
@@ -199,6 +202,14 @@ type RelayOption func(*RelayServer)
 func WithAllowClaudeOnly(allow bool) RelayOption {
 	return func(r *RelayServer) {
 		r.allowClaudeOnly = allow
+	}
+}
+
+// WithNonClaudeLocalOffload enables offloading non-Claude traffic to an available local/system
+// proxy in BackendUpstream mode while keeping Claude ecosystem hosts strictly on the Dedicated IP.
+func WithNonClaudeLocalOffload(enable bool) RelayOption {
+	return func(r *RelayServer) {
+		r.nonClaudeLocalOffload = enable
 	}
 }
 
@@ -282,6 +293,7 @@ type RelayServer struct {
 	upstream                 UpstreamConfig
 	backup                   UpstreamConfig
 	allowClaudeOnly          bool
+	nonClaudeLocalOffload    bool
 	meter                    *TrafficMeter
 	sysPortFn                func() int
 	sysEndpointsFn           func() []LocalProxyEndpoint
@@ -753,6 +765,35 @@ func (r *RelayServer) AllowClaudeOnly() bool {
 	return r.allowClaudeOnly
 }
 
+// SetNonClaudeLocalOffload toggles offloading non-Claude traffic to an available local/system proxy.
+func (r *RelayServer) SetNonClaudeLocalOffload(enable bool) {
+	r.mu.Lock()
+	r.nonClaudeLocalOffload = enable
+	r.mu.Unlock()
+}
+
+// NonClaudeLocalOffload reports whether non-Claude traffic offloads to an available local/system proxy.
+func (r *RelayServer) NonClaudeLocalOffload() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.nonClaudeLocalOffload
+}
+
+func (r *RelayServer) shouldOffloadNonClaude(target string) bool {
+	return r.BackendMode() == BackendUpstream && r.NonClaudeLocalOffload() && !IsClaudeEcosystemHost(target)
+}
+
+func ensureTargetPort(hostPort, defaultPort string) string {
+	h := strings.TrimSpace(hostPort)
+	if _, _, err := net.SplitHostPort(h); err == nil {
+		return h
+	}
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") && len(h) > 2 {
+		h = h[1 : len(h)-1]
+	}
+	return net.JoinHostPort(h, defaultPort)
+}
+
 // SetTrafficMeter replaces the TrafficMeter used by this relay.
 func (r *RelayServer) SetTrafficMeter(m *TrafficMeter) {
 	if m == nil {
@@ -927,12 +968,10 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	target := req.Host
-	if !strings.Contains(target, ":") {
-		target = net.JoinHostPort(target, "443")
-	}
+	target := ensureTargetPort(req.Host, "443")
 
-	if !r.checkHostAllowed(target) {
+	offload := r.shouldOffloadNonClaude(target)
+	if !offload && !r.checkHostAllowed(target) {
 		http.Error(w, "Furci: Blocked non-Claude domain by AllowClaudeOnly policy", http.StatusForbidden)
 		return
 	}
@@ -940,21 +979,57 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 	defer r.activeTunnels.Add(-1)
 
 	epoch := r.tunnelEpoch.Load()
-	ctx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
 	ownProbe := isValidProbeHeaderValue(req.Header.Get(probeHeader))
-	upConn, err := r.dialTarget(ctx, target, !ownProbe)
-	cancel()
-	if err != nil {
-		r.writeRelayError(w, err)
-		return
-	}
-	if tracked, ok := upConn.(*healthTrackedConn); ok {
-		tracked.ownProbe = ownProbe
-		if tracked.switchedRoute {
-			epoch = tracked.epoch
+
+	var upConn net.Conn
+	var err error
+	offloaded := false
+
+	if offload {
+		ctx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
+		var hadLocalProxy bool
+		upConn, hadLocalProxy, err = r.dialSidecarLocalProxy(ctx, target)
+		cancel()
+		if err == nil {
+			offloaded = true
+		} else if isCallerCanceled(req.Context()) {
+			return
+		} else if hadLocalProxy {
+			r.writeRelayError(w, err)
+			return
+		} else if r.AllowClaudeOnly() {
+			r.activeMeter().RecordBlocked()
+			http.Error(w, "Furci: Blocked non-Claude domain by AllowClaudeOnly policy", http.StatusForbidden)
+			return
+		} else {
+			r.activeMeter().RecordAllowed()
+			fbCtx, fbCancel := context.WithTimeout(req.Context(), 12*time.Second)
+			upConn, err = r.dialTarget(fbCtx, target, false)
+			fbCancel()
+			if err != nil {
+				r.writeRelayError(w, err)
+				return
+			}
+		}
+	} else {
+		ctx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
+		upConn, err = r.dialTarget(ctx, target, !ownProbe)
+		cancel()
+		if err != nil {
+			r.writeRelayError(w, err)
+			return
 		}
 	}
-	upConn = r.activeMeter().WrapConn(upConn)
+
+	if !offloaded {
+		if tracked, ok := upConn.(*healthTrackedConn); ok {
+			tracked.ownProbe = ownProbe
+			if tracked.switchedRoute {
+				epoch = tracked.epoch
+			}
+		}
+		upConn = r.activeMeter().WrapConn(upConn)
+	}
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -1028,17 +1103,18 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 
-	if !r.checkHostAllowed(req.URL.Host) {
+	if isWebSocketUpgrade(req) {
+		r.handlePlainWebSocketUpgrade(w, req)
+		return
+	}
+
+	offload := r.shouldOffloadNonClaude(req.URL.Host)
+	if !offload && !r.checkHostAllowed(req.URL.Host) {
 		http.Error(w, "Furci: Blocked non-Claude domain by AllowClaudeOnly policy", http.StatusForbidden)
 		return
 	}
 	r.activeTunnels.Add(1)
 	defer r.activeTunnels.Add(-1)
-
-	if isWebSocketUpgrade(req) {
-		r.handlePlainWebSocketUpgrade(w, req)
-		return
-	}
 
 	outReq := req.Clone(req.Context())
 	outReq.RequestURI = ""
@@ -1050,6 +1126,52 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			epoch := r.tunnelEpoch.Load()
+			if offload {
+				dialCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+				conn, hadLocalProxy, err := r.dialSidecarLocalProxy(dialCtx, addr)
+				cancel()
+				if err == nil {
+					if err := r.trackTunnel(epoch, conn); err != nil {
+						return nil, err
+					}
+					return &trackedRelayConn{
+						Conn: conn,
+						untrack: func() {
+							r.untrackConn(conn)
+						},
+					}, nil
+				}
+				if isCallerCanceled(ctx) {
+					return nil, ctx.Err()
+				}
+				if hadLocalProxy {
+					return nil, err
+				}
+				if r.AllowClaudeOnly() {
+					meter.RecordBlocked()
+					return nil, errBlockedByAllowClaudeOnly
+				}
+				meter.RecordAllowed()
+				fbCtx, fbCancel := context.WithTimeout(ctx, 12*time.Second)
+				conn, err = r.dialTarget(fbCtx, addr, false)
+				fbCancel()
+				if err != nil {
+					return nil, err
+				}
+				if tracked, ok := conn.(*healthTrackedConn); ok && tracked.switchedRoute {
+					epoch = tracked.epoch
+				}
+				wrapped := meter.WrapConn(conn)
+				if err := r.trackTunnel(epoch, wrapped); err != nil {
+					return nil, err
+				}
+				return &trackedRelayConn{
+					Conn: wrapped,
+					untrack: func() {
+						r.untrackConn(wrapped)
+					},
+				}, nil
+			}
 			conn, err := r.dialTarget(ctx, addr, true)
 			if err != nil {
 				return nil, err
@@ -1076,6 +1198,10 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
+		if errors.Is(err, errBlockedByAllowClaudeOnly) {
+			http.Error(w, "Furci: Blocked non-Claude domain by AllowClaudeOnly policy", http.StatusForbidden)
+			return
+		}
 		var sbErr softBlockedError
 		if errors.As(err, &sbErr) {
 			http.Error(w, sbErr.Error(), http.StatusServiceUnavailable)
@@ -1100,27 +1226,77 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 }
 
 func (r *RelayServer) handlePlainWebSocketUpgrade(w http.ResponseWriter, req *http.Request) {
-	targetAddr := req.URL.Host
-	if !strings.Contains(targetAddr, ":") {
-		if strings.EqualFold(req.URL.Scheme, "https") || strings.EqualFold(req.URL.Scheme, "wss") {
-			targetAddr = net.JoinHostPort(targetAddr, "443")
+	w.Header().Set("X-Furci-Relay", "1")
+	if blocked, reason := r.IsSoftBlocked(); blocked {
+		msg := "Furci Gateway Fail-Closed"
+		if reason != "" {
+			msg += ": " + reason
+		}
+		http.Error(w, msg, http.StatusServiceUnavailable)
+		return
+	}
+
+	defaultPort := "80"
+	if strings.EqualFold(req.URL.Scheme, "https") || strings.EqualFold(req.URL.Scheme, "wss") {
+		defaultPort = "443"
+	}
+	targetAddr := ensureTargetPort(req.URL.Host, defaultPort)
+
+	offload := r.shouldOffloadNonClaude(targetAddr)
+	if !offload && !r.checkHostAllowed(targetAddr) {
+		http.Error(w, "Furci: Blocked non-Claude domain by AllowClaudeOnly policy", http.StatusForbidden)
+		return
+	}
+	r.activeTunnels.Add(1)
+	defer r.activeTunnels.Add(-1)
+
+	epoch := r.tunnelEpoch.Load()
+	var upConn net.Conn
+	var err error
+	offloaded := false
+
+	if offload {
+		dialCtx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
+		var hadLocalProxy bool
+		upConn, hadLocalProxy, err = r.dialSidecarLocalProxy(dialCtx, targetAddr)
+		cancel()
+		if err == nil {
+			offloaded = true
+		} else if isCallerCanceled(req.Context()) {
+			return
+		} else if hadLocalProxy {
+			r.writeRelayError(w, err)
+			return
+		} else if r.AllowClaudeOnly() {
+			r.activeMeter().RecordBlocked()
+			http.Error(w, "Furci: Blocked non-Claude domain by AllowClaudeOnly policy", http.StatusForbidden)
+			return
 		} else {
-			targetAddr = net.JoinHostPort(targetAddr, "80")
+			r.activeMeter().RecordAllowed()
+			fbCtx, fbCancel := context.WithTimeout(req.Context(), 12*time.Second)
+			upConn, err = r.dialTarget(fbCtx, targetAddr, false)
+			fbCancel()
+			if err != nil {
+				r.writeRelayError(w, err)
+				return
+			}
+		}
+	} else {
+		dialCtx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
+		upConn, err = r.dialTarget(dialCtx, targetAddr, true)
+		cancel()
+		if err != nil {
+			r.writeRelayError(w, err)
+			return
 		}
 	}
 
-	epoch := r.tunnelEpoch.Load()
-	dialCtx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
-	upConn, err := r.dialTarget(dialCtx, targetAddr, true)
-	cancel()
-	if err != nil {
-		r.writeRelayError(w, err)
-		return
+	if !offloaded {
+		if tracked, ok := upConn.(*healthTrackedConn); ok && tracked.switchedRoute {
+			epoch = tracked.epoch
+		}
+		upConn = r.activeMeter().WrapConn(upConn)
 	}
-	if tracked, ok := upConn.(*healthTrackedConn); ok && tracked.switchedRoute {
-		epoch = tracked.epoch
-	}
-	upConn = r.activeMeter().WrapConn(upConn)
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -1446,6 +1622,70 @@ func (r *RelayServer) NextLocalProxy() string {
 		return ""
 	}
 	return ordered[0].Addr()
+}
+
+// dialSidecarLocalProxy attempts to dial targetAddr through a discovered non-Furci local/system
+// proxy without mutating activeRoute, lastDialErr, lastChainPort, TrafficMeter, or Claude route
+// health / watchdog state.
+//
+// Returns (conn, true, nil) on success; (nil, true, err) when a reachable local proxy answered
+// with a site-level error (e.g., target refused/blocked/unreachable); and (nil, false, err) when
+// no usable local proxy exists or all candidates failed as down/unreachable.
+func (r *RelayServer) dialSidecarLocalProxy(ctx context.Context, targetAddr string) (net.Conn, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	selfPort := r.Port()
+	profiles := r.discoverLocalProfiles(ctx, selfPort)
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+
+	ordered := r.orderLocalProfiles(profiles)
+	if len(ordered) == 0 {
+		return nil, false, errors.New("未检测到可用的本地代理端口")
+	}
+
+	var lastErr error
+	triedAny := false
+	for _, prof := range ordered {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, false, lastErr
+			}
+			return nil, false, ctx.Err()
+		}
+		if prof.SelfLoop || (prof.IsLoopback() && (prof.Port == selfPort || IsGuardRelayPort(prof.Port))) {
+			continue
+		}
+		triedAny = true
+		conn, err := dialViaLocalProxyProfile(ctx, prof, targetAddr)
+		if err == nil {
+			return conn, true, nil
+		}
+		if isCallerCanceled(ctx) {
+			return nil, false, ctx.Err()
+		}
+		err = asSiteError(err)
+		lastErr = err
+		if isSiteError(err) {
+			return nil, true, err
+		}
+		var down proxyDownError
+		if errors.As(err, &down) || isProxyAuthError(err) {
+			continue
+		}
+	}
+
+	if triedAny && !isCallerCanceled(ctx) {
+		if r.registry != nil {
+			r.registry.Invalidate()
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("未检测到可用的本地代理端口")
+	}
+	return nil, false, lastErr
 }
 
 func (r *RelayServer) dialLocalGatewayTarget(ctx context.Context, targetAddr string, checkExit bool) (net.Conn, error) {
@@ -3127,6 +3367,40 @@ func dialViaLocalHTTPProxy(ctx context.Context, localPort int, targetAddr string
 	prof := ProbeProxyEndpoint(ctx, "127.0.0.1", localPort)
 	if prof.Proto == ProtoUnknown {
 		prof = ProxyProfile{Host: "127.0.0.1", Port: localPort, Proto: ProtoUnknown}
+	}
+	return dialViaLocalProxyProfile(ctx, prof, targetAddr)
+}
+
+// DialViaLoopbackProxy dials targetHost:targetPort directly when targetHost is a loopback address,
+// and otherwise tunnels through 127.0.0.1:proxyPort using HTTP CONNECT or SOCKS5 CONNECT.
+func DialViaLoopbackProxy(ctx context.Context, proxyPort int, proto ProxyProtocol, targetHost string, targetPort int) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(targetHost) == "" {
+		return nil, errors.New("目标主机不能为空")
+	}
+	if targetPort <= 0 || targetPort > 65535 {
+		return nil, fmt.Errorf("目标端口无效: %d", targetPort)
+	}
+	host := normalizeProxyHost(targetHost)
+	targetAddr := net.JoinHostPort(host, strconv.Itoa(targetPort))
+	if isLoopbackHost(host) {
+		d := net.Dialer{Timeout: 5 * time.Second}
+		return d.DialContext(ctx, "tcp", targetAddr)
+	}
+	if proxyPort <= 0 || proxyPort > 65535 {
+		return nil, fmt.Errorf("本地代理端口无效: %d", proxyPort)
+	}
+	switch proto {
+	case ProtoHTTP, ProtoSOCKS5, ProtoMixed:
+	default:
+		proto = ProtoHTTP
+	}
+	prof := ProxyProfile{
+		Host:  "127.0.0.1",
+		Port:  proxyPort,
+		Proto: proto,
 	}
 	return dialViaLocalProxyProfile(ctx, prof, targetAddr)
 }

@@ -821,6 +821,10 @@ func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 		return err
 	}
 
+	if err := EnsureDarwinSandboxSSHShims(coreBin); err != nil {
+		return err
+	}
+
 	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return nil
 	}
@@ -829,9 +833,6 @@ func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 	if err != nil {
 		return nil
 	}
-	const startMarker = "# >>> furci >>>"
-	const endMarker = "# <<< furci <<<"
-	block := fmt.Sprintf("\n%s\nexport PATH=\"$HOME/.furci/bin:$PATH\"\n%s\n", startMarker, endMarker)
 
 	for _, rc := range []string{filepath.Join(home, ".zshrc"), filepath.Join(home, ".bash_profile")} {
 		if strings.HasSuffix(rc, ".bash_profile") {
@@ -839,17 +840,69 @@ func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 				continue
 			}
 		}
-		existing, _ := os.ReadFile(rc)
-		if strings.Contains(string(existing), startMarker) {
-			continue
+		mode := os.FileMode(0o644)
+		if st, statErr := os.Stat(rc); statErr == nil {
+			mode = st.Mode().Perm()
 		}
-		f, err := os.OpenFile(rc, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if err == nil {
-			_, _ = f.WriteString(block)
-			_ = f.Close()
+		existing, _ := os.ReadFile(rc)
+		if updated, changed := upsertFurciRCBlock(string(existing)); changed {
+			_ = os.WriteFile(rc, []byte(updated), mode)
 		}
 	}
 	return nil
+}
+
+const (
+	furciRCStartMarker = "# >>> furci >>>"
+	furciRCEndMarker   = "# <<< furci <<<"
+	furciRCPathLine    = `export PATH="${FURCI_SANDBOX_BIN:+$FURCI_SANDBOX_BIN:}$HOME/.furci/bin:$PATH"`
+)
+
+// upsertFurciRCBlock appends the Furci PATH block when absent, or safely upgrades an
+// existing bounded `# >>> furci >>>` .. `# <<< furci <<<` block that lacks FURCI_SANDBOX_BIN.
+// Unclosed start markers are left untouched to avoid corrupting user shell rc files.
+func upsertFurciRCBlock(content string) (string, bool) {
+	if !strings.Contains(content, furciRCStartMarker) {
+		block := fmt.Sprintf("\n%s\n%s\n%s\n", furciRCStartMarker, furciRCPathLine, furciRCEndMarker)
+		return content + block, true
+	}
+	if !strings.Contains(content, furciRCEndMarker) {
+		return content, false
+	}
+	lines := strings.Split(content, "\n")
+	out := make([]string, 0, len(lines))
+	changed := false
+	for i := 0; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == furciRCStartMarker {
+			endIdx := -1
+			for j := i + 1; j < len(lines); j++ {
+				tj := strings.TrimSpace(lines[j])
+				if tj == furciRCEndMarker {
+					endIdx = j
+					break
+				}
+				if tj == furciRCStartMarker {
+					break
+				}
+			}
+			if endIdx >= 0 {
+				blockBody := strings.Join(lines[i+1:endIdx], "\n")
+				if strings.Contains(blockBody, "FURCI_SANDBOX_BIN") {
+					out = append(out, lines[i:endIdx+1]...)
+				} else {
+					out = append(out, furciRCStartMarker, furciRCPathLine, furciRCEndMarker)
+					changed = true
+				}
+				i = endIdx
+				continue
+			}
+		}
+		out = append(out, lines[i])
+	}
+	if !changed {
+		return content, false
+	}
+	return strings.Join(out, "\n"), true
 }
 
 // stripFurciRCBlock removes only bounded `# >>> furci >>>` .. `# <<< furci <<<` blocks.
@@ -892,6 +945,7 @@ func stripFurciRCBlock(content string) (string, bool) {
 }
 
 func (d *darwinAdapter) UninstallCLIShim() error {
+	_ = os.RemoveAll(SandboxBinDir())
 	if os.Getenv("FURCI_SKIP_RC") == "1" {
 		return nil
 	}
@@ -1049,6 +1103,15 @@ func darwinWaitExitCode(err error) int {
 }
 
 func (d *darwinAdapter) ExecProtectedClaudeCLIWithProto(realClaude string, args []string, proxyPort int, proto core.ProxyProtocol, effectiveTZ string, localeAlign bool, keepAliveProcess bool) int {
+	coreBin := filepath.Join(core.BinDir(), "furci-core")
+	if info, err := os.Stat(coreBin); err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+		if exe, exeErr := os.Executable(); exeErr == nil && exe != "" {
+			coreBin = exe
+		}
+	}
+	if coreBin != "" {
+		_ = EnsureDarwinSandboxSSHShims(coreBin)
+	}
 	env := buildProtectedEnvWithProto(proxyPort, proto, effectiveTZ, localeAlign)
 	if !keepAliveProcess {
 		sbArgs := append([]string{"sandbox-exec", "-p", darwinSeatbeltProfile, realClaude}, args...)
@@ -1670,6 +1733,12 @@ func buildProtectedEnvWithProto(proxyPort int, proto core.ProxyProtocol, effecti
 		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
 		"http_proxy": true, "https_proxy": true, "all_proxy": true, "no_proxy": true,
 	}
+	if proxyPort > 0 {
+		skipKeys["FURCI_SANDBOX_BIN"] = true
+		skipKeys["FURCI_PROXY_PORT"] = true
+		skipKeys["FURCI_PROXY_PROTO"] = true
+		skipKeys["PATH"] = true
+	}
 	if effectiveTZ != "" {
 		skipKeys["TZ"] = true
 	}
@@ -1679,9 +1748,14 @@ func buildProtectedEnvWithProto(proxyPort int, proto core.ProxyProtocol, effecti
 		skipKeys["LC_TIME"] = true
 	}
 
+	origPath := ""
 	for _, kv := range os.Environ() {
 		if idx := strings.IndexByte(kv, '='); idx > 0 {
-			if skipKeys[kv[:idx]] {
+			k := kv[:idx]
+			if k == "PATH" {
+				origPath = kv[idx+1:]
+			}
+			if skipKeys[k] {
 				continue
 			}
 		}
@@ -1690,6 +1764,7 @@ func buildProtectedEnvWithProto(proxyPort int, proto core.ProxyProtocol, effecti
 
 	if proxyPort > 0 {
 		proxyURL := core.ProxyURL(proxyPort, proto)
+		sandboxBin := SandboxBinDir()
 		env = append(env,
 			"HTTP_PROXY="+proxyURL,
 			"HTTPS_PROXY="+proxyURL,
@@ -1699,6 +1774,10 @@ func buildProtectedEnvWithProto(proxyPort int, proto core.ProxyProtocol, effecti
 			"all_proxy="+proxyURL,
 			"NO_PROXY=localhost,127.0.0.1,::1",
 			"no_proxy=localhost,127.0.0.1,::1",
+			"PATH="+prependPathDir(origPath, sandboxBin),
+			"FURCI_SANDBOX_BIN="+sandboxBin,
+			"FURCI_PROXY_PORT="+strconv.Itoa(proxyPort),
+			"FURCI_PROXY_PROTO="+normalizedProxyConnectProto(proto),
 		)
 	}
 	if effectiveTZ != "" {

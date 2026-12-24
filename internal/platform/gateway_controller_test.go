@@ -147,6 +147,11 @@ func (a *gatewayTestAdapter) TestIPv6LeakBlocked(context.Context) (core.LeakChec
 // startMockHTTPConnectProxy starts a lightweight loopback HTTP CONNECT proxy for tests.
 func startMockHTTPConnectProxy(t *testing.T) (port int, hits *atomic.Int32) {
 	t.Helper()
+	return startMockHTTPConnectProxyRewrite(t, nil)
+}
+
+func startMockHTTPConnectProxyRewrite(t *testing.T, rewrite map[string]string) (port int, hits *atomic.Int32) {
+	t.Helper()
 	hits = &atomic.Int32{}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -159,7 +164,11 @@ func startMockHTTPConnectProxy(t *testing.T) (port int, hits *atomic.Int32) {
 				return
 			}
 			hits.Add(1)
-			up, err := net.DialTimeout("tcp", req.Host, 2*time.Second)
+			target := req.Host
+			if mapped, ok := rewrite[target]; ok {
+				target = mapped
+			}
+			up, err := net.DialTimeout("tcp", target, 2*time.Second)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadGateway)
 				return
@@ -461,13 +470,30 @@ func TestUnifiedGatewayZeroRestartChannelSwitchAndAllowClaudeOnlyRedLine(t *test
 		t.Fatalf("expected ProxyPort=%d RelayActive=true, got %+v", gwPort, snapUp)
 	}
 
-	// Non-Claude domain is now blocked with 403 in ChannelUpstream when AllowClaudeOnly=true.
-	_, codeBlocked, err := dialHTTPConnect(gwPort, echoAddr)
-	if err != nil || codeBlocked != http.StatusForbidden {
-		t.Fatalf("ChannelUpstream with AllowClaudeOnly=true must block non-Claude target with 403, got code=%d err=%v", codeBlocked, err)
+	// Non-Claude domain offloads to the running local proxy in ChannelUpstream (v1.6.5 smart split)
+	// without hitting the Dedicated IP upstream even while AllowClaudeOnly=true.
+	localHitsBeforeOffload := localHits.Load()
+	connOffload, codeOffload, err := dialHTTPConnect(gwPort, echoAddr)
+	if err != nil || codeOffload != http.StatusOK {
+		t.Fatalf("ChannelUpstream with running local proxy must offload non-Claude target, got code=%d err=%v", codeOffload, err)
+	}
+	_ = connOffload.Close()
+	if localHits.Load() <= localHitsBeforeOffload || upHits.Load() != 0 {
+		t.Fatalf("expected non-Claude offload to local proxy only (localHits %d->%d, upHits=%d)", localHitsBeforeOffload, localHits.Load(), upHits.Load())
 	}
 
-	// Disable AllowClaudeOnly in ChannelUpstream -> traffic routes to upstreamProxyPort!
+	// Once no local proxy is available, non-Claude domain is blocked with 403 when AllowClaudeOnly=true.
+	adp.mu.Lock()
+	adp.sysProxies = nil
+	adp.mu.Unlock()
+	ctrl.forgetLocalProxies()
+
+	_, codeBlocked, err := dialHTTPConnect(gwPort, echoAddr)
+	if err != nil || codeBlocked != http.StatusForbidden {
+		t.Fatalf("ChannelUpstream with AllowClaudeOnly=true and no local proxy must block non-Claude target with 403, got code=%d err=%v", codeBlocked, err)
+	}
+
+	// Disable AllowClaudeOnly in ChannelUpstream (with no local proxy) -> traffic routes to upstreamProxyPort!
 	_, err = ctrl.UpdateGuardPolicy(context.Background(), "allowClaudeOnly", false)
 	if err != nil {
 		t.Fatal(err)
@@ -480,6 +506,12 @@ func TestUnifiedGatewayZeroRestartChannelSwitchAndAllowClaudeOnlyRedLine(t *test
 	if upHits.Load() == 0 {
 		t.Fatal("expected traffic to hit upstreamProxyPort")
 	}
+
+	// Restore local proxy before switching back to ChannelLocal.
+	adp.mu.Lock()
+	adp.sysProxies = []OSProxyCandidate{{Host: "127.0.0.1", Port: localProxyPort, Scheme: "http"}}
+	adp.mu.Unlock()
+	ctrl.forgetLocalProxies()
 
 	// 3. Zero-restart switch ChannelUpstream -> ChannelLocal: SAME listener & pointer, AllowClaudeOnly forced back to false!
 	cfg = core.LoadConfig()
@@ -766,8 +798,10 @@ func TestWatchdogUpstreamPassiveAntiFalseFreezeVsLocalRedLine(t *testing.T) {
 	t.Cleanup(func() { core.CommonProxyPorts = origCommon })
 	core.InvalidateProxyProtocolCache()
 
-	upstreamPort, _ := startMockHTTPConnectProxy(t)
 	echoAddr := startEchoTarget(t)
+	upstreamPort, _ := startMockHTTPConnectProxyRewrite(t, map[string]string{
+		"claude.ai:443": echoAddr,
+	})
 
 	adp := &gatewayTestAdapter{
 		sysProxies: []OSProxyCandidate{{Host: "127.0.0.1", Port: upstreamPort, Scheme: "http"}},
@@ -827,8 +861,8 @@ func TestWatchdogUpstreamPassiveAntiFalseFreezeVsLocalRedLine(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Pump real bytes through the upstream gateway so relay.HealthSnapshot().LastUpstreamRxAt is fresh (<15s).
-	conn, code, err := dialHTTPConnect(gwPort, echoAddr)
+	// Pump real Claude bytes through the upstream gateway so relay.HealthSnapshot().LastUpstreamRxAt is fresh (<15s).
+	conn, code, err := dialHTTPConnect(gwPort, "claude.ai:443")
 	if err != nil || code != http.StatusOK {
 		t.Fatalf("dial upstream gateway: code=%d err=%v", code, err)
 	}
@@ -1196,8 +1230,10 @@ func TestUpstreamRoutePathSummaryDirectAndChained(t *testing.T) {
 	t.Cleanup(func() { core.CommonProxyPorts = origCommon })
 	core.InvalidateProxyProtocolCache()
 
-	upstreamPort, _ := startMockHTTPConnectProxy(t)
 	echoAddr := startEchoTarget(t)
+	upstreamPort, _ := startMockHTTPConnectProxyRewrite(t, map[string]string{
+		"claude.ai:443": echoAddr,
+	})
 
 	// Start a mock local proxy that maps synthetic non-loopback upstream host "upstream.test.invalid"
 	// to our local mock upstream proxy so RelayServer exercises the real RouteChain path.
@@ -1294,7 +1330,7 @@ func TestUpstreamRoutePathSummaryDirectAndChained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, code, err := dialHTTPConnect(gwPort, echoAddr)
+	conn, code, err := dialHTTPConnect(gwPort, "claude.ai:443")
 	if err != nil || code != http.StatusOK {
 		t.Fatalf("chained upstream dial failed: code=%d err=%v", code, err)
 	}
@@ -1313,7 +1349,7 @@ func TestUpstreamRoutePathSummaryDirectAndChained(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = ctrl.ensureRelayRunning(cfg)
-	conn2, code2, err := dialHTTPConnect(gwPort, echoAddr)
+	conn2, code2, err := dialHTTPConnect(gwPort, "claude.ai:443")
 	if err != nil || code2 != http.StatusOK {
 		t.Fatalf("direct upstream dial failed: code=%d err=%v", code2, err)
 	}

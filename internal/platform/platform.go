@@ -990,6 +990,7 @@ func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
 			c.relay.UpdateUpstream(u)
 			c.relay.SetBackupUpstream(cfg.BackupUpstream)
 			c.relay.SetAllowClaudeOnly(cfg.AllowClaudeOnly)
+			c.relay.SetNonClaudeLocalOffload(true)
 			c.relay.SetPinManualPort(0)
 			c.relay.SetSysEndpointsFunc(c.gatewaySysEndpoints)
 			c.relay.SetCustomPortFunc(c.localCustomPort)
@@ -1006,6 +1007,7 @@ func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
 			c.adapter.DetectSystemProxyPort,
 			core.WithBackendMode(core.BackendUpstream),
 			core.WithAllowClaudeOnly(cfg.AllowClaudeOnly),
+			core.WithNonClaudeLocalOffload(true),
 			core.WithBackupUpstream(cfg.BackupUpstream),
 			core.WithTrafficMeter(core.DefaultTrafficMeter()),
 			core.WithTunActiveFunc(c.isTunActive),
@@ -1038,6 +1040,7 @@ func (c *Controller) ensureRelayRunning(cfg core.Config) (int, error) {
 		prevMode := c.relay.BackendMode()
 		c.relay.SetBackendMode(core.BackendLocalAuto)
 		c.relay.SetAllowClaudeOnly(false)
+		c.relay.SetNonClaudeLocalOffload(false)
 		c.relay.SetPinManualPort(pinPort)
 		c.relay.SetSysEndpointsFunc(c.gatewaySysEndpoints)
 		c.relay.SetCustomPortFunc(c.localCustomPort)
@@ -1237,6 +1240,7 @@ func (c *Controller) ensureProfileRelay(id string, u core.UpstreamConfig, allowC
 	if r := c.profileRelays[id]; r != nil && r.Port() > 0 {
 		r.UpdateUpstream(u)
 		r.SetAllowClaudeOnly(allowClaudeOnly)
+		r.SetNonClaudeLocalOffload(true)
 		r.SetSysEndpointsFunc(c.systemProxyEndpoints)
 		r.SetCustomPortFunc(c.localCustomPort)
 		port := r.Port()
@@ -1247,6 +1251,7 @@ func (c *Controller) ensureProfileRelay(id string, u core.UpstreamConfig, allowC
 		u,
 		c.adapter.DetectSystemProxyPort,
 		core.WithAllowClaudeOnly(allowClaudeOnly),
+		core.WithNonClaudeLocalOffload(true),
 		core.WithTrafficMeter(core.DefaultTrafficMeter()),
 		core.WithTunActiveFunc(c.isTunActive),
 		core.WithSysEndpointsFunc(c.systemProxyEndpoints),
@@ -1408,6 +1413,7 @@ func (c *Controller) SetChannelMode(ctx context.Context, mode string) (core.Stat
 				r.SetBackendMode(core.BackendUpstream)
 				r.UpdateUpstream(core.UpstreamConfig{})
 				r.SetAllowClaudeOnly(cfg.AllowClaudeOnly)
+				r.SetNonClaudeLocalOffload(false)
 				r.SetPinManualPort(0)
 				c.saveRelayState(r.Port(), "")
 			}
@@ -3415,6 +3421,7 @@ func (c *Controller) runProtectedBinaryWithMode(targetBin string, args []string,
 			c.adapter.DetectSystemProxyPort,
 			core.WithBackendMode(core.BackendUpstream),
 			core.WithAllowClaudeOnly(cfg.AllowClaudeOnly),
+			core.WithNonClaudeLocalOffload(true),
 			core.WithBackupUpstream(cfg.BackupUpstream),
 			core.WithTrafficMeter(core.DefaultTrafficMeter()),
 			core.WithTunActiveFunc(c.isTunActive),
