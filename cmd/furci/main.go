@@ -51,6 +51,10 @@ func main() {
 		case "__wrap":
 			ctrl := platform.NewController(selfExe, nil)
 			os.Exit(ctrl.RunIDEWrapper(rest))
+		case "__ssh-wrap":
+			os.Exit(platform.RunSSHWrap(selfExe, rest))
+		case "__proxy-connect":
+			os.Exit(platform.RunProxyConnect(rest))
 		case "__wfp-hold":
 			os.Exit(platform.RunWFPHolder(rest))
 		case "__wfp-daemon":
