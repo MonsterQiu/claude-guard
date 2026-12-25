@@ -96,8 +96,9 @@ func TestV153_AnotherLocalProxyIsCheckedAnew(t *testing.T) {
 	}
 	cfg = core.LoadConfig()
 	site := startEchoTarget(t)
-	us, _ := startMockHTTPConnectProxy(t)
-	hk, _ := startMockHTTPConnectProxy(t)
+	echoTarget := "echo.example:443"
+	us, _ := startMockHTTPConnectProxyRewrite(t, map[string]string{echoTarget: site})
+	hk, _ := startMockHTTPConnectProxyRewrite(t, map[string]string{echoTarget: site})
 	system := func(port int) []OSProxyCandidate {
 		return []OSProxyCandidate{{Host: "127.0.0.1", Port: port, Scheme: "http"}}
 	}
@@ -139,9 +140,9 @@ func TestV153_AnotherLocalProxyIsCheckedAnew(t *testing.T) {
 	app := testController()
 	app.adapter = adapter
 	app.probeExitFn = func(_ context.Context, port int) core.ExitInfo {
-		conn, _, err := dialHTTPConnect(port, site)
-		if err != nil {
-			t.Error(err)
+		conn, code, err := dialHTTPConnect(port, echoTarget)
+		if err != nil || code != 200 {
+			t.Errorf("dialHTTPConnect(%d, %s): code=%d err=%v", port, echoTarget, code, err)
 			return core.ExitInfo{}
 		}
 		conn.Close()
