@@ -35,13 +35,57 @@ var claudeTraceHosts = map[string]string{
 	"anthropic.com": "www.anthropic.com",
 }
 
+// claudeExitGuardedAuxiliaryDomains lists Claude telemetry, anti-fraud, feature-flag,
+// OAuth, and update hosts that should also pass ExitJudge in BackendLocalAuto.
+var claudeExitGuardedAuxiliaryDomains = []string{
+	"claudeusercontent.com",
+	"claudemcpcontent.com",
+	"claudemcpclient.com",
+	"datadoghq.com",
+	"datadoghq.eu",
+	"browser-intake-datadoghq.com",
+	"statsigapi.net",
+	"statsig.com",
+	"featuregates.org",
+	"prodregistryv2.org",
+	"featureassets.org",
+	"assetsconfigcdn.org",
+	"growthbook.io",
+	"sift.com",
+	"siftscience.com",
+	"segment.com",
+	"segment.io",
+	"sentry.io",
+	"intercom.io",
+	"intercomcdn.com",
+	"intercomassets.com",
+	"apis.google.com",
+	"cloudflareinsights.com",
+	"storage.googleapis.com",
+}
+
 // claudeSiteOf returns the domain of claudeTraceHosts that host (with or without :port) belongs to,
-// or "".
+// or "". Anthropic IP literals map to "anthropic.com" and Claude ecosystem telemetry/anti-fraud
+// hosts map to "claude.ai" so none of them skip ExitJudge.
 func claudeSiteOf(host string) string {
 	h := bareHost(host)
+	if h == "" {
+		return ""
+	}
 	for site := range claudeTraceHosts {
 		if h == site || strings.HasSuffix(h, "."+site) {
 			return site
+		}
+	}
+	if IsAnthropicIP(h) {
+		return "anthropic.com"
+	}
+	if isDatadogIntakeHost(h) {
+		return "claude.ai"
+	}
+	for _, domain := range claudeExitGuardedAuxiliaryDomains {
+		if h == domain || strings.HasSuffix(h, "."+domain) {
+			return "claude.ai"
 		}
 	}
 	return ""
@@ -116,6 +160,10 @@ func (r *RelayServer) checkExit(prof ProxyProfile, targetAddr string) *exitCheck
 			if err := r.judgeExit(site, exit); err != nil {
 				c.refusal = exitRefusedError{err}
 			}
+		case trace.BlockedByEdge:
+			// Cloudflare 403/503/429 edge blocks are common on restricted-region exits:
+			// never cache a fail-open verdict for 30s.
+			hold = 0
 		case trace.StatusCode != 0: // the site answers, only not this
 			hold = exitUnknownFresh
 		default: // no connection, as while the proxy client restarts, perhaps on another node

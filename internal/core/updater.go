@@ -189,6 +189,27 @@ func NormalizeSemver(v string) string {
 	return s
 }
 
+func isSafeSemverString(norm string) bool {
+	if norm == "" || len(norm) > 64 {
+		return false
+	}
+	if norm[0] == '.' || norm[0] == '-' || norm[len(norm)-1] == '.' || norm[len(norm)-1] == '-' {
+		return false
+	}
+	if strings.Contains(norm, "..") || strings.ContainsAny(norm, "/\\") {
+		return false
+	}
+	for i := 0; i < len(norm); i++ {
+		c := norm[i]
+		isDigit := c >= '0' && c <= '9'
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		if !isDigit && !isAlpha && c != '.' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // CompareSemver compares semantic version strings a and b (stripping optional "v" prefixes and
 // ignoring "+build" metadata), returning -1 if a < b, 0 if a == b, and +1 if a > b.
 // Pre-release versions sort before their corresponding release (e.g. 1.4.0-beta.1 < 1.4.0).
@@ -288,13 +309,10 @@ func comparePreSemverFields(a, b string) int {
 
 func isValidSemverCore(v string) bool {
 	norm := NormalizeSemver(v)
-	if norm == "" {
+	if !isSafeSemverString(norm) {
 		return false
 	}
-	if idx := strings.IndexByte(norm, '+'); idx >= 0 {
-		norm = norm[:idx]
-	}
-	corePart, _, _ := strings.Cut(norm, "-")
+	corePart, prePart, hasPre := strings.Cut(norm, "-")
 	parts := strings.Split(corePart, ".")
 	if len(parts) < 2 || len(parts) > 4 {
 		return false
@@ -305,6 +323,16 @@ func isValidSemverCore(v string) bool {
 		}
 		for i := 0; i < len(p); i++ {
 			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+		}
+	}
+	if hasPre {
+		if prePart == "" || strings.HasPrefix(prePart, ".") || strings.HasSuffix(prePart, ".") {
+			return false
+		}
+		for _, id := range strings.Split(prePart, ".") {
+			if id == "" || strings.HasPrefix(id, "-") || strings.HasSuffix(id, "-") {
 				return false
 			}
 		}
@@ -462,6 +490,26 @@ func VerifyUpdateManifest(m UpdateManifest, pubKey string) error {
 	return nil
 }
 
+func isCanonicalPlatformKey(plat string) bool {
+	if plat == "" || strings.TrimSpace(plat) != plat {
+		return false
+	}
+	osPart, archPart, ok := strings.Cut(plat, "/")
+	if !ok || osPart == "" || archPart == "" || strings.ContainsRune(archPart, '/') {
+		return false
+	}
+	isLowerAlnum := func(s string) bool {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+				return false
+			}
+		}
+		return true
+	}
+	return isLowerAlnum(osPart) && isLowerAlnum(archPart)
+}
+
 func validateManifestStructure(m UpdateManifest) error {
 	if !isValidSemverCore(m.Version) {
 		return fmt.Errorf("更新清单版本号无效: %q", m.Version)
@@ -473,7 +521,7 @@ func validateManifestStructure(m UpdateManifest) error {
 		return errors.New("更新清单未包含任何平台安装包")
 	}
 	for plat, asset := range m.Platforms {
-		if strings.TrimSpace(plat) == "" || !strings.Contains(plat, "/") {
+		if !isCanonicalPlatformKey(plat) {
 			return fmt.Errorf("更新清单平台标识无效: %q", plat)
 		}
 		if _, err := validateUpdateURL(asset.URL); err != nil {
@@ -822,7 +870,10 @@ func NormalizeManifestURL(rawURL string) string {
 // not be able to change whose signatures the app installs. Builds without a key (development and
 // v1.4.x releases) still take the config's.
 func ResolveEffectiveUpdateSettings(cfgURL, cfgPubKey string) (manifestURL, pubKey string) {
-	manifestURL = strings.TrimSpace(os.Getenv(EnvUpdateURL))
+	pinnedBuiltinKey := strings.TrimSpace(BuiltinUpdatePublicKey) != ""
+	if !pinnedBuiltinKey {
+		manifestURL = strings.TrimSpace(os.Getenv(EnvUpdateURL))
+	}
 	if manifestURL == "" {
 		manifestURL = strings.TrimSpace(cfgURL)
 	}
@@ -831,12 +882,13 @@ func ResolveEffectiveUpdateSettings(cfgURL, cfgPubKey string) (manifestURL, pubK
 	}
 	manifestURL = NormalizeManifestURL(manifestURL)
 
-	pubKey = strings.TrimSpace(os.Getenv(EnvUpdatePubKey))
-	if pubKey == "" {
+	if pinnedBuiltinKey {
 		pubKey = strings.TrimSpace(BuiltinUpdatePublicKey)
-	}
-	if pubKey == "" {
-		pubKey = strings.TrimSpace(cfgPubKey)
+	} else {
+		pubKey = strings.TrimSpace(os.Getenv(EnvUpdatePubKey))
+		if pubKey == "" {
+			pubKey = strings.TrimSpace(cfgPubKey)
+		}
 	}
 	return manifestURL, pubKey
 }
@@ -1120,7 +1172,26 @@ func doSingleUpdateGet(ctx context.Context, rawURL string, via func(*http.Transp
 	if via != nil {
 		via(tr)
 	}
-	client := &http.Client{Transport: tr}
+	client := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("更新请求重定向次数过多")
+			}
+			if req.URL == nil {
+				return errors.New("更新重定向目标无效")
+			}
+			if _, err := validateUpdateURL(req.URL.String()); err != nil {
+				return err
+			}
+			for _, prev := range via {
+				if prev.URL != nil && prev.URL.Scheme == "https" && req.URL.Scheme != "https" {
+					return errors.New("更新请求禁止从 HTTPS 降级重定向至 HTTP")
+				}
+			}
+			return nil
+		},
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		tr.CloseIdleConnections()
@@ -1142,10 +1213,20 @@ func doSingleUpdateGet(ctx context.Context, rawURL string, via func(*http.Transp
 // UpdateStagingDir returns ~/.furci/updates/v<version> for downloaded release packages.
 func UpdateStagingDir(version string) string {
 	v := NormalizeSemver(version)
-	if v == "" {
+	if !isValidSemverCore(v) {
 		v = "latest"
 	}
 	return filepath.Join(HomeDir(), "updates", "v"+v)
+}
+
+func sanitizeUpdateDownloadFilename(rawPath string) string {
+	normalized := strings.ReplaceAll(rawPath, "\\", "/")
+	name := filepath.Base(path.Base(normalized))
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." || name == "/" || strings.ContainsAny(name, "/\\:") {
+		return "Furci-update.zip"
+	}
+	return name
 }
 
 // DownloadAndStageUpdate performs end-to-end signed manifest verification, verified asset download,
@@ -1175,6 +1256,9 @@ func InstallUpdate(ctx context.Context, m UpdateManifest, pubKey string, route U
 	if err := VerifyUpdateManifest(m, pubKey); err != nil {
 		return UpdateStageResult{}, err
 	}
+	if CompareSemver(m.Version, Version) <= 0 {
+		return UpdateStageResult{}, fmt.Errorf("拒绝降级或重复安装旧版本 (目标 v%s <= 当前 v%s)", NormalizeSemver(m.Version), NormalizeSemver(Version))
+	}
 	_, asset, ok := ResolvePlatformAsset(m, runtime.GOOS, runtime.GOARCH)
 	if !ok {
 		return UpdateStageResult{}, fmt.Errorf("未找到适用于 %s/%s 的更新安装包", runtime.GOOS, runtime.GOARCH)
@@ -1183,10 +1267,7 @@ func InstallUpdate(ctx context.Context, m UpdateManifest, pubKey string, route U
 	if err != nil {
 		return UpdateStageResult{}, err
 	}
-	fileName := path.Base(u.Path)
-	if fileName == "" || fileName == "." || fileName == "/" {
-		fileName = "Furci-update.zip"
-	}
+	fileName := sanitizeUpdateDownloadFilename(u.Path)
 	destPath := filepath.Join(UpdateStagingDir(m.Version), fileName)
 	if err := DownloadVerifiedAsset(ctx, asset, destPath, route); err != nil {
 		return UpdateStageResult{}, err
@@ -1269,8 +1350,16 @@ func CleanupStaleUpdateFiles(exePath string) {
 const postExitBundleSwapScript = `pid=$1 target=$2 new=$3 work=$4 opener=$5
 trap '' HUP TERM
 while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
-if mv "$target" "$work/old"; then
-	mv "$new" "$target" || mv "$work/old" "$target"
+verify_ok=1
+if [ -d "$target/Contents/_CodeSignature" ]; then
+	if ! /usr/bin/codesign --verify --deep --strict "$new" >/dev/null 2>&1; then
+		verify_ok=0
+	fi
+fi
+if [ "$verify_ok" -eq 1 ]; then
+	if mv "$target" "$work/old"; then
+		mv "$new" "$target" || mv "$work/old" "$target"
+	fi
 fi
 relaunch=
 if [ -e "$work/relaunch" ]; then relaunch=1; fi
@@ -1340,16 +1429,8 @@ func RequestUpdateRelaunch() bool {
 // exePath runs from: those whose swap is done, with the version it replaced, and those whose helper
 // never ran (the session ended first, say), once they are older than a few minutes and so belong
 // to no swap in progress.
-func CleanupStaleBundleSwaps(exePath string, now time.Time) {
-	resolved := exePath
-	if real, err := filepath.EvalSymlinks(exePath); err == nil {
-		resolved = real
-	}
-	bundle, ok := detectMacAppBundlePath(resolved)
-	if !ok {
-		return
-	}
-	matches, _ := filepath.Glob(filepath.Join(filepath.Dir(bundle), "."+filepath.Base(bundle)+".update-*"))
+func cleanupBundleSwapPattern(pattern string, now time.Time) {
+	matches, _ := filepath.Glob(pattern)
 	for _, m := range matches {
 		st, err := os.Stat(m)
 		if err != nil || !st.IsDir() {
@@ -1370,6 +1451,19 @@ func CleanupStaleBundleSwaps(exePath string, now time.Time) {
 		}
 		_ = os.RemoveAll(m)
 	}
+}
+
+func CleanupStaleBundleSwaps(exePath string, now time.Time) {
+	resolved := exePath
+	if real, err := filepath.EvalSymlinks(exePath); err == nil {
+		resolved = real
+	}
+	bundle, ok := detectMacAppBundlePath(resolved)
+	if !ok {
+		return
+	}
+	cleanupBundleSwapPattern(filepath.Join(filepath.Dir(bundle), "."+filepath.Base(bundle)+".update-*"), now)
+	cleanupBundleSwapPattern(filepath.Join(HomeDir(), "updates", "."+filepath.Base(bundle)+".update-*"), now)
 }
 
 // StageOrApplyUpdate unpacks and safely applies (or stages) a verified update package for macOS/Windows:
@@ -1448,6 +1542,85 @@ func detectMacAppBundlePath(exePath string) (string, bool) {
 	return "", false
 }
 
+func isSharedTempDir(dir string) bool {
+	cleaned := filepath.Clean(dir)
+	if real, err := filepath.EvalSymlinks(cleaned); err == nil {
+		cleaned = real
+	}
+	tmpDir := filepath.Clean(os.TempDir())
+	if realTmp, err := filepath.EvalSymlinks(tmpDir); err == nil {
+		tmpDir = realTmp
+	}
+	for _, shared := range []string{"/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", tmpDir} {
+		if cleaned == shared {
+			return true
+		}
+	}
+	if st, err := os.Stat(cleaned); err == nil && st.Mode().Perm()&0o002 != 0 {
+		return true
+	}
+	return false
+}
+
+func createMacBundleWorkDir(bundlePath string) (string, error) {
+	prefix := "." + filepath.Base(bundlePath) + ".update-"
+	bundleParent := filepath.Dir(bundlePath)
+	// Prefer a user-only 0700 staging dir inside ~/.furci/updates when the bundle lives in a
+	// shared/world-writable directory (e.g. /tmp), or as primary when same-volume rename works.
+	if isSharedTempDir(bundleParent) {
+		updatesRoot := filepath.Join(HomeDir(), "updates")
+		if err := os.MkdirAll(updatesRoot, 0o700); err == nil {
+			_ = os.Chmod(updatesRoot, 0o700)
+			if wd, err := os.MkdirTemp(updatesRoot, prefix); err == nil {
+				_ = os.Chmod(wd, 0o700)
+				return wd, nil
+			}
+		}
+	}
+	wd, err := os.MkdirTemp(bundleParent, prefix)
+	if err != nil {
+		updatesRoot := filepath.Join(HomeDir(), "updates")
+		if mkErr := os.MkdirAll(updatesRoot, 0o700); mkErr == nil {
+			_ = os.Chmod(updatesRoot, 0o700)
+			if fallbackWD, fErr := os.MkdirTemp(updatesRoot, prefix); fErr == nil {
+				_ = os.Chmod(fallbackWD, 0o700)
+				return fallbackWD, nil
+			}
+		}
+		return "", err
+	}
+	_ = os.Chmod(wd, 0o700)
+	return wd, nil
+}
+
+func verifyMacBundleIdentifier(appPath string) error {
+	plistPath := filepath.Join(appPath, "Contents", "Info.plist")
+	data, err := os.ReadFile(plistPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("读取新版本 Info.plist 失败: %w", err)
+	}
+	text := string(data)
+	keyMarker := "<key>CFBundleIdentifier</key>"
+	idx := strings.Index(text, keyMarker)
+	if idx < 0 {
+		return nil
+	}
+	rest := text[idx+len(keyMarker):]
+	start := strings.Index(rest, "<string>")
+	end := strings.Index(rest, "</string>")
+	if start < 0 || end <= start+len("<string>") {
+		return errors.New("新版本 Info.plist 缺少有效的 CFBundleIdentifier")
+	}
+	bundleID := strings.TrimSpace(rest[start+len("<string>") : end])
+	if bundleID != "com.furci.desktop" {
+		return fmt.Errorf("新版本应用包 CFBundleIdentifier 不匹配: %q", bundleID)
+	}
+	return nil
+}
+
 func stageOrApplyMacBundle(downloadedPath, normVer, bundlePath string, isSelfRunning bool) (UpdateStageResult, error) {
 	low := strings.ToLower(downloadedPath)
 	if strings.HasSuffix(low, ".dmg") {
@@ -1469,7 +1642,22 @@ func stageOrApplyMacBundle(downloadedPath, normVer, bundlePath string, isSelfRun
 		}, nil
 	}
 
-	workDir, err := os.MkdirTemp(filepath.Dir(bundlePath), "."+filepath.Base(bundlePath)+".update-")
+	// Ensure bundle parent is writable before staging, so read-only /Applications degrades gracefully.
+	if probeTmp, wErr := os.CreateTemp(filepath.Dir(bundlePath), ".furci-write-probe-*"); wErr != nil {
+		return UpdateStageResult{
+			Applied:      false,
+			StagedPath:   downloadedPath,
+			TargetPath:   bundlePath,
+			NeedsRestart: false,
+			Summary:      fmt.Sprintf("应用所在目录无写入权限，已将验证通过的 v%s 更新包保存至 %s", normVer, downloadedPath),
+		}, nil
+	} else {
+		probeName := probeTmp.Name()
+		_ = probeTmp.Close()
+		_ = os.Remove(probeName)
+	}
+
+	workDir, err := createMacBundleWorkDir(bundlePath)
 	if err != nil {
 		return UpdateStageResult{
 			Applied:      false,
@@ -1487,7 +1675,7 @@ func stageOrApplyMacBundle(downloadedPath, normVer, bundlePath string, isSelfRun
 	}()
 
 	unpackedDir := filepath.Join(workDir, "unpacked")
-	if err := os.MkdirAll(unpackedDir, 0o755); err != nil {
+	if err := os.MkdirAll(unpackedDir, 0o700); err != nil {
 		return UpdateStageResult{}, err
 	}
 	if strings.HasSuffix(low, ".zip") {
@@ -1504,10 +1692,15 @@ func stageOrApplyMacBundle(downloadedPath, normVer, bundlePath string, isSelfRun
 	if err != nil {
 		return UpdateStageResult{}, err
 	}
+	if err := verifyMacBundleIdentifier(newAppPath); err != nil {
+		return UpdateStageResult{}, err
+	}
 
-	// Verify Apple code signature when the extracted bundle includes _CodeSignature on darwin.
+	// Verify Apple code signature whenever the new bundle OR existing target bundle is signed on darwin.
 	if runtime.GOOS == "darwin" {
-		if _, csErr := os.Stat(filepath.Join(newAppPath, "Contents", "_CodeSignature")); csErr == nil {
+		_, newSignedErr := os.Stat(filepath.Join(newAppPath, "Contents", "_CodeSignature"))
+		_, targetSignedErr := os.Stat(filepath.Join(bundlePath, "Contents", "_CodeSignature"))
+		if newSignedErr == nil || targetSignedErr == nil {
 			if out, vErr := exec.Command("/usr/bin/codesign", "--verify", "--deep", "--strict", newAppPath).CombinedOutput(); vErr != nil {
 				return UpdateStageResult{}, fmt.Errorf("新版本应用代码签名校验未通过: %s", strings.TrimSpace(string(out)))
 			}
@@ -1659,27 +1852,58 @@ func extractBundleZip(zipPath, destDir string) error {
 	return extractZipSafe(zipPath, destDir)
 }
 
+func ensureNoSymlinkPathComponent(destDir, cleanRel string) error {
+	cur := destDir
+	if st, err := os.Lstat(cur); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("目标解压目录本身为符号链接: %q", destDir)
+	}
+	for _, seg := range strings.Split(cleanRel, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		st, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("解压路径包含符号链接组件: %q", cleanRel)
+		}
+	}
+	return nil
+}
+
 func validateZipSafe(zipPath string) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return err
 	}
 	defer zr.Close()
+	const maxTotal = uint64(MaxUpdateAssetBytes * 2)
 	var totalUncompressed uint64
 	for _, f := range zr.File {
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("压缩包禁止包含符号链接: %q", f.Name)
+		}
 		clean := path.Clean(strings.ReplaceAll(f.Name, "\\", "/"))
 		if clean == "." || strings.HasPrefix(clean, "/") || !fs.ValidPath(clean) {
 			return fmt.Errorf("压缩包包含非法路径 %q", f.Name)
 		}
-		totalUncompressed += f.UncompressedSize64
-		if totalUncompressed > MaxUpdateAssetBytes*2 {
+		if f.UncompressedSize64 > maxTotal || totalUncompressed > maxTotal-f.UncompressedSize64 {
 			return errors.New("压缩包解压体积超出安全上限")
 		}
+		totalUncompressed += f.UncompressedSize64
 	}
 	return nil
 }
 
 func extractZipSafe(zipPath, destDir string) error {
+	if err := validateZipSafe(zipPath); err != nil {
+		return err
+	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return err
@@ -1688,35 +1912,18 @@ func extractZipSafe(zipPath, destDir string) error {
 
 	var totalWritten int64
 	for _, f := range zr.File {
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("压缩包禁止包含符号链接: %q", f.Name)
+		}
 		clean := path.Clean(strings.ReplaceAll(f.Name, "\\", "/"))
 		if clean == "." || strings.HasPrefix(clean, "/") || !fs.ValidPath(clean) {
 			return fmt.Errorf("压缩包包含非法路径 %q", f.Name)
 		}
+		if err := ensureNoSymlinkPathComponent(destDir, clean); err != nil {
+			return err
+		}
 		target := filepath.Join(destDir, filepath.FromSlash(clean))
 		mode := f.Mode()
-		if mode&fs.ModeSymlink != 0 {
-			rc, oErr := f.Open()
-			if oErr != nil {
-				return oErr
-			}
-			linkBytes, rErr := io.ReadAll(io.LimitReader(rc, 4096))
-			_ = rc.Close()
-			if rErr != nil {
-				return rErr
-			}
-			linkTarget := string(linkBytes)
-			resolved := path.Join(path.Dir(clean), strings.ReplaceAll(linkTarget, "\\", "/"))
-			if path.IsAbs(linkTarget) || !fs.ValidPath(resolved) {
-				return fmt.Errorf("压缩包符号链接越界: %q", f.Name)
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			if err := os.Symlink(linkTarget, target); err != nil {
-				return err
-			}
-			continue
-		}
 		if f.FileInfo().IsDir() {
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
@@ -1724,6 +1931,9 @@ func extractZipSafe(zipPath, destDir string) error {
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		if err := ensureNoSymlinkPathComponent(destDir, clean); err != nil {
 			return err
 		}
 		rc, err := f.Open()
@@ -1779,9 +1989,15 @@ func extractTarGzSafe(archivePath, destDir string) error {
 		if err != nil {
 			return err
 		}
-		clean := path.Clean(hdr.Name)
-		if clean == "." || !fs.ValidPath(clean) {
+		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+			return fmt.Errorf("tar 归档禁止包含符号链接或硬链接: %q", hdr.Name)
+		}
+		clean := path.Clean(strings.ReplaceAll(hdr.Name, "\\", "/"))
+		if clean == "." || strings.HasPrefix(clean, "/") || !fs.ValidPath(clean) {
 			return fmt.Errorf("tar 归档包含非法路径 %q", hdr.Name)
+		}
+		if err := ensureNoSymlinkPathComponent(destDir, clean); err != nil {
+			return err
 		}
 		target := filepath.Join(destDir, filepath.FromSlash(clean))
 		perm := fs.FileMode(hdr.Mode).Perm()
@@ -1795,6 +2011,9 @@ func extractTarGzSafe(archivePath, destDir string) error {
 			}
 		case tar.TypeReg:
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			if err := ensureNoSymlinkPathComponent(destDir, clean); err != nil {
 				return err
 			}
 			outFile, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm|0o200)
@@ -1815,17 +2034,6 @@ func extractTarGzSafe(archivePath, destDir string) error {
 				return errors.New("tar 解压体积超出安全上限")
 			}
 			_ = os.Chmod(target, perm)
-		case tar.TypeSymlink:
-			resolved := path.Join(path.Dir(clean), hdr.Linkname)
-			if path.IsAbs(hdr.Linkname) || !fs.ValidPath(resolved) {
-				return fmt.Errorf("tar 符号链接越界: %q", hdr.Name)
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			if err := os.Symlink(hdr.Linkname, target); err != nil {
-				return err
-			}
 		default:
 			return fmt.Errorf("不支持的 tar 条目类型: %q", hdr.Name)
 		}

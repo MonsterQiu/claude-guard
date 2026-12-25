@@ -2,6 +2,7 @@ package core
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -16,6 +17,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -794,6 +796,252 @@ func ensureTargetPort(hostPort, defaultPort string) string {
 	return net.JoinHostPort(h, defaultPort)
 }
 
+var (
+	localInterfaceAddrsMu    sync.Mutex
+	localInterfaceAddrsAt    time.Time
+	localInterfaceAddrsCache []netip.Addr
+)
+
+func isLocalInterfaceIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = unwrapIPAddr(ip)
+	localInterfaceAddrsMu.Lock()
+	if time.Since(localInterfaceAddrsAt) > 15*time.Second || localInterfaceAddrsAt.IsZero() {
+		var addrs []netip.Addr
+		if ifAddrs, err := net.InterfaceAddrs(); err == nil {
+			for _, a := range ifAddrs {
+				switch v := a.(type) {
+				case *net.IPNet:
+					if addr, ok := netip.AddrFromSlice(v.IP); ok {
+						addrs = append(addrs, unwrapIPAddr(addr))
+					}
+				case *net.IPAddr:
+					if addr, ok := netip.AddrFromSlice(v.IP); ok {
+						addrs = append(addrs, unwrapIPAddr(addr))
+					}
+				}
+			}
+		}
+		localInterfaceAddrsCache = addrs
+		localInterfaceAddrsAt = time.Now()
+	}
+	cached := localInterfaceAddrsCache
+	localInterfaceAddrsMu.Unlock()
+
+	for _, local := range cached {
+		if local == ip {
+			return true
+		}
+	}
+	return false
+}
+
+func isStrictDNSLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func isStrictDNSHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return false
+	}
+	// Reject non-canonical loose inet_aton IPv4 forms (e.g. 0xa04f6801, 2689558529, 160.79.26625, 127.1, 0177.0.0.1).
+	if _, loose := parseLooseIPv4(host); loose {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, lbl := range labels {
+		if !isStrictDNSLabel(lbl) {
+			return false
+		}
+	}
+	return true
+}
+
+// isDisallowedRelayTarget rejects malformed hosts/ports, loopback, unspecified (0.0.0.0/::),
+// link-local unicast/multicast & cloud metadata (169.254.0.0/16, fe80::/10), non-canonical
+// loose IPv4 literals, percent/userinfo/whitespace/CTL injection, and self-loop (port == selfPort
+// on any local interface IP). RFC 1918 LAN IPs (10/8, 172.16/12, 192.168/16) remain allowed
+// so LAN/VPN SSH keeps working.
+func isDisallowedRelayTarget(host string, port int, selfPort int) bool {
+	if port <= 0 || port > 65535 {
+		return true
+	}
+	if host == "" || hasUnsafeHostChars(host) || strings.ContainsAny(host, "%@[]/\\?#") {
+		return true
+	}
+	if strings.HasPrefix(host, ".") || strings.Contains(host, "..") {
+		return true
+	}
+	// Reject multiple trailing dots (e.g. "claude.ai..")
+	if strings.HasSuffix(host, "..") {
+		return true
+	}
+	// Strip at most one canonical root trailing dot for validation.
+	h := strings.TrimSuffix(host, ".")
+	if h == "" || strings.HasSuffix(h, ".") {
+		return true
+	}
+	if isLoopbackHost(h) {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		if ip.Zone() != "" {
+			return true
+		}
+		norm := unwrapIPAddr(ip)
+		if norm.IsLoopback() || norm.IsUnspecified() || norm.IsLinkLocalUnicast() || norm.IsLinkLocalMulticast() {
+			return true
+		}
+		if selfPort > 0 && port == selfPort && isLocalInterfaceIP(norm) {
+			return true
+		}
+		return false
+	}
+	// Non-canonical IPv4 literals (127.1, 0xa04f6801, 2689558529, 0177.0.0.1, etc.) are rejected.
+	if _, loose := parseLooseIPv4(h); loose {
+		return true
+	}
+	if !isStrictDNSHostname(h) {
+		return true
+	}
+	return false
+}
+
+func parseRelayHostPort(hostPort, defaultPort string) (host string, port int, canonical string, ok bool) {
+	if hostPort == "" || hasUnsafeHostChars(hostPort) || strings.ContainsAny(hostPort, "%@/\\?#") {
+		return "", 0, "", false
+	}
+	if strings.HasPrefix(hostPort, "[") {
+		end := strings.IndexByte(hostPort, ']')
+		if end <= 1 {
+			return "", 0, "", false
+		}
+		host = hostPort[1:end]
+		rest := hostPort[end+1:]
+		if rest == "" {
+			if defaultPort == "" {
+				return "", 0, "", false
+			}
+			p, err := parsePortStrict(defaultPort)
+			if err != nil {
+				return "", 0, "", false
+			}
+			port = p
+		} else {
+			if !strings.HasPrefix(rest, ":") {
+				return "", 0, "", false
+			}
+			p, err := parsePortStrict(rest[1:])
+			if err != nil {
+				return "", 0, "", false
+			}
+			port = p
+		}
+		return host, port, net.JoinHostPort(host, strconv.Itoa(port)), true
+	}
+	if h, pStr, err := net.SplitHostPort(hostPort); err == nil {
+		p, pErr := parsePortStrict(pStr)
+		if pErr != nil {
+			return "", 0, "", false
+		}
+		return h, p, net.JoinHostPort(h, strconv.Itoa(p)), true
+	}
+	// If it contains a colon without brackets, it is either an unbracketed IPv6 or malformed host:port.
+	if strings.ContainsRune(hostPort, ':') {
+		return "", 0, "", false
+	}
+	if defaultPort == "" {
+		return "", 0, "", false
+	}
+	p, err := parsePortStrict(defaultPort)
+	if err != nil {
+		return "", 0, "", false
+	}
+	return hostPort, p, net.JoinHostPort(hostPort, strconv.Itoa(p)), true
+}
+
+func parsePortStrict(s string) (int, error) {
+	if s == "" || len(s) > 5 {
+		return 0, errors.New("invalid port")
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, errors.New("invalid port")
+		}
+	}
+	p, err := strconv.Atoi(s)
+	if err != nil || p <= 0 || p > 65535 {
+		return 0, errors.New("port out of range")
+	}
+	return p, nil
+}
+
+func isValidConnectHostPort(targetAddr string) bool {
+	if targetAddr == "" || hasUnsafeHostChars(targetAddr) || strings.ContainsAny(targetAddr, "%@/\\?#") {
+		return false
+	}
+	host, portStr, err := net.SplitHostPort(targetAddr)
+	if err != nil || host == "" {
+		return false
+	}
+	if _, err := parsePortStrict(portStr); err != nil {
+		return false
+	}
+	return true
+}
+
+func stripHopByHopAndInternalResponseHeaders(dst http.Header, src http.Header) {
+	hopByHop := map[string]struct{}{
+		"connection":          {},
+		"keep-alive":          {},
+		"proxy-authenticate":  {},
+		"proxy-authorization": {},
+		"proxy-connection":    {},
+		"te":                  {},
+		"trailer":             {},
+		"transfer-encoding":   {},
+		"upgrade":             {},
+	}
+	for _, connVal := range src.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			if name := strings.ToLower(strings.TrimSpace(tok)); name != "" {
+				hopByHop[name] = struct{}{}
+			}
+		}
+	}
+	for k, vv := range src {
+		low := strings.ToLower(k)
+		if _, skip := hopByHop[low]; skip {
+			continue
+		}
+		if strings.HasPrefix(low, "x-furci-") {
+			continue
+		}
+		for _, v := range vv {
+			dst.Add(k, v)
+		}
+	}
+}
+
 // SetTrafficMeter replaces the TrafficMeter used by this relay.
 func (r *RelayServer) SetTrafficMeter(m *TrafficMeter) {
 	if m == nil {
@@ -968,7 +1216,24 @@ func (r *RelayServer) handleConnect(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	target := ensureTargetPort(req.Host, "443")
+	// RFC 9110 §9.3.6: CONNECT MUST use authority-form request-target (host:port) with empty path.
+	if req.URL == nil || req.URL.Host == "" || req.URL.Path != "" || req.URL.Scheme != "" || req.URL.User != nil {
+		http.Error(w, "Furci: invalid CONNECT authority target", http.StatusBadRequest)
+		return
+	}
+	if req.Host != "" && !strings.EqualFold(req.Host, req.URL.Host) {
+		http.Error(w, "Furci: mismatched CONNECT Host header", http.StatusBadRequest)
+		return
+	}
+	targetHost, targetPort, target, ok := parseRelayHostPort(req.URL.Host, "")
+	if !ok {
+		http.Error(w, "Furci: invalid CONNECT host:port", http.StatusBadRequest)
+		return
+	}
+	if isDisallowedRelayTarget(targetHost, targetPort, r.Port()) {
+		http.Error(w, "Furci: disallowed relay target", http.StatusForbidden)
+		return
+	}
 
 	offload := r.shouldOffloadNonClaude(target)
 	if !offload && !r.checkHostAllowed(target) {
@@ -1084,14 +1349,30 @@ func isWebSocketUpgrade(req *http.Request) bool {
 	return false
 }
 
+func (r *RelayServer) handleLocalStatusOrOpenLink(w http.ResponseWriter, req *http.Request) {
+	if req.URL.Path == openLinkPath {
+		r.handleOpenLink(w, req)
+		return
+	}
+	if req.Header.Get("Origin") != "" {
+		http.Error(w, "Furci: not allowed", http.StatusForbidden)
+		return
+	}
+	host := req.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if host == "" || !isLoopbackHost(host) {
+		http.Error(w, "Furci: not allowed", http.StatusForbidden)
+		return
+	}
+	http.Error(w, "Furci Local Relay Ready", http.StatusOK)
+}
+
 func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("X-Furci-Relay", "1")
 	if req.URL.Host == "" {
-		if req.URL.Path == openLinkPath {
-			r.handleOpenLink(w, req)
-			return
-		}
-		http.Error(w, "Furci Local Relay Ready", http.StatusOK)
+		r.handleLocalStatusOrOpenLink(w, req)
 		return
 	}
 	if blocked, reason := r.IsSoftBlocked(); blocked {
@@ -1105,6 +1386,20 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 
 	if isWebSocketUpgrade(req) {
 		r.handlePlainWebSocketUpgrade(w, req)
+		return
+	}
+
+	defaultPort := "80"
+	if strings.EqualFold(req.URL.Scheme, "https") {
+		defaultPort = "443"
+	}
+	targetHost, targetPort, _, ok := parseRelayHostPort(req.URL.Host, defaultPort)
+	if !ok {
+		http.Error(w, "Furci: invalid target host", http.StatusBadRequest)
+		return
+	}
+	if isDisallowedRelayTarget(targetHost, targetPort, r.Port()) {
+		http.Error(w, "Furci: disallowed relay target", http.StatusForbidden)
 		return
 	}
 
@@ -1216,11 +1511,7 @@ func (r *RelayServer) handlePlainHTTP(w http.ResponseWriter, req *http.Request) 
 	}
 	defer resp.Body.Close()
 
-	for k, vv := range resp.Header {
-		for _, v := range vv {
-			w.Header().Add(k, v)
-		}
-	}
+	stripHopByHopAndInternalResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	copyWithFlush(w, resp.Body)
 }
@@ -1236,11 +1527,19 @@ func (r *RelayServer) handlePlainWebSocketUpgrade(w http.ResponseWriter, req *ht
 		return
 	}
 
-	defaultPort := "80"
 	if strings.EqualFold(req.URL.Scheme, "https") || strings.EqualFold(req.URL.Scheme, "wss") {
-		defaultPort = "443"
+		http.Error(w, "Furci: proxy-form https/wss WebSocket upgrade requires CONNECT", http.StatusBadRequest)
+		return
 	}
-	targetAddr := ensureTargetPort(req.URL.Host, defaultPort)
+	targetHost, targetPort, targetAddr, ok := parseRelayHostPort(req.URL.Host, "80")
+	if !ok {
+		http.Error(w, "Furci: invalid WebSocket target host", http.StatusBadRequest)
+		return
+	}
+	if isDisallowedRelayTarget(targetHost, targetPort, r.Port()) {
+		http.Error(w, "Furci: disallowed relay target", http.StatusForbidden)
+		return
+	}
 
 	offload := r.shouldOffloadNonClaude(targetAddr)
 	if !offload && !r.checkHostAllowed(targetAddr) {
@@ -2869,14 +3168,16 @@ func (r *RelayServer) dialAutoNegotiateWithCarrier(
 			}
 		} else {
 			cancelTLS()
-			// If SNI/SPKIPin was explicitly pinned, return the TLS error directly.
-			if tlsPinned {
+			// Never silently downgrade to plaintext when TLS is pinned OR when credentials
+			// are present on TLS ports (443/8443), preventing active MITM TLS-reset downgrade.
+			if tlsPinned || (hasCreds && (u.Port == 443 || u.Port == 8443)) {
 				return nil, tlsErr
 			}
 		}
-		// Belt-and-suspenders anti-downgrade guard: never fall through to plaintext when TLS is pinned.
-		if tlsPinned {
-			return nil, errors.New("连接加密专属 IP 失败：已配置 SNI/SPKI 锁定，禁止降级明文协议")
+		// Belt-and-suspenders anti-downgrade guard: never fall through to plaintext when TLS is
+		// pinned or when credentials are set on TLS ports (443/8443).
+		if tlsPinned || (hasCreds && (u.Port == 443 || u.Port == 8443)) {
+			return nil, errors.New("连接加密专属 IP 失败：禁止在加密端口上降级为明文凭据传输")
 		}
 	}
 
@@ -3380,10 +3681,16 @@ func DialViaLoopbackProxy(ctx context.Context, proxyPort int, proto ProxyProtoco
 	if strings.TrimSpace(targetHost) == "" {
 		return nil, errors.New("目标主机不能为空")
 	}
+	if hasUnsafeHostChars(targetHost) || strings.ContainsAny(targetHost, "%@/\\?#") {
+		return nil, errors.New("目标主机包含非法字符")
+	}
 	if targetPort <= 0 || targetPort > 65535 {
 		return nil, fmt.Errorf("目标端口无效: %d", targetPort)
 	}
 	host := normalizeProxyHost(targetHost)
+	if hasUnsafeHostChars(host) || strings.ContainsAny(host, "%@/\\?#") {
+		return nil, errors.New("目标主机包含非法字符")
+	}
 	targetAddr := net.JoinHostPort(host, strconv.Itoa(targetPort))
 	if isLoopbackHost(host) {
 		d := net.Dialer{Timeout: 5 * time.Second}
@@ -3405,11 +3712,55 @@ func DialViaLoopbackProxy(ctx context.Context, proxyPort int, proto ProxyProtoco
 	return dialViaLocalProxyProfile(ctx, prof, targetAddr)
 }
 
-func handshakeHTTPConnect(ctx context.Context, conn net.Conn, user, pass, targetAddr string) (net.Conn, error) {
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
-		defer func() { _ = conn.SetDeadline(time.Time{}) }()
+const (
+	maxHTTPConnectResponseHeaderBytes = 64 * 1024
+	defaultHTTPConnectHandshakeWait   = 15 * time.Second
+)
+
+// readBoundedHTTPConnectResponse reads an HTTP CONNECT response header block from br capped at
+// maxHTTPConnectResponseHeaderBytes without consuming or corrupting any pipelined tunnel bytes
+// that follow the header terminator.
+func readBoundedHTTPConnectResponse(br *bufio.Reader) (*http.Response, error) {
+	var hdrBuf bytes.Buffer
+	for {
+		line, err := br.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if hdrBuf.Len()+len(line) > maxHTTPConnectResponseHeaderBytes {
+				return nil, errors.New("代理 CONNECT 响应头超出 64 KiB 安全上限")
+			}
+			hdrBuf.Write(line)
+			continue
+		}
+		if len(line) > 0 {
+			if hdrBuf.Len()+len(line) > maxHTTPConnectResponseHeaderBytes {
+				return nil, errors.New("代理 CONNECT 响应头超出 64 KiB 安全上限")
+			}
+			hdrBuf.Write(line)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if bytes.Equal(line, []byte("\r\n")) || bytes.Equal(line, []byte("\n")) {
+			break
+		}
 	}
+	return http.ReadResponse(bufio.NewReader(bytes.NewReader(hdrBuf.Bytes())), &http.Request{Method: http.MethodConnect})
+}
+
+func handshakeHTTPConnect(ctx context.Context, conn net.Conn, user, pass, targetAddr string) (net.Conn, error) {
+	if !isValidConnectHostPort(targetAddr) {
+		return nil, errors.New("CONNECT 目标地址包含非法字符或格式无效")
+	}
+	if hasUnsafeHostChars(user) || hasUnsafeHostChars(pass) {
+		return nil, errors.New("代理凭据包含非法控制或空白字符")
+	}
+
+	dl, ok := ctx.Deadline()
+	if !ok {
+		dl = time.Now().Add(defaultHTTPConnectHandshakeWait)
+	}
+	_ = conn.SetDeadline(dl)
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopCancel()
 
@@ -3426,8 +3777,7 @@ func handshakeHTTPConnect(ctx context.Context, conn net.Conn, user, pass, target
 	}
 
 	br := bufio.NewReader(conn)
-	req := &http.Request{Method: http.MethodConnect}
-	resp, err := http.ReadResponse(br, req)
+	resp, err := readBoundedHTTPConnectResponse(br)
 	if err != nil {
 		return nil, err
 	}
@@ -3439,6 +3789,7 @@ func handshakeHTTPConnect(ctx context.Context, conn net.Conn, user, pass, target
 	if resp.StatusCode != http.StatusOK {
 		return nil, httpProxyStatusError{code: resp.StatusCode}
 	}
+	_ = conn.SetDeadline(time.Time{})
 	if br.Buffered() > 0 {
 		return &bufferedConn{Conn: conn, r: br}, nil
 	}

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 var claudeEcosystemDomains = []string{
@@ -49,13 +50,25 @@ var claudeEcosystemDomains = []string{
 	"withpersona.com",
 	"intercom.io",
 	"intercomcdn.com",
+	"intercomassets.com",
 	"sentry.io",
 	"datadoghq.com",
+	"datadoghq.eu",
+	"browser-intake-datadoghq.com",
 	"featuregates.org",
 	"prodregistryv2.org",
+	"statsigapi.net",
+	"statsig.com",
+	"featureassets.org",
+	"assetsconfigcdn.org",
 	"growthbook.io",
 	"segment.io",
+	"segment.com",
 	"siftscience.com",
+	"sift.com",
+	"apis.google.com",
+	"cloudflareinsights.com",
+	"storage.googleapis.com",
 	// Diagnostic & exit-probe endpoints
 	"ipinfo.io",
 	"ipwho.is",
@@ -77,12 +90,18 @@ var claudeEcosystemDomains = []string{
 	"myip.com",
 }
 
-// anthropicIPPrefixes lists Anthropic's official IP CIDRs so IP-literal requests
-// to Anthropic always remain locked to the Dedicated IP.
-var anthropicIPPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("160.79.104.0/21"),
-	netip.MustParsePrefix("2607:6bc0::/32"),
-}
+// anthropicIPv4Prefixes and anthropicIPv6Prefixes list Anthropic's official IP CIDRs
+// so IP-literal requests to Anthropic always remain locked to the Dedicated IP.
+var (
+	anthropicIPv4Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("160.79.104.0/21"),
+	}
+	anthropicIPv6Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("2607:6bc0::/32"),
+	}
+	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+	ipv4TranslatedPrefix = netip.MustParsePrefix("::ffff:0:0:0/96")
+)
 
 // claudeSites are the sites, with their subdomains, on which people sign in to Claude and use it.
 var claudeSites = []string{"claude.ai", "claude.com", "claude.app", "clau.de", "anthropic.com"}
@@ -103,23 +122,244 @@ func isClaudeCoreHost(host string) bool {
 	return claudeCoreHosts[bareHost(host)]
 }
 
-// bareHost returns the lowercase host name or IP in host, which may be a URL or carry a port.
-func bareHost(host string) string {
-	h := strings.TrimSpace(host)
-	if strings.Contains(h, "://") {
-		if u, err := url.Parse(h); err == nil && u.Host != "" {
-			h = u.Host
+func hasUnsafeHostChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f {
+			return true
 		}
 	}
-	if sh, _, err := net.SplitHostPort(h); err == nil {
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// bareHost returns the lowercase host name or IP in host, which may be a URL or carry a port.
+// Rejects strings containing whitespace, control chars (< 0x20 or 0x7f), '@' (userinfo),
+// empty DNS labels ('..' or leading '.'), or '%' (except bracketed IPv6 [addr%zone] where
+// the base before '%' parses as a valid IPv6 address).
+func bareHost(host string) string {
+	if host == "" || hasUnsafeHostChars(host) {
+		return ""
+	}
+	h := host
+	if strings.Contains(h, "://") {
+		u, err := url.Parse(h)
+		if err != nil || u.Host == "" || u.User != nil {
+			return ""
+		}
+		h = u.Host
+	}
+	if h == "" || hasUnsafeHostChars(h) || strings.ContainsRune(h, '@') {
+		return ""
+	}
+
+	wasBracketed := false
+	if strings.HasPrefix(h, "[") {
+		end := strings.IndexByte(h, ']')
+		if end <= 1 {
+			return ""
+		}
+		rest := h[end+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") || len(rest) == 1 || strings.Contains(rest[1:], ":") {
+				return ""
+			}
+		}
+		h = h[1:end]
+		wasBracketed = true
+	} else if sh, _, err := net.SplitHostPort(h); err == nil {
 		h = sh
-	} else if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
-		h = h[1 : len(h)-1]
 	} else if idx := strings.LastIndexByte(h, ':'); idx > 0 && !strings.Contains(h[:idx], ":") {
 		// Fallback for host:port where port might be non-numeric or trailing colon
 		h = h[:idx]
 	}
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+
+	if h == "" || strings.ContainsAny(h, "[]@") {
+		return ""
+	}
+	if strings.ContainsRune(h, '%') {
+		if !wasBracketed {
+			return ""
+		}
+		base, zone, ok := strings.Cut(h, "%")
+		if !ok || base == "" || zone == "" || strings.ContainsAny(zone, "/\\?#@[]") {
+			return ""
+		}
+		ip, err := netip.ParseAddr(base)
+		if err != nil || !ip.Is6() {
+			return ""
+		}
+		return strings.ToLower(base)
+	}
+
+	h = strings.ToLower(h)
+	h = strings.TrimRight(h, ".")
+	if h == "" || strings.HasPrefix(h, ".") || strings.Contains(h, "..") {
+		return ""
+	}
+	return h
+}
+
+// parseLooseIPv4 parses standard inet_aton 1-, 2-, 3-, and 4-part IPv4 literals supporting
+// decimal, octal (leading 0), and hexadecimal (0x/0X) components (e.g. 0xa04f6801, 2689558529,
+// 160.79.26625, 127.1, 0177.0.0.1). Rejects signs, underscores, empty labels, and out-of-range parts.
+func parseLooseIPv4(host string) (netip.Addr, bool) {
+	if host == "" {
+		return netip.Addr{}, false
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return netip.Addr{}, false
+	}
+	var vals [4]uint64
+	for i, part := range parts {
+		v, ok := parseInetAtonPart(part)
+		if !ok {
+			return netip.Addr{}, false
+		}
+		vals[i] = v
+	}
+	var addr uint32
+	switch len(parts) {
+	case 1:
+		if vals[0] > 0xffffffff {
+			return netip.Addr{}, false
+		}
+		addr = uint32(vals[0])
+	case 2:
+		if vals[0] > 0xff || vals[1] > 0xffffff {
+			return netip.Addr{}, false
+		}
+		addr = uint32((vals[0] << 24) | vals[1])
+	case 3:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+			return netip.Addr{}, false
+		}
+		addr = uint32((vals[0] << 24) | (vals[1] << 16) | vals[2])
+	case 4:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
+			return netip.Addr{}, false
+		}
+		addr = uint32((vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3])
+	}
+	return netip.AddrFrom4([4]byte{
+		byte(addr >> 24),
+		byte(addr >> 16),
+		byte(addr >> 8),
+		byte(addr),
+	}), true
+}
+
+func parseInetAtonPart(s string) (uint64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	var base uint64 = 10
+	digits := s
+	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		base = 16
+		digits = s[2:]
+		if digits == "" {
+			return 0, false
+		}
+	} else if len(s) > 1 && s[0] == '0' {
+		base = 8
+		digits = s[1:]
+	}
+	var val uint64
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		var d uint64
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint64(c - '0')
+		case base == 16 && c >= 'a' && c <= 'f':
+			d = uint64(c-'a') + 10
+		case base == 16 && c >= 'A' && c <= 'F':
+			d = uint64(c-'A') + 10
+		default:
+			return 0, false
+		}
+		if d >= base {
+			return 0, false
+		}
+		if val > (0xffffffff-d)/base {
+			return 0, false
+		}
+		val = val*base + d
+	}
+	return val, true
+}
+
+func unwrapIPAddr(ip netip.Addr) netip.Addr {
+	ip = ip.WithZone("")
+	ip = ip.Unmap()
+	if ip.Is6() && (nat64WellKnownPrefix.Contains(ip) || ipv4TranslatedPrefix.Contains(ip)) {
+		b := ip.As16()
+		ip = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+	}
+	return ip
+}
+
+func parseAndNormalizeIP(h string) (netip.Addr, bool) {
+	if h == "" {
+		return netip.Addr{}, false
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return unwrapIPAddr(ip), true
+	}
+	if ip, ok := parseLooseIPv4(h); ok {
+		return ip, true
+	}
+	return netip.Addr{}, false
+}
+
+func isAnthropicIPAddr(ip netip.Addr) bool {
+	ip = unwrapIPAddr(ip)
+	if ip.Is4() {
+		for _, pfx := range anthropicIPv4Prefixes {
+			if pfx.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, pfx := range anthropicIPv6Prefixes {
+		if pfx.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAnthropicIP reports whether host (with or without :port, IPv6 zone, IPv4-mapped/NAT64,
+// or non-canonical inet_aton IPv4 form) resolves to an official Anthropic IP CIDR.
+func IsAnthropicIP(host string) bool {
+	h := bareHost(host)
+	if h == "" {
+		return false
+	}
+	ip, ok := parseAndNormalizeIP(h)
+	if !ok {
+		return false
+	}
+	return isAnthropicIPAddr(ip)
+}
+
+func isDatadogIntakeHost(h string) bool {
+	const suffix = "-datadoghq.com"
+	if len(h) <= len(suffix) || !strings.HasSuffix(h, suffix) {
+		return false
+	}
+	prefix := h[:len(h)-len(suffix)]
+	if prefix == "" || strings.HasPrefix(prefix, "-") || strings.HasSuffix(prefix, ".") || strings.HasPrefix(prefix, ".") {
+		return false
+	}
+	return true
 }
 
 // IsClaudeEcosystemHost reports whether host (with or without :port) belongs to Claude's
@@ -129,20 +369,17 @@ func IsClaudeEcosystemHost(host string) bool {
 	if h == "" {
 		return false
 	}
-	if ip, err := netip.ParseAddr(h); err == nil {
-		ip = ip.Unmap()
+	if ip, ok := parseAndNormalizeIP(h); ok {
 		if ip == netip.AddrFrom4([4]byte{1, 1, 1, 1}) {
 			return true
 		}
-		for _, pfx := range anthropicIPPrefixes {
-			if pfx.Contains(ip) {
-				return true
-			}
-		}
-		return false
+		return isAnthropicIPAddr(ip)
 	}
 	if net.ParseIP(h) != nil {
 		return false
+	}
+	if isDatadogIntakeHost(h) {
+		return true
 	}
 	for _, domain := range claudeEcosystemDomains {
 		if h == domain || strings.HasSuffix(h, "."+domain) {

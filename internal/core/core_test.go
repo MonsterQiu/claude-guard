@@ -129,7 +129,9 @@ func TestRelayServerHTTPAuthAndSOCKS5AutoNegotiate(t *testing.T) {
 	defer socksLn.Close()
 	socksUser := randomFixtureVal(t)
 	socksVal := randomFixtureVal(t)
-	go serveMockSOCKS5(socksLn, socksUser, socksVal)
+	go serveMockSOCKS5Rewrite(socksLn, socksUser, socksVal, map[string]string{
+		"claude.ai:443": targetHostPort,
+	})
 
 	socksPort := socksLn.Addr().(*net.TCPAddr).Port
 	mockUpstream := UpstreamConfig{
@@ -149,10 +151,12 @@ func TestRelayServerHTTPAuthAndSOCKS5AutoNegotiate(t *testing.T) {
 
 	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", relayPort))
 	baseTr := targetSrv.Client().Transport.(*http.Transport).Clone()
+	baseTr.TLSClientConfig = baseTr.TLSClientConfig.Clone()
+	baseTr.TLSClientConfig.InsecureSkipVerify = true
 	baseTr.Proxy = http.ProxyURL(proxyURL)
 	client := &http.Client{Transport: baseTr, Timeout: 5 * time.Second}
 
-	resp, err := client.Get(targetSrv.URL)
+	resp, err := client.Get("https://claude.ai/")
 	if err != nil {
 		t.Fatalf("GET via relay->SOCKS5 failed: %v", err)
 	}
@@ -302,6 +306,10 @@ func TestParseCdnCgiTrace(t *testing.T) {
 // Test helpers for mock SOCKS5 and HTTP CONNECT proxies
 
 func serveMockSOCKS5(ln net.Listener, wantUser, wantPass string) {
+	serveMockSOCKS5Rewrite(ln, wantUser, wantPass, nil)
+}
+
+func serveMockSOCKS5Rewrite(ln net.Listener, wantUser, wantPass string, rewrite map[string]string) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -356,7 +364,11 @@ func serveMockSOCKS5(ln net.Listener, wantUser, wantPass string) {
 			_, _ = io.ReadFull(conn, pb[:])
 			port := binary.BigEndian.Uint16(pb[:])
 
-			dst, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+			dialTarget := net.JoinHostPort(host, strconv.Itoa(int(port)))
+			if mapped, ok := rewrite[dialTarget]; ok {
+				dialTarget = mapped
+			}
+			dst, err := net.Dial("tcp", dialTarget)
 			if err != nil {
 				_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 				return
@@ -370,6 +382,10 @@ func serveMockSOCKS5(ln net.Listener, wantUser, wantPass string) {
 }
 
 func serveMockHTTPConnectProxy(ln net.Listener, wantUser, wantPass string) {
+	serveMockHTTPConnectProxyRewrite(ln, wantUser, wantPass, nil)
+}
+
+func serveMockHTTPConnectProxyRewrite(ln net.Listener, wantUser, wantPass string, rewrite map[string]string) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -389,7 +405,11 @@ func serveMockHTTPConnectProxy(ln net.Listener, wantUser, wantPass string) {
 					return
 				}
 			}
-			dst, err := net.Dial("tcp", req.Host)
+			dialTarget := req.Host
+			if mapped, ok := rewrite[dialTarget]; ok {
+				dialTarget = mapped
+			}
+			dst, err := net.Dial("tcp", dialTarget)
 			if err != nil {
 				_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 				return
@@ -491,7 +511,11 @@ func TestFakeIPTunSOCKS5FirstNegotiation(t *testing.T) {
 				var portB [2]byte
 				_, _ = io.ReadFull(conn, portB[:])
 				port := binary.BigEndian.Uint16(portB[:])
-				dst, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+				dialAddr := net.JoinHostPort(host, strconv.Itoa(int(port)))
+				if dialAddr == "claude.ai:80" {
+					dialAddr = strings.TrimPrefix(targetSrv.URL, "http://")
+				}
+				dst, err := net.Dial("tcp", dialAddr)
 				if err != nil {
 					_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 					return
@@ -531,7 +555,7 @@ func TestFakeIPTunSOCKS5FirstNegotiation(t *testing.T) {
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
 		Timeout:   5 * time.Second,
 	}
-	resp, err := client.Get(targetSrv.URL)
+	resp, err := client.Get("http://claude.ai/")
 	if err != nil {
 		t.Fatalf("GET via Fake-IP TUN SOCKS5-first relay failed: %v", err)
 	}

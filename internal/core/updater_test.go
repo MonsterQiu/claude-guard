@@ -610,11 +610,11 @@ func TestStageOrApplyUpdate_BundleAndWindowsExeSwap(t *testing.T) {
 	e2eDist := t.TempDir()
 	e2eZipPath := filepath.Join(e2eDist, "Furci-macOS-Universal.zip")
 	createTestZip(t, e2eZipPath, map[string][]byte{
-		"Furci.app/Contents/MacOS/Furci": []byte("mac-bin-v1.5.0-e2e"),
+		"Furci.app/Contents/MacOS/Furci": []byte("mac-bin-v9.5.0-e2e"),
 	})
 	e2eWinZipPath := filepath.Join(e2eDist, "Furci-Windows-x64.zip")
 	createTestZip(t, e2eWinZipPath, map[string][]byte{
-		"Furci-windows-amd64.exe": []byte("win-exe-v1.5.0-e2e"),
+		"Furci-windows-amd64.exe": []byte("win-exe-v9.5.0-e2e"),
 	})
 
 	var e2eManifest atomic.Pointer[UpdateManifest]
@@ -632,17 +632,17 @@ func TestStageOrApplyUpdate_BundleAndWindowsExeSwap(t *testing.T) {
 	}))
 	defer e2eSrv.Close()
 
-	builtE2E, err := BuildSignedManifest("1.5.0", e2eDist, e2eSrv.URL, "v1.5.0 E2E", privKey)
+	builtE2E, err := BuildSignedManifest("9.5.0", e2eDist, e2eSrv.URL, "v9.5.0 E2E", privKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e2eManifest.Store(&builtE2E)
 
 	targetExe := oldMacBin
-	wantUpdatedBytes := "mac-bin-v1.5.0-e2e"
+	wantUpdatedBytes := "mac-bin-v9.5.0-e2e"
 	if runtime.GOOS == "windows" {
 		targetExe = oldWinExe
-		wantUpdatedBytes = "win-exe-v1.5.0-e2e"
+		wantUpdatedBytes = "win-exe-v9.5.0-e2e"
 	}
 
 	stageRes, err := DownloadAndStageUpdate(context.Background(), e2eSrv.URL+"/latest.json", "1.4.0", pubKey, UpdateRoute{}, targetExe)

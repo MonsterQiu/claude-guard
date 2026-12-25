@@ -10,20 +10,25 @@ import (
 )
 
 var (
-	reDiagCGToken       = regexp.MustCompile(`(?i)\bcg1://[^\s,;'"` + "`" + `)\]]+`)
-	reDiagSealed        = regexp.MustCompile(`(?i)\benc1:[^\s,;'"` + "`" + `)\]]+`)
-	reDiagSchemeAuth    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)\S*@([^\s"'<>，。；、）」]*)`)
-	reDiagBareAuth      = regexp.MustCompile(`()[^\s/@:]+:(?:/?[^\s/]\S*|/)@([^\s"'<>，。；、）」]*)`) // not a scheme, whose colon has // after it; also catches user:/@host
-	reDiagAuthHeader    = regexp.MustCompile(`(?i)(["']?(?:proxy-authorization|authorization)["']?\s*:\s*["']?)(basic|bearer)\s+[^\s,;'"` + "`" + `)\]}]+(["']?)`)
-	reDiagKVSecretQuote = regexp.MustCompile(`(?i)(["']?\b(?:password|passwd|pwd|pass|secret|token|api[_-]?key|proxy-authorization|authorization)\b["']?\s*[=:]\s*)(["'])([^"']*)(["'])`)
-	reDiagKVSecret      = regexp.MustCompile(`(?i)\b(password|passwd|pwd|pass|secret|token|api[_-]?key)\s*([=:])\s*([^\s,;'"` + "`" + `)\]}]+)`)
-	reDiagIPv4          = regexp.MustCompile(`\d{1,3}(?:\.\d{1,3}){3}`) // also within a node's name, as in "US_203.0.113.9"
-	reDiagIPv6Cand      = regexp.MustCompile(`[0-9a-fA-F:]{2,}`)
-	reDiagLink          = regexp.MustCompile(`(?i)(https?://)[^\s"'<>，。；、）」]+`)
-	// reDiagRevColonAuth matches reversed user:pass:ip:port (including inside JSON strings/quoted text).
-	reDiagRevColonAuth = regexp.MustCompile(`(^|[\s"'=:,({\[「（])[^\s"'=:,({\[「（]+:[^\s"']+:(?:\[[0-9a-fA-F:.]+\]|\d{1,3}(?:\.\d{1,3}){3})(:\d{2,5})\b`)
-	// reDiagColonAuth matches the end of a host:port:user:pass that runs into the text around it.
-	reDiagColonAuth = regexp.MustCompile(`(:\d{2,5}):[^\s:]+:\S+`)
+	reDiagCGToken           = regexp.MustCompile(`(?i)cg1://[^\s,;'"` + "`" + `)\]}]+`)
+	reDiagSealed            = regexp.MustCompile(`(?i)enc1:[^\s,;'"` + "`" + `)\]}]+`)
+	reDiagSchemeAuth        = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)\S*@([^\s"'<>，。；、）」]*)`)
+	reDiagBareAuth          = regexp.MustCompile(`()[^\s/@:]+:(?:/?[^\s/]\S*|/)@([^\s"'<>，。；、）」]*)`) // not a scheme, whose colon has // after it; also catches user:/@host
+	reDiagAuthDigestHeader  = regexp.MustCompile(`(?i)(["']?(?:proxy-authorization|authorization)["']?\s*:\s*["']?)(digest)\s+(?:[a-z0-9_-]+=(?:"(?:\\.|[^"\\])*"|[^,\s;'"` + "`" + `)\]}]+)(?:\s*,\s*)?)+(["']?)`)
+	reDiagAuthHeader        = regexp.MustCompile(`(?i)(["']?(?:proxy-authorization|authorization)["']?\s*:\s*["']?)(basic|bearer|token)\s+[^\s,;'"` + "`" + `)\]}]+(["']?)`)
+	reDiagKVSecretDQuote    = regexp.MustCompile(`(?i)(["']?\b(?:password|passwd|pwd|pass|secret|token|api[_-]?key|proxy-authorization|authorization)\b["']?\s*[=:]\s*)"((?:\\.|[^"\\])*)"`)
+	reDiagKVSecretSQuote    = regexp.MustCompile(`(?i)(["']?\b(?:password|passwd|pwd|pass|secret|token|api[_-]?key|proxy-authorization|authorization)\b["']?\s*[=:]\s*)'((?:\\.|[^'\\])*)'`)
+	reDiagKVSecretTruncated = regexp.MustCompile(`(?i)(["']?\b(?:password|passwd|pwd|pass|secret|token|api[_-]?key|proxy-authorization|authorization)\b["']?\s*[=:]\s*)(["'])(?:\\.|[^\r\n])*$`)
+	reDiagKVSecret          = regexp.MustCompile(`(?i)\b(password|passwd|pwd|pass|secret|token|api[_-]?key)\s*([=:])\s*([^\s,;'"` + "`" + `)\]}]+)`)
+	reDiagQuerySecret       = regexp.MustCompile(`(?i)([?&](?:token|key|secret|password|passwd|pwd|auth|sig|api[_-]?key)=)([^&\s,;'"` + "`" + `)\]}]+)`)
+	reDiagIPv4              = regexp.MustCompile(`\d{1,3}(?:\.\d{1,3}){3}`) // also within a node's name, as in "US_203.0.113.9"
+	reDiagIPv6Cand          = regexp.MustCompile(`[0-9a-fA-F:]{2,}`)
+	reDiagLink              = regexp.MustCompile(`(?i)((?:https?|wss?)://)[^\s"'<>，。；、）」]+`)
+	reDiagSocksPathLink     = regexp.MustCompile(`(?i)((?:socks5h?|socks5s|socks)://)([^@\s"'<>，。；、）」]+/[^\s"'<>，。；、）」]+)`)
+	// reDiagRevColonAuth matches reversed user:pass:host:port (IPv4, IPv6, or domain, including inside JSON strings/quoted text).
+	reDiagRevColonAuth = regexp.MustCompile(`(^|[\s"'=:,({\[「（])[^\s"'=:,({\[「（]+:[^\s"']+:(?:\[[0-9a-fA-F:.]+\]|\d{1,3}(?:\.\d{1,3}){3}|(?:[a-zA-Z0-9_-]+\.)+[a-zA-Z][a-zA-Z0-9-]+)(:\d{2,5})\b`)
+	// reDiagColonAuth matches the end of a host:port:user:pass (including empty-user host:port::pass) that runs into surrounding text.
+	reDiagColonAuth = regexp.MustCompile(`(:\d{2,5}):[^\s:]*:[^\s"'<>，。；、）」}\]]+`)
 	reDiagHost      = regexp.MustCompile(`^(?:\[[0-9a-fA-F:.]+\]|\d{1,3}(?:\.\d{1,3}){3}|(?:[a-zA-Z0-9_-]+\.)+[a-zA-Z][a-zA-Z0-9-]+|localhost)(?::\d{1,5})?(?:[/),;:\]}].*)?$`)
 	reDiagDomain    = regexp.MustCompile(`(?i)(?:[a-z0-9_-]+\.)+[a-z][a-z0-9_-]+`)
 	// reDiagNotDomain matches what only looks like a domain name: files, "Client.Timeout" in Go's
@@ -236,13 +241,18 @@ func SanitizeDiagText(s string) string {
 	}
 
 	// 1. Scrub activation tokens, sealed blobs, HTTP auth headers, and links first.
-	// Also scrub quoted KV/JSON secrets before generic colon/link regexes so passwords
-	// containing colons or '@' inside JSON values cannot escape quotes.
+	// Also scrub quoted KV/JSON secrets (paired-quote with escape awareness + truncated quotes)
+	// before generic colon/link regexes so passwords containing colons, quotes, or '@' cannot escape.
 	s = reDiagCGToken.ReplaceAllString(s, "cg1://[REDACTED]")
 	s = reDiagSealed.ReplaceAllString(s, "enc1:[REDACTED]")
+	s = reDiagAuthDigestHeader.ReplaceAllString(s, "${1}${2} [REDACTED]${3}")
 	s = reDiagAuthHeader.ReplaceAllString(s, "${1}${2} [REDACTED]${3}")
-	s = reDiagKVSecretQuote.ReplaceAllString(s, "${1}${2}[REDACTED]${4}")
+	s = reDiagKVSecretDQuote.ReplaceAllString(s, `${1}"[REDACTED]"`)
+	s = reDiagKVSecretSQuote.ReplaceAllString(s, `${1}'[REDACTED]'`)
+	s = reDiagKVSecretTruncated.ReplaceAllString(s, "${1}${2}[REDACTED]")
 	s = reDiagLink.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reDiagSocksPathLink.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reDiagQuerySecret.ReplaceAllString(s, "${1}[REDACTED]")
 
 	// 2. Scrub any proxy delivery token (host:port:user:pass, [ipv6]:port:user:pass, or scheme/bare auth@host:port)
 	// before generic @ regexes so passwords containing '@' are wiped in full.

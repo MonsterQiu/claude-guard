@@ -567,7 +567,7 @@ func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
 	deadPort := closedPort(t)
 
 	// 1: HK Restricted Residential (SOCKS5) -> must be excluded (score 0)
-	hkPort, probeSrv := startMockPoolNode(t, mockPoolNodeSpec{
+	hkPort, _ := startMockPoolNode(t, mockPoolNodeSpec{
 		proto:        UpstreamProtoSOCKS5,
 		authUser:     "u_hk",
 		authPass:     passHK,
@@ -651,8 +651,8 @@ func TestEvaluateUpstreamPoolRankingStickyAndSameCountryBackup(t *testing.T) {
 	}, &inFlight, &maxConcurrent)
 
 	// All mock upstream nodes forward whatever HTTP request they receive to their own backend,
-	// so any valid HTTP URL (like probeSrv.URL) works identically across all mock upstream ports.
-	purityCalls := installOfflinePoolProbeHooks(t, probeSrv.URL)
+	// so any valid non-loopback HTTP URL works identically across all mock upstream ports.
+	purityCalls := installOfflinePoolProbeHooks(t, "http://probe.pool.example")
 
 	sealedUS1, err := SealBundledUpstream(UpstreamConfig{
 		Protocol: UpstreamProtoSOCKS5,
