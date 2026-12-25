@@ -80,7 +80,22 @@ jobs:
           echo "asset_base=$asset_base" >> "$GITHUB_OUTPUT"
       - name: Run unit tests
         run: go test -v ./...
-      # After the tests, so that only the packaging runs while the key can be used.
+      # Build all Go binaries, icons, go-winres resources, and Windows signing BEFORE unlocking the
+      # macOS signing keychain so no third-party go run / go install / Java runs while the key is live.
+      - name: Build binaries, icons, and Windows package
+        env:
+          WINDOWS_SIGN_STORETYPE: ${{ vars.WINDOWS_SIGN_STORETYPE }}
+          WINDOWS_SIGN_STOREPASS: ${{ secrets.WINDOWS_SIGN_STOREPASS }}
+          WINDOWS_SIGN_ALIAS: ${{ secrets.WINDOWS_SIGN_ALIAS }}
+          WINDOWS_SIGN_KEYPASS: ${{ secrets.WINDOWS_SIGN_KEYPASS }}
+          WINDOWS_SIGN_KEYSTORE: ${{ secrets.WINDOWS_SIGN_KEYSTORE }}
+        run: |
+          GOBIN="$RUNNER_TEMP/tools" go install github.com/tc-hib/go-winres@v0.3.3
+          GO_WINRES_BIN="$RUNNER_TEMP/tools/go-winres"
+          export GO_WINRES_BIN
+          chmod +x scripts/package.sh
+          ./scripts/package.sh --build-only
+      # Unlock the signing keychain ONLY for Apple codesign / notarization / DMG packaging.
       - name: Import the macOS signing certificate
         env:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
@@ -136,16 +151,10 @@ jobs:
             echo "NOTARY_PROFILE=furci"
             echo "NOTARY_KEYCHAIN=$keychain"
           } >> "$GITHUB_ENV"
-      - name: Package macOS Universal & Windows x64
-        env:
-          WINDOWS_SIGN_STORETYPE: ${{ vars.WINDOWS_SIGN_STORETYPE }}
-          WINDOWS_SIGN_STOREPASS: ${{ secrets.WINDOWS_SIGN_STOREPASS }}
-          WINDOWS_SIGN_ALIAS: ${{ secrets.WINDOWS_SIGN_ALIAS }}
-          WINDOWS_SIGN_KEYPASS: ${{ secrets.WINDOWS_SIGN_KEYPASS }}
-          WINDOWS_SIGN_KEYSTORE: ${{ secrets.WINDOWS_SIGN_KEYSTORE }}
+      - name: Sign & package macOS Universal & Windows x64
         run: |
           chmod +x scripts/package.sh
-          ./scripts/package.sh
+          ./scripts/package.sh --sign-and-package
       - name: Remove the signing keychain
         if: always()
         run: |
@@ -215,6 +224,8 @@ jobs:
         with:
           name: furci-packages
           path: dist
+      - name: Build release signer
+        run: go build -o "$RUNNER_TEMP/sign-release" ./cmd/sign-release
       - name: Sign the update manifest
         env:
           FURCI_UPDATE_PRIVKEY: ${{ secrets.UPDATE_PRIVATE_KEY }}
@@ -228,7 +239,7 @@ jobs:
           # The release notes the apps show: the tag's message (git tag -a v1.4.3 -m "…"), or the
           # subject of the tagged commit.
           git tag -l --format='%(contents:subject)%0a%0a%(contents:body)' "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.txt"
-          go run ./cmd/sign-release --version "${GITHUB_REF_NAME#v}" --dist dist \
+          "$RUNNER_TEMP/sign-release" --version "${GITHUB_REF_NAME#v}" --dist dist \
             --base-url "$ASSET_BASE" --notes-file "$RUNNER_TEMP/notes.txt" --out dist/latest.json
           cat dist/latest.json
       - name: Publish to the public release repository

@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"furci/internal/core"
 )
@@ -284,8 +287,12 @@ func showInBrowser(browsers browserAdapter, b Browser, port int, link, timezone 
 			return fmt.Errorf("无法写入浏览器的设置: %w", err)
 		}
 	}
+	launchArgs := args
+	if link != "" {
+		launchArgs = append(launchArgs, "--", link)
+	}
 	// All switches also go to one that is running: it may have ended by now.
-	if err := browsers.StartBrowser(b, append(args, link), timezone, localeAlign); err != nil {
+	if err := browsers.StartBrowser(b, launchArgs, timezone, localeAlign); err != nil {
 		return fmt.Errorf("无法启动 %s: %w", b.Name, err)
 	}
 	for deadline := time.Now().Add(browserStartTime); ; time.Sleep(100 * time.Millisecond) {
@@ -322,9 +329,78 @@ func openLinksHere(port int) {
 	_ = os.Setenv(gatewayPortEnv, strconv.Itoa(port))
 }
 
+// browserExecCommand is used by openAsUsual to launch the system handler. Tests replace it.
+var browserExecCommand = exec.Command
+
+func trimBrowserArg(raw string) string {
+	s := strings.TrimSpace(raw)
+	for {
+		next := strings.TrimSpace(strings.Trim(s, `"`))
+		if next == s {
+			return s
+		}
+		s = next
+	}
+}
+
+// validateExternalHTTPURL ensures raw is a well-formed http:// or https:// URL safe to hand
+// to an OS URL handler or browser without flag injection, local path execution, or custom schemes.
+func validateExternalHTTPURL(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("链接为空")
+	}
+	if strings.HasPrefix(raw, "-") {
+		return "", errors.New("链接不能以连字符开头")
+	}
+	if strings.ContainsFunc(raw, func(r rune) bool {
+		return r <= 0x20 || r == 0x7f || unicode.IsSpace(r)
+	}) {
+		return "", errors.New("链接包含非法空白或控制字符")
+	}
+	if strings.ContainsAny(raw, `\"`) {
+		return "", errors.New("链接包含非法字符")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("链接格式无效: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("不支持的链接协议: %s", u.Scheme)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", errors.New("链接缺少主机名")
+	}
+	return raw, nil
+}
+
+// isClaudeHostURL reports whether raw targets a Claude/Anthropic site even when rejected by
+// core.ClaudeLink (e.g. plaintext http:// or carrying userinfo), so it is never opened in an
+// unprotected everyday browser.
+func isClaudeHostURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimRight(u.Hostname(), "."))
+	if host == "" {
+		return false
+	}
+	for _, site := range []string{"claude.ai", "claude.com", "claude.app", "clau.de", "anthropic.com"} {
+		if host == site || strings.HasSuffix(host, "."+site) {
+			return true
+		}
+	}
+	return false
+}
+
 // CalledAsBrowser reports whether arg, the only one this program was started with, is a page to open.
 func CalledAsBrowser(arg string) bool {
-	return strings.Contains(arg, "://") || os.Getenv(gatewayPortEnv) != "" && !strings.HasPrefix(arg, "-")
+	arg = trimBrowserArg(arg)
+	if arg == "" || strings.HasPrefix(arg, "-") {
+		return false
+	}
+	return strings.Contains(arg, "://") || os.Getenv(gatewayPortEnv) != ""
 }
 
 // everydayBrowser opens a page as if Furci was not there. Tests replace it.
@@ -335,24 +411,38 @@ var everydayBrowser = openAsUsual
 var inSandbox = runtime.GOOS == "darwin"
 
 // OpenLink opens the page that Claude Code, or a program it runs, wants the user to see: one of
-// Claude's own in the protected browser, any other in the user's everyday browser, as without Furci.
-// It returns the exit code of the process.
+// Claude's own in the protected browser, any other http/https URL in the user's everyday browser.
+// Claude links fail closed rather than falling back to an unprotected browser, and non-HTTP(S)
+// schemes or local file paths are rejected. It returns the exit code of the process.
 func (c *Controller) OpenLink(link string) int {
-	link = strings.Trim(link, `"`) // Claude Code puts it in quotes on Windows
+	link = trimBrowserArg(link)
 	claude := core.ClaudeLink(link)
-	if claude == "" {
-		return everydayBrowser(link)
+	if claude != "" {
+		cleanClaude, err := validateExternalHTTPURL(claude)
+		if err != nil {
+			core.AppendEvent("warn", "已拒绝打开异常的 Claude 链接", err.Error())
+			fmt.Fprintf(os.Stderr, "⛔ [Furci] %v\n", err)
+			return 1
+		}
+		if err := c.openClaudeLink(cleanClaude); err != nil {
+			core.AppendEvent("warn", "没能打开 Claude 的登录页", err.Error())
+			fmt.Fprintf(os.Stderr, "⛔ [Furci] %v\n", err)
+			return 1
+		}
+		return 0
 	}
-	err := c.openClaudeLink(claude)
-	if errors.Is(err, errNoBrowser) {
-		return everydayBrowser(link)
-	}
+	cleanURL, err := validateExternalHTTPURL(link)
 	if err != nil {
-		core.AppendEvent("warn", "没能打开 Claude 的登录页", err.Error())
-		fmt.Fprintf(os.Stderr, "⛔ [Furci] %v\n", err)
+		fmt.Fprintf(os.Stderr, "⛔ [Furci] 已拒绝打开链接: %v\n", err)
 		return 1
 	}
-	return 0
+	if isClaudeHostURL(cleanURL) {
+		msg := "Claude 链接必须使用合法的 HTTPS 地址，已阻止在普通浏览器中打开"
+		core.AppendEvent("warn", "已拒绝在普通浏览器打开 Claude 链接", msg)
+		fmt.Fprintf(os.Stderr, "⛔ [Furci] %s\n", msg)
+		return 1
+	}
+	return everydayBrowser(cleanURL)
 }
 
 func (c *Controller) openClaudeLink(link string) error {
