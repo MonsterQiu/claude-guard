@@ -18,11 +18,16 @@ func AppendEvent(level, title, detail string) {
 	defer eventsMu.Unlock()
 
 	existing := loadEventsLocked()
+	cleanTitle := strings.TrimSpace(title)
+	if containsSensitiveEventPattern(cleanTitle) {
+		cleanTitle = SanitizeDiagText(cleanTitle)
+	}
+	cleanDetail := SanitizeDiagText(detail)
 	ev := GuardEvent{
 		Time:   time.Now().Format("01-02 15:04:05"),
 		Level:  level,
-		Title:  strings.TrimSpace(title),
-		Detail: strings.TrimSpace(detail),
+		Title:  cleanTitle,
+		Detail: cleanDetail,
 	}
 	existing = append([]GuardEvent{ev}, existing...)
 	if len(existing) > maxGuardEvents {
@@ -62,6 +67,19 @@ func loadEventsLocked() []GuardEvent {
 		}
 	}
 	return out
+}
+
+func containsSensitiveEventPattern(s string) bool {
+	if s == "" {
+		return false
+	}
+	low := strings.ToLower(s)
+	for _, kw := range []string{"://", "@", "cg1://", "enc1:", "password", "passwd", "token=", "secret", "key=", "auth=", "sig=", "authorization"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func saveEventsLocked(events []GuardEvent) {

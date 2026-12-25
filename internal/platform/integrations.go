@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"furci/internal/core"
 )
 
 const ideWrapperSettingKey = "claudeCode.claudeProcessWrapper"
@@ -213,7 +215,7 @@ func readIDEWrapperSetting(data []byte) (string, bool) {
 	}
 	raw := string(clean)
 	_, _, valStart, valEnd, ok := findJSONCTopLevelKey(raw, ideWrapperSettingKey)
-	if !ok {
+	if !ok || valStart >= valEnd || raw[valStart] != '"' {
 		return "", false
 	}
 	var v string
@@ -344,14 +346,22 @@ func jsoncRootHasProperties(s string, openBrace int) bool {
 	return i < len(s) && s[i] != '}'
 }
 
-func findJSONCTopLevelKey(s, wantKey string) (entryStart, entryEnd, valStart, valEnd int, ok bool) {
+type jsoncKeyMatch struct {
+	entryStart int
+	entryEnd   int
+	valStart   int
+	valEnd     int
+}
+
+func findAllJSONCTopLevelKeys(s, wantKey string) []jsoncKeyMatch {
 	openBrace := findJSONCRootOpenBrace(s)
 	if openBrace < 0 {
-		return 0, 0, 0, 0, false
+		return nil
 	}
 	depth := 1
 	i := openBrace + 1
 	n := len(s)
+	var matches []jsoncKeyMatch
 	for i < n && depth > 0 {
 		i = skipJSONCTrivia(s, i)
 		if i >= n {
@@ -367,7 +377,7 @@ func findJSONCTopLevelKey(s, wantKey string) (entryStart, entryEnd, valStart, va
 		case '"':
 			strEnd, valid := scanJSONString(s, i)
 			if !valid {
-				return 0, 0, 0, 0, false
+				return matches
 			}
 			if depth == 1 {
 				colon := skipJSONCTrivia(s, strEnd)
@@ -375,11 +385,16 @@ func findJSONCTopLevelKey(s, wantKey string) (entryStart, entryEnd, valStart, va
 					vStart := skipJSONCTrivia(s, colon+1)
 					vEnd, vOK := scanJSONValue(s, vStart)
 					if !vOK {
-						return 0, 0, 0, 0, false
+						return matches
 					}
 					var decoded string
 					if json.Unmarshal([]byte(s[i:strEnd]), &decoded) == nil && decoded == wantKey {
-						return i, vEnd, vStart, vEnd, true
+						matches = append(matches, jsoncKeyMatch{
+							entryStart: i,
+							entryEnd:   vEnd,
+							valStart:   vStart,
+							valEnd:     vEnd,
+						})
 					}
 					i = vEnd
 					continue
@@ -390,102 +405,30 @@ func findJSONCTopLevelKey(s, wantKey string) (entryStart, entryEnd, valStart, va
 			i++
 		}
 	}
-	return 0, 0, 0, 0, false
+	return matches
 }
 
-func upsertIDEWrapperKey(settingsFile, wrapperPath string) error {
-	data, err := os.ReadFile(settingsFile)
-	if err != nil {
-		// Create clean minimal settings.json inside existing User dir
-		m := map[string]any{ideWrapperSettingKey: wrapperPath}
-		out, _ := json.MarshalIndent(m, "", "  ")
-		return os.WriteFile(settingsFile, append(out, '\n'), 0o644)
+// findJSONCTopLevelKey returns the last top-level occurrence of wantKey in JSONC object s,
+// matching JSON and VS Code last-key-wins semantics.
+func findJSONCTopLevelKey(s, wantKey string) (entryStart, entryEnd, valStart, valEnd int, ok bool) {
+	matches := findAllJSONCTopLevelKeys(s, wantKey)
+	if len(matches) == 0 {
+		return 0, 0, 0, 0, false
 	}
-
-	clean, hadBOM := stripUTF8BOM(data)
-	eol := detectLineEnding(string(clean))
-
-	trimmed := strings.TrimSpace(string(clean))
-	if trimmed == "" || trimmed == "{}" {
-		m := map[string]any{ideWrapperSettingKey: wrapperPath}
-		out, _ := json.MarshalIndent(m, "", "  ")
-		out = formatLineEndings(append(out, '\n'), eol)
-		return os.WriteFile(settingsFile, out, 0o644)
-	}
-
-	// Fast path: valid strict JSON (after stripping any UTF-8 BOM)
-	var m map[string]any
-	if json.Unmarshal(clean, &m) == nil && m != nil {
-		if cur, ok := m[ideWrapperSettingKey].(string); ok && cur == wrapperPath && !hadBOM {
-			return nil
-		}
-		m[ideWrapperSettingKey] = wrapperPath
-		out, err := json.MarshalIndent(m, "", "  ")
-		if err != nil {
-			return err
-		}
-		out = formatLineEndings(append(out, '\n'), eol)
-		return os.WriteFile(settingsFile, out, 0o644)
-	}
-
-	// Comment-aware JSONC fallback (preserves user's // and /* */ comments, formatting, and CRLF)
-	escapedVal, _ := json.Marshal(wrapperPath)
-	kvPair := `"` + ideWrapperSettingKey + `": ` + string(escapedVal)
-	kvLine := `  ` + kvPair
-	raw := string(clean)
-
-	if entryStart, entryEnd, _, _, found := findJSONCTopLevelKey(raw, ideWrapperSettingKey); found {
-		updated := raw[:entryStart] + kvPair + raw[entryEnd:]
-		return os.WriteFile(settingsFile, []byte(updated), 0o644)
-	}
-
-	openBrace := findJSONCRootOpenBrace(raw)
-	if openBrace < 0 {
-		return fmt.Errorf("settings.json 缺少有效的根 JSON 对象: %s", settingsFile)
-	}
-	suffix := ""
-	if jsoncRootHasProperties(raw, openBrace) {
-		suffix = ","
-	}
-	updated := raw[:openBrace+1] + eol + kvLine + suffix + raw[openBrace+1:]
-	return os.WriteFile(settingsFile, []byte(updated), 0o644)
+	last := matches[len(matches)-1]
+	return last.entryStart, last.entryEnd, last.valStart, last.valEnd, true
 }
 
-func removeIDEWrapperKey(settingsFile, wrapperPath string) error {
-	data, err := os.ReadFile(settingsFile)
-	if err != nil {
-		return nil
-	}
-	clean, _ := stripUTF8BOM(data)
-	if !strings.Contains(string(clean), ideWrapperSettingKey) {
-		return nil
-	}
-	cur, ok := readIDEWrapperSetting(clean)
-	if !ok || !isFurciOwnedIDEWrapper(cur, wrapperPath) {
-		return nil
-	}
-	eol := detectLineEnding(string(clean))
-
-	var m map[string]any
-	if json.Unmarshal(clean, &m) == nil && m != nil {
-		if _, exists := m[ideWrapperSettingKey]; !exists {
-			return nil
+func settingsFilePerm(path string) os.FileMode {
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+		if perm := info.Mode().Perm(); perm != 0 {
+			return perm
 		}
-		delete(m, ideWrapperSettingKey)
-		out, err := json.MarshalIndent(m, "", "  ")
-		if err != nil {
-			return err
-		}
-		out = formatLineEndings(append(out, '\n'), eol)
-		return os.WriteFile(settingsFile, out, 0o644)
 	}
+	return 0o600
+}
 
-	raw := string(clean)
-	entryStart, entryEnd, _, _, found := findJSONCTopLevelKey(raw, ideWrapperSettingKey)
-	if !found {
-		return nil
-	}
-
+func removeJSONCEntry(raw string, entryStart, entryEnd int) string {
 	cutStart := entryStart
 	for cutStart > 0 && (raw[cutStart-1] == ' ' || raw[cutStart-1] == '\t') {
 		cutStart--
@@ -502,8 +445,7 @@ func removeIDEWrapperKey(settingsFile, wrapperPath string) error {
 		// Preserve comments placed between the value and its trailing comma while
 		// removing both the key/value entry and the comma so no dangling comma remains.
 		preserved := strings.TrimRight(strings.TrimLeft(interstitial, " \t"), " \t")
-		cleaned := raw[:entryStart] + preserved + raw[afterTrivia+1:]
-		return os.WriteFile(settingsFile, []byte(cleaned), 0o644)
+		return raw[:entryStart] + preserved + raw[afterTrivia+1:]
 	}
 
 	cutEnd := entryEnd
@@ -536,6 +478,110 @@ func removeIDEWrapperKey(settingsFile, wrapperPath string) error {
 		}
 	}
 
-	cleaned := raw[:cutStart] + raw[cutEnd:]
-	return os.WriteFile(settingsFile, []byte(cleaned), 0o644)
+	return raw[:cutStart] + raw[cutEnd:]
+}
+
+func upsertIDEWrapperKey(settingsFile, wrapperPath string) error {
+	perm := settingsFilePerm(settingsFile)
+	data, err := os.ReadFile(settingsFile)
+	if err != nil {
+		// Create clean minimal settings.json inside existing User dir
+		m := map[string]any{ideWrapperSettingKey: wrapperPath}
+		out, _ := json.MarshalIndent(m, "", "  ")
+		return core.WriteFileAtomic(settingsFile, append(out, '\n'), perm)
+	}
+
+	clean, hadBOM := stripUTF8BOM(data)
+	eol := detectLineEnding(string(clean))
+
+	trimmed := strings.TrimSpace(string(clean))
+	if trimmed == "" || trimmed == "{}" {
+		m := map[string]any{ideWrapperSettingKey: wrapperPath}
+		out, _ := json.MarshalIndent(m, "", "  ")
+		out = formatLineEndings(append(out, '\n'), eol)
+		return core.WriteFileAtomic(settingsFile, out, perm)
+	}
+
+	// Fast path: valid strict JSON (after stripping any UTF-8 BOM)
+	var m map[string]any
+	if json.Unmarshal(clean, &m) == nil && m != nil {
+		if cur, ok := m[ideWrapperSettingKey].(string); ok && cur == wrapperPath && !hadBOM && len(findAllJSONCTopLevelKeys(string(clean), ideWrapperSettingKey)) == 1 {
+			return nil
+		}
+		m[ideWrapperSettingKey] = wrapperPath
+		out, err := json.MarshalIndent(m, "", "  ")
+		if err != nil {
+			return err
+		}
+		out = formatLineEndings(append(out, '\n'), eol)
+		return core.WriteFileAtomic(settingsFile, out, perm)
+	}
+
+	// Comment-aware JSONC fallback (preserves user's // and /* */ comments, formatting, and CRLF)
+	escapedVal, _ := json.Marshal(wrapperPath)
+	kvPair := `"` + ideWrapperSettingKey + `": ` + string(escapedVal)
+	kvLine := `  ` + kvPair
+	raw := string(clean)
+
+	if matches := findAllJSONCTopLevelKeys(raw, ideWrapperSettingKey); len(matches) > 0 {
+		last := matches[len(matches)-1]
+		updated := raw[:last.entryStart] + kvPair + raw[last.entryEnd:]
+		for idx := len(matches) - 2; idx >= 0; idx-- {
+			updated = removeJSONCEntry(updated, matches[idx].entryStart, matches[idx].entryEnd)
+		}
+		return core.WriteFileAtomic(settingsFile, []byte(updated), perm)
+	}
+
+	openBrace := findJSONCRootOpenBrace(raw)
+	if openBrace < 0 {
+		return fmt.Errorf("settings.json 缺少有效的根 JSON 对象: %s", settingsFile)
+	}
+	suffix := ""
+	if jsoncRootHasProperties(raw, openBrace) {
+		suffix = ","
+	}
+	updated := raw[:openBrace+1] + eol + kvLine + suffix + raw[openBrace+1:]
+	return core.WriteFileAtomic(settingsFile, []byte(updated), perm)
+}
+
+func removeIDEWrapperKey(settingsFile, wrapperPath string) error {
+	perm := settingsFilePerm(settingsFile)
+	data, err := os.ReadFile(settingsFile)
+	if err != nil {
+		return nil
+	}
+	clean, _ := stripUTF8BOM(data)
+	if !strings.Contains(string(clean), ideWrapperSettingKey) {
+		return nil
+	}
+	cur, ok := readIDEWrapperSetting(clean)
+	if !ok || !isFurciOwnedIDEWrapper(cur, wrapperPath) {
+		return nil
+	}
+	eol := detectLineEnding(string(clean))
+
+	var m map[string]any
+	if json.Unmarshal(clean, &m) == nil && m != nil {
+		if _, exists := m[ideWrapperSettingKey]; !exists {
+			return nil
+		}
+		delete(m, ideWrapperSettingKey)
+		out, err := json.MarshalIndent(m, "", "  ")
+		if err != nil {
+			return err
+		}
+		out = formatLineEndings(append(out, '\n'), eol)
+		return core.WriteFileAtomic(settingsFile, out, perm)
+	}
+
+	raw := string(clean)
+	matches := findAllJSONCTopLevelKeys(raw, ideWrapperSettingKey)
+	if len(matches) == 0 {
+		return nil
+	}
+	cleaned := raw
+	for idx := len(matches) - 1; idx >= 0; idx-- {
+		cleaned = removeJSONCEntry(cleaned, matches[idx].entryStart, matches[idx].entryEnd)
+	}
+	return core.WriteFileAtomic(settingsFile, []byte(cleaned), perm)
 }

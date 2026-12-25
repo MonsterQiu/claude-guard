@@ -129,7 +129,11 @@ func (d *darwinAdapter) QuitBrowser(pid int, force bool) bool {
 
 // openAsUsual opens a page as if Furci was not there.
 func openAsUsual(link string) int {
-	if err := exec.Command("/usr/bin/open", link).Run(); err != nil {
+	cleanURL, err := validateExternalHTTPURL(link)
+	if err != nil {
+		return 1
+	}
+	if err := browserExecCommand("/usr/bin/open", "--", cleanURL).Run(); err != nil {
 		return 1
 	}
 	return 0

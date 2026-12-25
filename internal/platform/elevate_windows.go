@@ -4,8 +4,11 @@ package platform
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -55,6 +58,10 @@ const (
 	sddlDesiredEvent = "D:(A;;0x1f0003;;;SY)(A;;0x1f0003;;;BA)(A;;0x00100002;;;IU)S:(ML;;NW;;;ME)"
 	sddlActiveEvent  = "D:(A;;0x1f0003;;;SY)(A;;0x1f0003;;;BA)(A;;0x00100000;;;IU)S:(ML;;NW;;;ME)"
 
+	// Protected DACL for C:\ProgramData\Furci and its bin\ staging dir:
+	// SYSTEM and Builtin Administrators get Full Control; Authenticated Users get Read+Execute only.
+	sddlStagedWFPDir = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)"
+
 	wfpTaskStatusCacheTTL = 5 * time.Second
 )
 
@@ -75,6 +82,14 @@ type shellExecuteInfo struct {
 	dwHotKey       uint32
 	hIconOrMonitor uintptr
 	hProcess       windows.Handle
+}
+
+func generateCryptoEventNonce() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 func isValidEventNonce(nonce string) bool {
@@ -186,15 +201,22 @@ func currentWindowsUserPrincipal() string {
 	return user
 }
 
-func schtasksExePath() string {
-	sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
-	if sysRoot == "" {
-		sysRoot = `C:\Windows`
+func windowsSystemDir() string {
+	if sysDir, err := windows.GetSystemDirectory(); err == nil && strings.TrimSpace(sysDir) != "" {
+		return filepath.Clean(sysDir)
 	}
-	return filepath.Join(sysRoot, "System32", "schtasks.exe")
+	return `C:\Windows\System32`
 }
 
-func runSchtasks(timeout time.Duration, args ...string) error {
+func schtasksExePath() string {
+	return filepath.Join(windowsSystemDir(), "schtasks.exe")
+}
+
+func powershellExePath() string {
+	return filepath.Join(windowsSystemDir(), "WindowsPowerShell", "v1.0", "powershell.exe")
+}
+
+func runSchtasksOutput(timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, schtasksExePath(), args...)
@@ -203,48 +225,270 @@ func runSchtasks(timeout time.Duration, args ...string) error {
 	if err != nil {
 		msg := strings.TrimSpace(decodeWindowsACP(out))
 		if msg != "" {
-			return fmt.Errorf("%w (%s)", err, msg)
+			return out, fmt.Errorf("%w (%s)", err, msg)
 		}
-		return err
+		return out, err
 	}
-	return nil
+	return out, nil
 }
 
+func runSchtasks(timeout time.Duration, args ...string) error {
+	_, err := runSchtasksOutput(timeout, args...)
+	return err
+}
+
+// queryWFPScheduledTask checks whether FurciWFPHelper exists in Task Scheduler AND
+// points to the Admin-protected staged helper binary C:\ProgramData\Furci\bin\furci-wfp.exe.
 func queryWFPScheduledTask() bool {
+	out, err := runSchtasksOutput(3*time.Second, schtasksQueryXMLArgs()...)
+	if err != nil {
+		return false
+	}
+	if isExpectedWFPTaskCommand(out, stagedWFPHelperExePath()) {
+		return true
+	}
+	return false
+}
+
+func queryWFPScheduledTaskExists() bool {
 	return runSchtasks(3*time.Second, schtasksQueryArgs()...) == nil
 }
 
-func installWFPScheduledTask(exePath string, userSIDOrName string) error {
-	xmlDoc, err := BuildWFPScheduledTaskXML(exePath, userSIDOrName)
+func lockDirectoryProtectedDACL(dir string) error {
+	sd, err := windows.SecurityDescriptorFromString(sddlStagedWFPDir)
+	if err != nil || sd == nil {
+		if err == nil {
+			err = errors.New("empty staged dir security descriptor")
+		}
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		if err == nil {
+			err = errors.New("missing DACL in staged dir security descriptor")
+		}
+		return err
+	}
+	err = windows.SetNamedSecurityInfo(
+		dir,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
+	runtime.KeepAlive(sd)
+	return err
+}
+
+func ensureStagedWFPDirs() (rootDir, binDir string, err error) {
+	rootDir = stagedWFPDir()
+	binDir = filepath.Join(rootDir, "bin")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		return "", "", err
+	}
+	if err := lockDirectoryProtectedDACL(rootDir); err != nil {
+		return "", "", fmt.Errorf("lock %s DACL: %w", rootDir, err)
+	}
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return "", "", err
+	}
+	if err := lockDirectoryProtectedDACL(binDir); err != nil {
+		return "", "", fmt.Errorf("lock %s DACL: %w", binDir, err)
+	}
+	return rootDir, binDir, nil
+}
+
+func stageWFPHelperBinary(srcExe string) (string, error) {
+	cleanSrc, err := ValidateWindowsTaskExePath(srcExe)
+	if err != nil {
+		return "", err
+	}
+	_, binDir, err := ensureStagedWFPDirs()
+	if err != nil {
+		return "", err
+	}
+	stagedExe := stagedWFPHelperExePath()
+	oldExe := stagedExe + ".old"
+	_ = os.Remove(oldExe)
+
+	if strings.EqualFold(cleanSrc, stagedExe) {
+		return stagedExe, nil
+	}
+
+	in, err := os.Open(cleanSrc)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+
+	tmpExe := stagedExe + ".tmp"
+	_ = os.Remove(tmpExe)
+	out, err := os.OpenFile(tmpExe, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmpExe)
+		return "", err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmpExe)
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmpExe)
+		return "", err
+	}
+
+	// On Windows, overwriting a running .exe fails, whereas renaming the running .exe
+	// aside to .old succeeds; the new binary then atomically takes its place.
+	if err := os.Rename(tmpExe, stagedExe); err != nil {
+		_ = os.Remove(oldExe)
+		if rErr := os.Rename(stagedExe, oldExe); rErr != nil {
+			_ = os.Remove(tmpExe)
+			return "", fmt.Errorf("move running staged helper aside: %w", rErr)
+		}
+		if err2 := os.Rename(tmpExe, stagedExe); err2 != nil {
+			_ = os.Rename(oldExe, stagedExe)
+			_ = os.Remove(tmpExe)
+			return "", fmt.Errorf("install staged helper binary: %w", err2)
+		}
+		_ = os.Remove(oldExe)
+	}
+	_ = lockDirectoryProtectedDACL(stagedExe)
+	_ = os.Remove(oldExe)
+	_ = binDir
+	return stagedExe, nil
+}
+
+func removeStagedWFPHelperBinary() {
+	stagedExe := stagedWFPHelperExePath()
+	oldExe := stagedExe + ".old"
+	_ = os.Remove(oldExe)
+	if err := os.Remove(stagedExe); err != nil && !os.IsNotExist(err) {
+		if os.Rename(stagedExe, oldExe) == nil {
+			_ = os.Remove(oldExe)
+		}
+	}
+}
+
+// InstallWFPTaskFromElevated stages selfExe into the Admin-protected ProgramData directory,
+// writes the Task Scheduler XML inside C:\ProgramData\Furci (never %TEMP%), and registers
+// the FurciWFPHelper task pointing strictly at C:\ProgramData\Furci\bin\furci-wfp.exe.
+func InstallWFPTaskFromElevated(exePath string, userSIDOrName string) error {
+	rootDir, _, err := ensureStagedWFPDirs()
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp("", "cg-wfp-task-*.xml")
+	stagedExe, err := stageWFPHelperBinary(exePath)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
+	xmlDoc, err := BuildWFPScheduledTaskXML(stagedExe, userSIDOrName)
+	if err != nil {
+		return err
+	}
+	nonce, err := generateCryptoEventNonce()
+	if err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(rootDir, "task-"+nonce+".xml")
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
 	defer os.Remove(tmpPath)
 
-	if _, err := tmp.Write(EncodeTaskXMLUTF16LE(xmlDoc)); err != nil {
-		_ = tmp.Close()
+	if _, err := f.Write(EncodeTaskXMLUTF16LE(xmlDoc)); err != nil {
+		_ = f.Close()
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	if err := f.Close(); err != nil {
 		return err
 	}
 	return runSchtasks(8*time.Second, schtasksCreateArgs(tmpPath)...)
+}
+
+func installWFPScheduledTask(exePath string, userSIDOrName string) error {
+	return InstallWFPTaskFromElevated(exePath, userSIDOrName)
 }
 
 func startWFPScheduledTask() error {
 	return runSchtasks(5*time.Second, schtasksRunArgs()...)
 }
 
-func deleteWFPScheduledTask() error {
-	if !queryWFPScheduledTask() {
-		return nil
+// UninstallWFPTaskFromElevated removes the FurciWFPHelper scheduled task and cleans up
+// the staged helper binary (renaming to .old if currently locked by a running daemon).
+func UninstallWFPTaskFromElevated() error {
+	var delErr error
+	if queryWFPScheduledTaskExists() {
+		delErr = runSchtasks(6*time.Second, schtasksDeleteArgs()...)
 	}
-	return runSchtasks(6*time.Second, schtasksDeleteArgs()...)
+	removeStagedWFPHelperBinary()
+	return delErr
+}
+
+func deleteWFPScheduledTask() error {
+	return UninstallWFPTaskFromElevated()
+}
+
+// isPrivilegedKernelObjectOwner verifies via GetSecurityInfo(OWNER_SECURITY_INFORMATION)
+// that an already-existing kernel object handle is owned by Builtin Administrators or
+// Local System (preventing low/medium-IL pre-creation object squatting).
+func isPrivilegedKernelObjectOwner(h windows.Handle) bool {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil || sd == nil {
+		return false
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil {
+		return false
+	}
+	adminSID, errA := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if errA == nil && adminSID != nil && windows.EqualSid(owner, adminSID) {
+		runtime.KeepAlive(sd)
+		return true
+	}
+	sysSID, errS := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if errS == nil && sysSID != nil && windows.EqualSid(owner, sysSID) {
+		runtime.KeepAlive(sd)
+		return true
+	}
+	runtime.KeepAlive(sd)
+	return false
+}
+
+func createMutexWithSDDL(sddl string, initialOwner bool, name string) (windows.Handle, bool, error) {
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return 0, false, err
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil || sd == nil {
+		if err == nil {
+			err = fmt.Errorf("empty security descriptor for %s", name)
+		}
+		return 0, false, err
+	}
+	var sa windows.SecurityAttributes
+	sa.Length = uint32(unsafe.Sizeof(sa))
+	sa.SecurityDescriptor = sd
+	h, err := windows.CreateMutex(&sa, initialOwner, namePtr)
+	runtime.KeepAlive(sd)
+	if h != 0 && err == nil {
+		return h, false, nil
+	}
+	if h != 0 && errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		return h, true, nil
+	}
+	if h != 0 {
+		_ = windows.CloseHandle(h)
+	}
+	return 0, false, err
 }
 
 // createEventWithSDDL creates or opens a named Win32 event with an explicit SDDL
@@ -267,6 +511,7 @@ func createEventWithSDDL(sddl string, manualReset uint32, initialState uint32, n
 	sa.Length = uint32(unsafe.Sizeof(sa))
 	sa.SecurityDescriptor = sd
 	h, err := windows.CreateEvent(&sa, manualReset, initialState, namePtr)
+	runtime.KeepAlive(sd)
 	if h != 0 && err == nil {
 		return h, false, nil
 	}
@@ -517,13 +762,13 @@ func (w *windowsAdapter) SetKernelAutoTask(enabled bool) error {
 	signalWFPDesiredEvent()
 
 	deadline := time.Now().Add(1500 * time.Millisecond)
-	for queryWFPScheduledTask() && time.Now().Before(deadline) {
+	for queryWFPScheduledTaskExists() && time.Now().Before(deadline) {
 		time.Sleep(60 * time.Millisecond)
 	}
-	if !queryWFPScheduledTask() {
+	if !queryWFPScheduledTaskExists() {
 		return nil
 	}
-	if deleteWFPScheduledTask() == nil && !queryWFPScheduledTask() {
+	if deleteWFPScheduledTask() == nil && !queryWFPScheduledTaskExists() {
 		return nil
 	}
 	if selfClean != "" && !windows.GetCurrentProcessToken().IsElevated() {
@@ -593,23 +838,34 @@ func (w *windowsAdapter) StartElevatedFirewall(selfExe string, claudePaths []str
 	}
 
 	guardPID := os.Getpid()
-	nonce := fmt.Sprintf("%d-%d", guardPID, time.Now().UnixNano())
+	nonce, err := generateCryptoEventNonce()
+	if err != nil {
+		return fmt.Errorf("无法生成内核拦截会话随机数: %w", err)
+	}
 
-	// Use sddlDesiredEvent (SY + BA + IU + Medium IL) on both stop and ready events so
-	// Over-The-Shoulder UAC elevation as another Administrator account can open them cleanly,
-	// and a unique per-launch nonce prevents an older helper's teardown from signaling a new one.
-	stop, _, err := createEventWithSDDL(sddlDesiredEvent, 1, 0, helperStopEventName(guardPID, nonce))
+	// Use sddlDesiredEvent (SY + BA + IU + Medium IL) on the stop event so the unelevated
+	// guard can signal teardown, and sddlActiveEvent (SY + BA full, IU SYNCHRONIZE only)
+	// on the ready event so only elevated Administrators/SYSTEM can signal readiness.
+	stop, stopExisted, err := createEventWithSDDL(sddlDesiredEvent, 1, 0, helperStopEventName(guardPID, nonce))
 	if err != nil {
 		return fmt.Errorf("无法创建内核拦截控制事件: %w", err)
 	}
+	if stopExisted {
+		_ = windows.CloseHandle(stop)
+		return fmt.Errorf("内核拦截控制事件发生命名冲突")
+	}
 	_ = windows.ResetEvent(stop)
 
-	readyEv, _, err := createEventWithSDDL(sddlDesiredEvent, 1, 0, helperReadyEventName(guardPID, nonce))
+	readyEv, readyExisted, err := createEventWithSDDL(sddlActiveEvent, 1, 0, helperReadyEventName(guardPID, nonce))
 	if err != nil {
 		_ = windows.CloseHandle(stop)
 		return fmt.Errorf("无法创建内核拦截就绪事件: %w", err)
 	}
 	defer windows.CloseHandle(readyEv)
+	if readyExisted {
+		_ = windows.CloseHandle(stop)
+		return fmt.Errorf("内核拦截就绪事件发生命名冲突")
+	}
 	_ = windows.ResetEvent(readyEv)
 
 	args := []string{"__wfp-hold", "--nonce", nonce}
@@ -876,25 +1132,29 @@ func RunWFPDaemon(args []string) int {
 		return 4
 	}
 
-	mutexName, err := windows.UTF16PtrFromString(wfpDaemonMutexName)
+	mtx, mtxExisted, err := createMutexWithSDDL(sddlActiveEvent, false, wfpDaemonMutexName)
 	if err != nil {
 		return 3
 	}
-	mtx, err := windows.CreateMutex(nil, false, mutexName)
-	if err != nil {
-		if err == windows.ERROR_ALREADY_EXISTS {
-			if mtx != 0 {
-				_ = windows.CloseHandle(mtx)
-			}
-			return 0 // MultipleInstancesPolicy=IgnoreNew already satisfied
+	if mtxExisted {
+		if !isPrivilegedKernelObjectOwner(mtx) {
+			fmt.Fprintf(os.Stderr, "[furci/wfp] refusing squatted daemon mutex %s (non-admin owner)\n", wfpDaemonMutexName)
+			_ = windows.CloseHandle(mtx)
+			return 6
 		}
-		return 3
+		_ = windows.CloseHandle(mtx)
+		return 0 // MultipleInstancesPolicy=IgnoreNew already satisfied by legitimate elevated daemon
 	}
 	defer windows.CloseHandle(mtx)
 
-	desiredEv, _, err := createEventWithSDDL(sddlDesiredEvent, 0, 0, WFPDesiredEventName)
+	desiredEv, desiredExisted, err := createEventWithSDDL(sddlDesiredEvent, 0, 0, WFPDesiredEventName)
 	if err != nil {
 		return 3
+	}
+	if desiredExisted && !isPrivilegedKernelObjectOwner(desiredEv) {
+		fmt.Fprintf(os.Stderr, "[furci/wfp] refusing squatted desired event %s (non-admin owner)\n", WFPDesiredEventName)
+		_ = windows.CloseHandle(desiredEv)
+		return 6
 	}
 	defer windows.CloseHandle(desiredEv)
 
@@ -903,6 +1163,11 @@ func RunWFPDaemon(args []string) int {
 		return 3
 	}
 	if activeExisted {
+		if !isPrivilegedKernelObjectOwner(activeEv) {
+			fmt.Fprintf(os.Stderr, "[furci/wfp] refusing squatted active event %s (non-admin owner)\n", WFPActiveEventName)
+			_ = windows.CloseHandle(activeEv)
+			return 6
+		}
 		_ = windows.ResetEvent(activeEv)
 	}
 	defer func() {
@@ -942,10 +1207,9 @@ func RunWFPDaemon(args []string) int {
 		switch action {
 		case wfpDaemonExitUninstall:
 			dropFilters()
-			if hasDesired && desired.UninstallTask {
-				_ = os.Remove(WFPDesiredStatePath())
-			}
-			_ = deleteWFPScheduledTask()
+			// Never delete files inside user-writable %USERPROFILE%\.furci from a High-IL
+			// process (prevents symlink/junction arbitrary-file-delete LPE).
+			_ = UninstallWFPTaskFromElevated()
 			return 0
 		case wfpDaemonExitVersionMismatch:
 			// Newer Furci binary requested takeover after auto-update: drop filters and

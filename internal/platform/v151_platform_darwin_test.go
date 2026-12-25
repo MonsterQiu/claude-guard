@@ -138,8 +138,9 @@ func TestV151WatchdogMonitorsActiveCLIIDETrafficWithoutDesktop(t *testing.T) {
 	t.Cleanup(func() { core.CommonProxyPorts = origCommon })
 	core.InvalidateProxyProtocolCache()
 
-	localProxyPort, _ := startMockHTTPConnectProxy(t)
 	echoAddr := startEchoTarget(t)
+	echoTarget := "echo.example:443"
+	localProxyPort, _ := startMockHTTPConnectProxyRewrite(t, map[string]string{echoTarget: echoAddr})
 
 	// Claude Desktop is CLOSED, only CLI/IDE uses the unified gateway!
 	adp := &gatewayTestAdapter{
@@ -190,7 +191,7 @@ func TestV151WatchdogMonitorsActiveCLIIDETrafficWithoutDesktop(t *testing.T) {
 	}
 
 	// Open a live CLI/IDE tunnel through the gateway.
-	tunnel, code, err := dialHTTPConnect(gwPort, echoAddr)
+	tunnel, code, err := dialHTTPConnect(gwPort, echoTarget)
 	if err != nil || code != http.StatusOK {
 		t.Fatalf("failed to dial gateway tunnel: code=%d err=%v", code, err)
 	}
@@ -373,8 +374,9 @@ func TestV151FreezeReasonClearingAndManualPortPinningAndSelfTestStaleClear(t *te
 	}
 
 	// 4. P1 #5: Manual port pinning must return ONLY pinned custom port (never append OS system proxy).
-	sysProxyPort, sysHits := startMockHTTPConnectProxy(t)
 	echoAddr := startEchoTarget(t)
+	echoTarget := "echo.example:443"
+	sysProxyPort, sysHits := startMockHTTPConnectProxyRewrite(t, map[string]string{echoTarget: echoAddr})
 	// Grab an unused closed port for manual pin.
 	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -405,7 +407,7 @@ func TestV151FreezeReasonClearingAndManualPortPinningAndSelfTestStaleClear(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, code, _ := dialHTTPConnect(gwPort, echoAddr)
+	_, code, _ := dialHTTPConnect(gwPort, echoTarget)
 	if code == http.StatusOK || sysHits.Load() > 0 {
 		t.Fatalf("pinned manual port :%d is closed; gateway MUST NOT fall back to OS sys proxy :%d (code=%d sysHits=%d)",
 			closedPort, sysProxyPort, code, sysHits.Load())

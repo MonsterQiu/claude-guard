@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -249,6 +250,135 @@ func TestRemoveIDEWrapperKeyPreservesCustomWrappersAndBlockCommentBeforeComma(t 
 	}
 	if got, ok := readIDEWrapperSetting(cursorAfterBytes); !ok || got != "/usr/local/bin/my-custom-claude-wrapper" {
 		t.Fatalf("non-Furci custom wrapper was modified or removed: ok=%v val=%q raw=%s", ok, got, string(cursorAfterBytes))
+	}
+}
+
+func TestIDEWrapperJSONCDuplicateKeysLastKeyWinsAndAtomicPermissions(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("FURCI_SKIP_RC", "1")
+	t.Setenv("FURCI_TEST_IDE_ROOT", tmp)
+
+	codeDir := filepath.Join(tmp, "Code", "User")
+	cursorDir := filepath.Join(tmp, "Cursor", "User")
+	windsurfDir := filepath.Join(tmp, "Windsurf", "User")
+	for _, dir := range []string{codeDir, cursorDir, windsurfDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	furciWrapper := filepath.Join(tmp, ".furci", "bin", "claude-ide-wrapper")
+	escapedFurci := strings.ReplaceAll(furciWrapper, `\`, `\\`)
+
+	// 1. JSONC with duplicate keys where the LAST key is a custom non-Furci override:
+	//    last-key-wins means DetectProtectedIDEs must NOT treat it as protected,
+	//    and removeIDEWrapperKey must NOT clobber the user's effective custom wrapper.
+	dupCustomLast := "{\n  // keep comment\n  \"claudeCode.claudeProcessWrapper\": \"" + escapedFurci + "\",\n  \"editor.fontSize\": 14,\n  \"claudeCode.claudeProcessWrapper\": \"/opt/custom/wrapper\"\n}\n"
+	codeFile := filepath.Join(codeDir, "settings.json")
+	if err := os.WriteFile(codeFile, []byte(dupCustomLast), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if val, ok := readIDEWrapperSetting([]byte(dupCustomLast)); !ok || val != "/opt/custom/wrapper" {
+		t.Fatalf("expected last-key-wins value /opt/custom/wrapper, got ok=%v val=%q", ok, val)
+	}
+	if got := DetectProtectedIDEs(furciWrapper); len(got) != 0 {
+		t.Fatalf("expected 0 protected IDEs when last duplicate key is custom, got %v", got)
+	}
+	if err := removeIDEWrapperKey(codeFile, furciWrapper); err != nil {
+		t.Fatal(err)
+	}
+	afterSkipRemove, _ := os.ReadFile(codeFile)
+	if string(afterSkipRemove) != dupCustomLast {
+		t.Fatalf("removeIDEWrapperKey should leave file untouched when last key is non-Furci: %s", string(afterSkipRemove))
+	}
+
+	// Upserting on duplicate-key JSONC must update the winning entry, deduplicate earlier ones,
+	// keep comments, leave no temp files, and preserve existing file mode (0o640 on Unix).
+	if err := upsertIDEWrapperKey(codeFile, furciWrapper); err != nil {
+		t.Fatal(err)
+	}
+	afterUpsertBytes, err := os.ReadFile(codeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterUpsert := string(afterUpsertBytes)
+	if cnt := strings.Count(afterUpsert, `"`+ideWrapperSettingKey+`"`); cnt != 1 {
+		t.Fatalf("expected deduplicated single key after upsert, got %d in:\n%s", cnt, afterUpsert)
+	}
+	if !strings.Contains(afterUpsert, "// keep comment") || !strings.Contains(afterUpsert, `"editor.fontSize": 14`) {
+		t.Fatalf("comments or sibling settings lost during dedup upsert:\n%s", afterUpsert)
+	}
+	if got, ok := readIDEWrapperSetting(afterUpsertBytes); !ok || got != furciWrapper {
+		t.Fatalf("unexpected wrapper value after dedup upsert: ok=%v got=%q", ok, got)
+	}
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(codeFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o640 {
+			t.Fatalf("expected existing mode 0640 preserved, got %04o", st.Mode().Perm())
+		}
+	}
+
+	// 2. JSONC with duplicate Furci keys (and a stale first entry): removeIDEWrapperKey must remove ALL duplicates.
+	dupFurciLast := "{\n  // header\n  \"claudeCode.claudeProcessWrapper\": \"/stale/first\",\n  \"workbench.colorTheme\": \"Dark\",\n  \"claudeCode.claudeProcessWrapper\": \"" + escapedFurci + "\"\n}\n"
+	cursorFile := filepath.Join(cursorDir, "settings.json")
+	if err := os.WriteFile(cursorFile, []byte(dupFurciLast), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if val, ok := readIDEWrapperSetting([]byte(dupFurciLast)); !ok || val != furciWrapper {
+		t.Fatalf("expected last-key-wins Furci wrapper, got ok=%v val=%q", ok, val)
+	}
+	if err := removeIDEWrapperKey(cursorFile, furciWrapper); err != nil {
+		t.Fatal(err)
+	}
+	cursorAfterBytes, _ := os.ReadFile(cursorFile)
+	cursorAfter := string(cursorAfterBytes)
+	if strings.Contains(cursorAfter, ideWrapperSettingKey) {
+		t.Fatalf("expected all duplicate wrapper keys removed, got:\n%s", cursorAfter)
+	}
+	if !strings.Contains(cursorAfter, "// header") || !strings.Contains(cursorAfter, `"workbench.colorTheme": "Dark"`) {
+		t.Fatalf("expected comments and sibling key preserved:\n%s", cursorAfter)
+	}
+
+	// 3. Strict JSON with duplicate keys where last already matches wrapperPath must STILL deduplicate on upsert.
+	dupStrict := "{\n  \"claudeCode.claudeProcessWrapper\": \"/stale\",\n  \"claudeCode.claudeProcessWrapper\": \"" + escapedFurci + "\"\n}\n"
+	if err := os.WriteFile(cursorFile, []byte(dupStrict), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := upsertIDEWrapperKey(cursorFile, furciWrapper); err != nil {
+		t.Fatal(err)
+	}
+	strictAfter, _ := os.ReadFile(cursorFile)
+	if cnt := strings.Count(string(strictAfter), `"`+ideWrapperSettingKey+`"`); cnt != 1 {
+		t.Fatalf("expected strict JSON duplicates deduplicated on upsert, got %d:\n%s", cnt, string(strictAfter))
+	}
+
+	// 4. Newly created settings.json must default to 0o600 and leave no temporary files in the directory.
+	newFile := filepath.Join(windsurfDir, "settings.json")
+	if err := upsertIDEWrapperKey(newFile, furciWrapper); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(newFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o600 {
+			t.Fatalf("expected new settings.json mode 0600, got %04o", st.Mode().Perm())
+		}
+	}
+	for _, dir := range []string{codeDir, cursorDir, windsurfDir} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.Name() != "settings.json" {
+				t.Fatalf("leftover temp file in %s: %s", dir, e.Name())
+			}
+		}
 	}
 }
 

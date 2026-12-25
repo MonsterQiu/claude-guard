@@ -21,6 +21,27 @@ setopt ERR_EXIT PIPE_FAIL
 ROOT_DIR="${0:A:h:h}"
 cd "$ROOT_DIR"
 
+DO_BUILD=1
+DO_SIGN_PACKAGE=1
+while (( $# > 0 )); do
+  case "$1" in
+    --build-only)
+      DO_BUILD=1
+      DO_SIGN_PACKAGE=0
+      shift
+      ;;
+    --sign-and-package)
+      DO_BUILD=0
+      DO_SIGN_PACKAGE=1
+      shift
+      ;;
+    *)
+      print -u2 "未知参数: $1（支持 --build-only 或 --sign-and-package）"
+      exit 1
+      ;;
+  esac
+done
+
 SYSO=""
 DMG_STAGE=""
 WINRES_DIR=""
@@ -73,79 +94,76 @@ fi
 if [[ -z "$VERSION" ]]; then
   VERSION="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' mygo.json | head -1)"
 fi
-if [[ ! "$VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+' ]]; then
+if [[ ! "$VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ]]; then
   print -u2 "版本号无效：'$VERSION'（应形如 1.3.0）"
   exit 1
 fi
 LDFLAGS="-s -w -X furci/internal/core.Version=$VERSION"
 print "==> 版本 $VERSION"
 
-# 自动更新（可选）：UPDATE_MANIFEST_URL 为签名清单 latest.json 的 HTTPS 地址，UPDATE_PUBLIC_KEY 为
-# `furci gen-update-key` 生成的公钥。两者都设置时写入二进制，应用即可后台自动更新；
-# 都不设置时应用没有内置更新源。详见 docs/UPDATES.md。
-if [[ -n "${UPDATE_MANIFEST_URL:-}" || -n "${UPDATE_PUBLIC_KEY:-}" ]]; then
-  if [[ -z "${UPDATE_MANIFEST_URL:-}" || -z "${UPDATE_PUBLIC_KEY:-}" ]]; then
-    print -u2 "UPDATE_MANIFEST_URL 与 UPDATE_PUBLIC_KEY 需要同时设置"
-    exit 1
-  fi
-  if [[ "$UPDATE_MANIFEST_URL" != https://* || "$UPDATE_MANIFEST_URL$UPDATE_PUBLIC_KEY" == *[[:space:]\'\"]* ]]; then
-    print -u2 "更新源地址须以 https:// 开头，且地址和公钥里不能有空格或引号"
-    exit 1
-  fi
-  LDFLAGS="$LDFLAGS -X furci/internal/core.BuiltinUpdateURL=$UPDATE_MANIFEST_URL"
-  LDFLAGS="$LDFLAGS -X furci/internal/core.BuiltinUpdatePublicKey=$UPDATE_PUBLIC_KEY"
-  print "==> 内置更新源 $UPDATE_MANIFEST_URL"
-else
-  print "==> 未设置 UPDATE_MANIFEST_URL / UPDATE_PUBLIC_KEY，此版本不含内置更新源"
-fi
-
-# Half a configuration must not pass for none, and an unsigned release for a signed one.
-if [[ -n "${NOTARY_PROFILE:-}${NOTARY_KEYCHAIN:-}" && -z "${CODESIGN_IDENTITY:-}" ]]; then
-  print -u2 "设置了 NOTARY_PROFILE 或 NOTARY_KEYCHAIN，但没有 CODESIGN_IDENTITY：没有签名的应用无法公证"
-  exit 1
-fi
-if [[ -n "${WINDOWS_SIGN_STORETYPE:-}${WINDOWS_SIGN_STOREPASS:-}${WINDOWS_SIGN_KEYSTORE:-}${WINDOWS_SIGN_ALIAS:-}${WINDOWS_SIGN_KEYPASS:-}" ]]; then
-  if [[ -z "${WINDOWS_SIGN_STORETYPE:-}" || -z "${WINDOWS_SIGN_STOREPASS:-}" ]]; then
-    print -u2 "Windows 签名没有设置完整：WINDOWS_SIGN_STORETYPE 与 WINDOWS_SIGN_STOREPASS 都要有，见 docs/SIGNING.md"
-    exit 1
-  fi
-  # Only jsign gets to see these, not the compilers and generators that run before it.
-  typeset +x WINDOWS_SIGN_STOREPASS WINDOWS_SIGN_KEYPASS
-fi
-
-mkdir -p dist
 APP_BUNDLE="dist/Furci.app"
-rm -rf "$APP_BUNDLE"
 
-print "==> [1/5] 编译 macOS Apple Silicon (arm64) 与 Intel (amd64) 通用二进制..."
-CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="$LDFLAGS" -o dist/furci-darwin-arm64 ./cmd/furci
-CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS" -o dist/furci-darwin-amd64 ./cmd/furci
+if (( DO_BUILD )); then
+  # 自动更新（可选）：UPDATE_MANIFEST_URL 为签名清单 latest.json 的 HTTPS 地址，UPDATE_PUBLIC_KEY 为
+  # `furci gen-update-key` 生成的公钥。两者都设置时写入二进制，应用即可后台自动更新；
+  # 都不设置时应用没有内置更新源。详见 docs/UPDATES.md。
+  if [[ -n "${UPDATE_MANIFEST_URL:-}" || -n "${UPDATE_PUBLIC_KEY:-}" ]]; then
+    if [[ -z "${UPDATE_MANIFEST_URL:-}" || -z "${UPDATE_PUBLIC_KEY:-}" ]]; then
+      print -u2 "UPDATE_MANIFEST_URL 与 UPDATE_PUBLIC_KEY 需要同时设置"
+      exit 1
+    fi
+    if [[ "$UPDATE_MANIFEST_URL" != https://* || "$UPDATE_MANIFEST_URL$UPDATE_PUBLIC_KEY" == *[[:space:]\'\"]* ]]; then
+      print -u2 "更新源地址须以 https:// 开头，且地址和公钥里不能有空格或引号"
+      exit 1
+    fi
+    LDFLAGS="$LDFLAGS -X furci/internal/core.BuiltinUpdateURL=$UPDATE_MANIFEST_URL"
+    LDFLAGS="$LDFLAGS -X furci/internal/core.BuiltinUpdatePublicKey=$UPDATE_PUBLIC_KEY"
+    print "==> 内置更新源 $UPDATE_MANIFEST_URL"
+  else
+    print "==> 未设置 UPDATE_MANIFEST_URL / UPDATE_PUBLIC_KEY，此版本不含内置更新源"
+  fi
 
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-/usr/bin/lipo -create -output "$APP_BUNDLE/Contents/MacOS/Furci" \
-  dist/furci-darwin-arm64 dist/furci-darwin-amd64
+  if [[ -n "${WINDOWS_SIGN_STORETYPE:-}${WINDOWS_SIGN_STOREPASS:-}${WINDOWS_SIGN_KEYSTORE:-}${WINDOWS_SIGN_ALIAS:-}${WINDOWS_SIGN_KEYPASS:-}" ]]; then
+    if [[ -z "${WINDOWS_SIGN_STORETYPE:-}" || -z "${WINDOWS_SIGN_STOREPASS:-}" ]]; then
+      print -u2 "Windows 签名没有设置完整：WINDOWS_SIGN_STORETYPE 与 WINDOWS_SIGN_STOREPASS 都要有，见 docs/SIGNING.md"
+      exit 1
+    fi
+    # Only jsign gets to see these, not the compilers and generators that run before it.
+    typeset +x WINDOWS_SIGN_STOREPASS WINDOWS_SIGN_KEYPASS
+  fi
 
-# 应用图标（用宿主机架构运行，Apple Silicon 与 Intel Mac 都可打包）：每个尺寸都从矢量直接绘制，
-# 小尺寸会加粗线条，不靠缩小 1024 的图
-ICON_PNG="dist/icon-1024.png"
-go build -o dist/render-icon ./cmd/furci
-dist/render-icon --render-icon "$ICON_PNG" 1024
+  mkdir -p dist
+  rm -rf "$APP_BUNDLE"
 
-ICONSET_DIR="dist/AppIcon.iconset"
-rm -rf "$ICONSET_DIR" && mkdir -p "$ICONSET_DIR"
-for sz in 16 32 128 256 512; do
-  dist/render-icon --render-icon "$ICONSET_DIR/icon_${sz}x${sz}.png" $sz
-  dist/render-icon --render-icon "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" $(( sz * 2 ))
-done
-WINRES_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cg-winres.XXXXXX")"
-for sz in 16 32 48 64 256; do
-  dist/render-icon --render-icon "$WINRES_DIR/icon-${sz}.png" $sz
-done
-rm -f dist/render-icon
-/usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-rm -rf "$ICONSET_DIR"
+  print "==> [1/5] 编译 macOS Apple Silicon (arm64) 与 Intel (amd64) 通用二进制..."
+  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="$LDFLAGS" -o dist/furci-darwin-arm64 ./cmd/furci
+  CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS" -o dist/furci-darwin-amd64 ./cmd/furci
 
-cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
+  mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+  /usr/bin/lipo -create -output "$APP_BUNDLE/Contents/MacOS/Furci" \
+    dist/furci-darwin-arm64 dist/furci-darwin-amd64
+
+  # 应用图标（用宿主机架构运行，Apple Silicon 与 Intel Mac 都可打包）：每个尺寸都从矢量直接绘制，
+  # 小尺寸会加粗线条，不靠缩小 1024 的图
+  ICON_PNG="dist/icon-1024.png"
+  go build -o dist/render-icon ./cmd/furci
+  dist/render-icon --render-icon "$ICON_PNG" 1024
+
+  ICONSET_DIR="dist/AppIcon.iconset"
+  rm -rf "$ICONSET_DIR" && mkdir -p "$ICONSET_DIR"
+  for sz in 16 32 128 256 512; do
+    dist/render-icon --render-icon "$ICONSET_DIR/icon_${sz}x${sz}.png" $sz
+    dist/render-icon --render-icon "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" $(( sz * 2 ))
+  done
+  WINRES_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cg-winres.XXXXXX")"
+  for sz in 16 32 48 64 256; do
+    dist/render-icon --render-icon "$WINRES_DIR/icon-${sz}.png" $sz
+  done
+  rm -f dist/render-icon
+  /usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+  rm -rf "$ICONSET_DIR"
+
+  cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -176,19 +194,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-print "==> [2/5] 签名 macOS 应用..."
-if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
-  # No --deep: the bundle holds no other code, and Apple deprecates it for signing. No entitlements:
-  # the app makes no executable memory and loads no libraries but the system's.
-  /usr/bin/codesign --force --options runtime --timestamp -s "$CODESIGN_IDENTITY" "$APP_BUNDLE"
-else
-  print "    未设置 CODESIGN_IDENTITY，使用临时签名"
-  /usr/bin/codesign --force --deep -s - "$APP_BUNDLE"
-fi
-
-print "==> [3/5] 交叉编译 Windows 64 位桌面版 (.exe，内嵌多尺寸加粗图标、版本信息与 DPI 清单)..."
-SYSO="cmd/furci/rsrc_windows_amd64.syso"
-cat > "$WINRES_DIR/winres.json" <<EOF
+  print "==> [2/5] 交叉编译 Windows 64 位桌面版 (.exe，内嵌多尺寸加粗图标、版本信息与 DPI 清单)..."
+  SYSO="cmd/furci/rsrc_windows_amd64.syso"
+  cat > "$WINRES_DIR/winres.json" <<EOF
 {
   "RT_GROUP_ICON": {
     "#1": {
@@ -232,52 +240,60 @@ cat > "$WINRES_DIR/winres.json" <<EOF
   }
 }
 EOF
-go run github.com/tc-hib/go-winres@v0.3.3 make \
-  --in "$WINRES_DIR/winres.json" \
-  --arch amd64 \
-  --product-version "$VERSION" --file-version "$VERSION" \
-  --out cmd/furci/rsrc
-rm -f dist/Furci-windows-amd64.exe
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS -H=windowsgui" -o dist/Furci.exe ./cmd/furci
-rm -f "$SYSO"
-SYSO=""
-rm -rf "$WINRES_DIR"
-WINRES_DIR=""
+  if [[ -n "${GO_WINRES_BIN:-}" && -x "$GO_WINRES_BIN" ]]; then
+    "$GO_WINRES_BIN" make \
+      --in "$WINRES_DIR/winres.json" \
+      --arch amd64 \
+      --product-version "$VERSION" --file-version "$VERSION" \
+      --out cmd/furci/rsrc
+  else
+    go run github.com/tc-hib/go-winres@v0.3.3 make \
+      --in "$WINRES_DIR/winres.json" \
+      --arch amd64 \
+      --product-version "$VERSION" --file-version "$VERSION" \
+      --out cmd/furci/rsrc
+  fi
+  rm -f dist/Furci-windows-amd64.exe
+  CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS -H=windowsgui" -o dist/Furci.exe ./cmd/furci
+  rm -f "$SYSO"
+  SYSO=""
+  rm -rf "$WINRES_DIR"
+  WINRES_DIR=""
 
-if [[ -n "${WINDOWS_SIGN_STORETYPE:-}" ]]; then
-  print "    签名 Furci.exe..."
-  # From Maven Central, where a published file never changes; jsign's own release has the same one.
-  JSIGN_VERSION="7.7"
-  JSIGN_SHA256="61045bff112a523422fc0a8aa90b45c3606666608ad07b180809adc25dea4db1"
-  JSIGN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cg-jsign.XXXXXX")"
-  /usr/bin/curl -fsSL --retry 3 -o "$JSIGN_DIR/jsign.jar" \
-    "https://repo1.maven.org/maven2/net/jsign/jsign/$JSIGN_VERSION/jsign-$JSIGN_VERSION.jar"
-  print -r -- "$JSIGN_SHA256  $JSIGN_DIR/jsign.jar" | /usr/bin/shasum -a 256 -c - >/dev/null
-  JSIGN_ARGS=(--storetype "$WINDOWS_SIGN_STORETYPE" --storepass env:WINDOWS_SIGN_STOREPASS)
-  if [[ -n "${WINDOWS_SIGN_KEYSTORE:-}" ]]; then
-    JSIGN_ARGS+=(--keystore "$WINDOWS_SIGN_KEYSTORE")
-  fi
-  if [[ -n "${WINDOWS_SIGN_ALIAS:-}" ]]; then
-    JSIGN_ARGS+=(--alias "$WINDOWS_SIGN_ALIAS")
-  fi
-  if [[ -n "${WINDOWS_SIGN_KEYPASS:-}" ]]; then
-    JSIGN_ARGS+=(--keypass env:WINDOWS_SIGN_KEYPASS)
-  fi
-  # The timestamp keeps the signature valid after the certificate has expired. --replace, because go
-  # leaves the signed file of an earlier run in place when nothing has changed.
-  WINDOWS_SIGN_STOREPASS="$WINDOWS_SIGN_STOREPASS" WINDOWS_SIGN_KEYPASS="${WINDOWS_SIGN_KEYPASS:-}" \
-    java -jar "$JSIGN_DIR/jsign.jar" "${JSIGN_ARGS[@]}" --name Furci --replace \
-    --tsaurl http://timestamp.digicert.com,http://timestamp.sectigo.com --tsmode RFC3161 dist/Furci.exe || {
-    print -u2 "Furci.exe 签名失败。原因见上面 jsign 的说明，处理办法见 docs/SIGNING.md"
-    exit 1
-  }
-  # jsign signs just as well with a certificate that has expired or that nobody trusts. The roots of
-  # macOS stand in for those of Windows. In Java, because the openssl of macOS rejects Certum's root
-  # for the format of its dates.
-  cp dist/Furci.exe "$JSIGN_DIR/Furci.exe"
-  java -jar "$JSIGN_DIR/jsign.jar" extract "$JSIGN_DIR/Furci.exe" >/dev/null
-  /usr/bin/security find-certificate -a -p /System/Library/Keychains/SystemRootCertificates.keychain > "$JSIGN_DIR/roots.pem"
-  cat > "$JSIGN_DIR/CheckChain.java" <<'EOF'
+  if [[ -n "${WINDOWS_SIGN_STORETYPE:-}" ]]; then
+    print "    签名 Furci.exe..."
+    # From Maven Central, where a published file never changes; jsign's own release has the same one.
+    JSIGN_VERSION="7.7"
+    JSIGN_SHA256="61045bff112a523422fc0a8aa90b45c3606666608ad07b180809adc25dea4db1"
+    JSIGN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cg-jsign.XXXXXX")"
+    /usr/bin/curl -fsSL --retry 3 -o "$JSIGN_DIR/jsign.jar" \
+      "https://repo1.maven.org/maven2/net/jsign/jsign/$JSIGN_VERSION/jsign-$JSIGN_VERSION.jar"
+    print -r -- "$JSIGN_SHA256  $JSIGN_DIR/jsign.jar" | /usr/bin/shasum -a 256 -c - >/dev/null
+    JSIGN_ARGS=(--storetype "$WINDOWS_SIGN_STORETYPE" --storepass env:WINDOWS_SIGN_STOREPASS)
+    if [[ -n "${WINDOWS_SIGN_KEYSTORE:-}" ]]; then
+      JSIGN_ARGS+=(--keystore "$WINDOWS_SIGN_KEYSTORE")
+    fi
+    if [[ -n "${WINDOWS_SIGN_ALIAS:-}" ]]; then
+      JSIGN_ARGS+=(--alias "$WINDOWS_SIGN_ALIAS")
+    fi
+    if [[ -n "${WINDOWS_SIGN_KEYPASS:-}" ]]; then
+      JSIGN_ARGS+=(--keypass env:WINDOWS_SIGN_KEYPASS)
+    fi
+    # The timestamp keeps the signature valid after the certificate has expired. --replace, because go
+    # leaves the signed file of an earlier run in place when nothing has changed.
+    WINDOWS_SIGN_STOREPASS="$WINDOWS_SIGN_STOREPASS" WINDOWS_SIGN_KEYPASS="${WINDOWS_SIGN_KEYPASS:-}" \
+      java -jar "$JSIGN_DIR/jsign.jar" "${JSIGN_ARGS[@]}" --name Furci --replace \
+      --tsaurl http://timestamp.digicert.com,http://timestamp.sectigo.com --tsmode RFC3161 dist/Furci.exe || {
+      print -u2 "Furci.exe 签名失败。原因见上面 jsign 的说明，处理办法见 docs/SIGNING.md"
+      exit 1
+    }
+    # jsign signs just as well with a certificate that has expired or that nobody trusts. The roots of
+    # macOS stand in for those of Windows. In Java, because the openssl of macOS rejects Certum's root
+    # for the format of its dates.
+    cp dist/Furci.exe "$JSIGN_DIR/Furci.exe"
+    java -jar "$JSIGN_DIR/jsign.jar" extract "$JSIGN_DIR/Furci.exe" >/dev/null
+    /usr/bin/security find-certificate -a -p /System/Library/Keychains/SystemRootCertificates.keychain > "$JSIGN_DIR/roots.pem"
+    cat > "$JSIGN_DIR/CheckChain.java" <<'EOF'
 import java.io.FileInputStream;
 import java.security.cert.*;
 import java.util.*;
@@ -300,12 +316,38 @@ class CheckChain {
   }
 }
 EOF
-  java "$JSIGN_DIR/CheckChain.java" "$JSIGN_DIR/roots.pem" "$JSIGN_DIR/Furci.exe.sig" || {
-    print -u2 "Furci.exe 的签名证书不能用：它过期了，或者不是 Windows 信任的机构发的。处理办法见 docs/SIGNING.md"
-    exit 1
-  }
-  rm -rf "$JSIGN_DIR"
-  JSIGN_DIR=""
+    java "$JSIGN_DIR/CheckChain.java" "$JSIGN_DIR/roots.pem" "$JSIGN_DIR/Furci.exe.sig" || {
+      print -u2 "Furci.exe 的签名证书不能用：它过期了，或者不是 Windows 信任的机构发的。处理办法见 docs/SIGNING.md"
+      exit 1
+    }
+    rm -rf "$JSIGN_DIR"
+    JSIGN_DIR=""
+  fi
+fi
+
+if (( ! DO_SIGN_PACKAGE )); then
+  print "==> 构建阶段完成（--build-only）"
+  exit 0
+fi
+
+# Half a configuration must not pass for none, and an unsigned release for a signed one.
+if [[ -n "${NOTARY_PROFILE:-}${NOTARY_KEYCHAIN:-}" && -z "${CODESIGN_IDENTITY:-}" ]]; then
+  print -u2 "设置了 NOTARY_PROFILE 或 NOTARY_KEYCHAIN，但没有 CODESIGN_IDENTITY：没有签名的应用无法公证"
+  exit 1
+fi
+if [[ ! -x "$APP_BUNDLE/Contents/MacOS/Furci" || ! -f dist/Furci.exe ]]; then
+  print -u2 "缺少预构建产物（$APP_BUNDLE 或 dist/Furci.exe），请先运行 --build-only"
+  exit 1
+fi
+
+print "==> [3/5] 签名 macOS 应用..."
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+  # No --deep: the bundle holds no other code, and Apple deprecates it for signing. No entitlements:
+  # the app makes no executable memory and loads no libraries but the system's.
+  /usr/bin/codesign --force --options runtime --timestamp -s "$CODESIGN_IDENTITY" "$APP_BUNDLE"
+else
+  print "    未设置 CODESIGN_IDENTITY，使用临时签名"
+  /usr/bin/codesign --force --deep -s - "$APP_BUNDLE"
 fi
 
 print "==> [4/5] 生成 macOS 拖拽镜像 (.dmg) 与双端压缩包 (.zip)..."

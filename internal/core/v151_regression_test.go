@@ -316,6 +316,10 @@ func TestV151_ZeroByteBlackholeBreakerSequentialAndRecovery(t *testing.T) {
 }
 
 func startTestSOCKS5Proxy(t *testing.T, hits *atomic.Int32) int {
+	return startTestSOCKS5ProxyRewrite(t, hits, nil)
+}
+
+func startTestSOCKS5ProxyRewrite(t *testing.T, hits *atomic.Int32, rewrite map[string]string) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -364,7 +368,11 @@ func startTestSOCKS5Proxy(t *testing.T, hits *atomic.Int32) int {
 				var pb [2]byte
 				_, _ = io.ReadFull(conn, pb[:])
 				port := binary.BigEndian.Uint16(pb[:])
-				dst, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+				dialAddr := net.JoinHostPort(host, strconv.Itoa(int(port)))
+				if mapped, ok := rewrite[dialAddr]; ok {
+					dialAddr = mapped
+				}
+				dst, err := net.Dial("tcp", dialAddr)
 				if err != nil {
 					_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 					return
@@ -408,7 +416,9 @@ func TestV151_ManualPortPinningAndSourcePriority(t *testing.T) {
 	go serveMockHTTPConnectProxy(&countingListener{Listener: sysLn, accepted: &sysHTTPHits}, "", "")
 	sysPort := sysLn.Addr().(*net.TCPAddr).Port
 
-	pinnedSocksPort := startTestSOCKS5Proxy(t, &pinnedSocksHits)
+	pinnedSocksPort := startTestSOCKS5ProxyRewrite(t, &pinnedSocksHits, map[string]string{
+		"pinned.example:80": strings.TrimPrefix(target.URL, "http://"),
+	})
 
 	origPorts := CommonProxyPorts
 	CommonProxyPorts = []int{scanPort}
@@ -464,7 +474,7 @@ func TestV151_ManualPortPinningAndSourcePriority(t *testing.T) {
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true},
 		Timeout:   3 * time.Second,
 	}
-	resp, err := client.Get(target.URL)
+	resp, err := client.Get("http://pinned.example/")
 	if err != nil {
 		t.Fatalf("GET via pinned SOCKS5 gateway failed: %v", err)
 	}
@@ -486,7 +496,7 @@ func TestV151_ManualPortPinningAndSourcePriority(t *testing.T) {
 	if gw.isLocalProxyBackedOff("127.0.0.1:9999") {
 		t.Fatal("SetPinManualPort with changed port did not call ForgetLocalProxy")
 	}
-	if resp2, err := client.Get(target.URL); err == nil {
+	if resp2, err := client.Get("http://pinned.example/"); err == nil {
 		_ = resp2.Body.Close()
 		if resp2.StatusCode == http.StatusOK {
 			t.Fatal("expected request to fail when pinned port is down (must not fail over to sys/scan ports)")
@@ -524,14 +534,16 @@ func TestV151_FailClosedTOCTOUAndActiveTunnelCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer upLn.Close()
-	go serveMockHTTPConnectProxy(upLn, "", "")
-
 	var wsServerSawReq atomic.Bool
 	wsLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer wsLn.Close()
+	go serveMockHTTPConnectProxyRewrite(upLn, "", "", map[string]string{
+		"echo.example:443": echoLn.Addr().String(),
+		"ws.example:80":    wsLn.Addr().String(),
+	})
 	go func() {
 		for {
 			c, err := wsLn.Accept()
@@ -588,7 +600,7 @@ func TestV151_FailClosedTOCTOUAndActiveTunnelCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cOpen.Close()
-	echoAddr := echoLn.Addr().String()
+	echoAddr := "echo.example:443"
 	_, _ = io.WriteString(cOpen, fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", echoAddr, echoAddr))
 	respOpen, err := http.ReadResponse(bufio.NewReader(cOpen), &http.Request{Method: http.MethodConnect})
 	if err != nil || respOpen.StatusCode != http.StatusOK {
@@ -652,7 +664,7 @@ func TestV151_FailClosedTOCTOUAndActiveTunnelCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cWS.Close()
-	wsAddr := wsLn.Addr().String()
+	wsAddr := "ws.example"
 	_, _ = io.WriteString(cWS, fmt.Sprintf(
 		"GET http://%s/mcp HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
 		wsAddr, wsAddr,
@@ -831,12 +843,16 @@ func TestV151_LocalGatewayInvalidatesStaleRegistryOnAllFail(t *testing.T) {
 	}))
 	defer target.Close()
 
+	targetAddr := strings.TrimPrefix(target.URL, "http://")
+
 	// Proxy A starts healthy and will be closed mid-test.
 	lnA, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	go serveMockHTTPConnectProxy(lnA, "", "")
+	go serveMockHTTPConnectProxyRewrite(lnA, "", "", map[string]string{
+		"recover.example:80": targetAddr,
+	})
 	portA := lnA.Addr().(*net.TCPAddr).Port
 
 	// Port B initially responds 404 (filtered out as non-proxy so registry caches ONLY [portA]),
@@ -868,7 +884,11 @@ func TestV151_LocalGatewayInvalidatesStaleRegistryOnAllFail(t *testing.T) {
 					_, _ = io.WriteString(conn, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
 					return
 				}
-				dst, err := net.DialTimeout("tcp", req.Host, 2*time.Second)
+				dialAddr := req.Host
+				if dialAddr == "recover.example:80" {
+					dialAddr = targetAddr
+				}
+				dst, err := net.DialTimeout("tcp", dialAddr, 2*time.Second)
 				if err != nil {
 					_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
 					return
@@ -900,7 +920,7 @@ func TestV151_LocalGatewayInvalidatesStaleRegistryOnAllFail(t *testing.T) {
 	}
 
 	// 1. Initial request succeeds via portA and caches ONLY [portA] for 10s (same candidate key).
-	resp1, err := client.Get(target.URL)
+	resp1, err := client.Get("http://recover.example/")
 	if err != nil {
 		t.Fatalf("initial GET via portA failed: %v", err)
 	}
@@ -915,7 +935,7 @@ func TestV151_LocalGatewayInvalidatesStaleRegistryOnAllFail(t *testing.T) {
 	proxyBEnabled.Store(true)
 
 	// Request 2 fails against stale cached [portA] and triggers registry.Invalidate().
-	if resp2, err := client.Get(target.URL); err == nil {
+	if resp2, err := client.Get("http://recover.example/"); err == nil {
 		_ = resp2.Body.Close()
 		if resp2.StatusCode == http.StatusOK {
 			t.Fatal("expected request 2 to fail when only cached portA closed")
@@ -923,7 +943,7 @@ func TestV151_LocalGatewayInvalidatesStaleRegistryOnAllFail(t *testing.T) {
 	}
 
 	// 3. Request 3 runs immediately (well inside 10s registryHitTTL) and MUST discover portB right away!
-	resp3, err := client.Get(target.URL)
+	resp3, err := client.Get("http://recover.example/")
 	if err != nil {
 		t.Fatalf("request 3 after stale registry invalidation failed: %v", err)
 	}
@@ -1578,7 +1598,9 @@ func TestV151_HandlePlainHTTPSoftBlock503AndTrackedCloseAllTunnels(t *testing.T)
 		t.Fatal(err)
 	}
 	defer upLn.Close()
-	go serveMockHTTPConnectProxy(upLn, "", "")
+	go serveMockHTTPConnectProxyRewrite(upLn, "", "", map[string]string{
+		"sse.example:80": strings.TrimPrefix(sseSrv.URL, "http://"),
+	})
 
 	dialEntered := make(chan struct{}, 4)
 	var gateMu sync.Mutex
@@ -1627,7 +1649,7 @@ func TestV151_HandlePlainHTTPSoftBlock503AndTrackedCloseAllTunnels(t *testing.T)
 	respCh := make(chan *http.Response, 1)
 	errCh := make(chan error, 1)
 	go func() {
-		resp, err := client.Get(sseSrv.URL)
+		resp, err := client.Get("http://sse.example/")
 		if err != nil {
 			errCh <- err
 			return
@@ -1668,7 +1690,7 @@ func TestV151_HandlePlainHTTPSoftBlock503AndTrackedCloseAllTunnels(t *testing.T)
 
 	// 2. Active plain HTTP SSE stream is tracked in openTunnels and severed immediately by CloseAllTunnels().
 	relay.SetSoftBlocked(false, "")
-	resp2, err := client.Get(sseSrv.URL)
+	resp2, err := client.Get("http://sse.example/")
 	if err != nil {
 		t.Fatalf("SSE GET failed: %v", err)
 	}

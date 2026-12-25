@@ -61,6 +61,55 @@ type remoteSubscriptionEnvelope struct {
 	Token string `json:"token"`
 }
 
+const (
+	maxSubscriptionResponseBytes = 64 * 1024
+)
+
+func isPrivateOrLocalRedirectHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return true
+	}
+	if isLoopbackHost(h) {
+		return true
+	}
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") && len(h) > 2 {
+		h = strings.TrimSpace(h[1 : len(h)-1])
+	}
+	if idx := strings.IndexByte(h, '%'); idx >= 0 {
+		h = h[:idx]
+	}
+	h = strings.TrimRight(strings.ToLower(strings.TrimSpace(h)), ".")
+	if ip, ok := parseAndNormalizeIP(h); ok {
+		return ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate()
+	}
+	return false
+}
+
+func checkSubscriptionRedirect(req *http.Request, via []*http.Request, origLoopback bool) error {
+	if len(via) >= 10 {
+		return errors.New("远程订阅重定向次数过多")
+	}
+	if req.URL == nil || req.URL.Hostname() == "" {
+		return errors.New("远程订阅重定向目标无效")
+	}
+	if req.URL.User != nil {
+		return errors.New("远程订阅重定向不允许内嵌凭据")
+	}
+	if req.URL.Scheme != "https" && !(req.URL.Scheme == "http" && origLoopback && isLoopbackHost(req.URL.Hostname())) {
+		return errors.New("远程订阅禁止重定向降级为非 HTTPS 协议")
+	}
+	for _, prev := range via {
+		if prev.URL != nil && prev.URL.Scheme == "https" && req.URL.Scheme != "https" {
+			return errors.New("远程订阅禁止从 HTTPS 降级重定向至 HTTP")
+		}
+	}
+	if !origLoopback && isPrivateOrLocalRedirectHost(req.URL.Hostname()) {
+		return errors.New("远程订阅禁止重定向至本地或内网地址")
+	}
+	return nil
+}
+
 // FetchRemoteSubscription fetches a remote activation payload ("cg1://..." plain text or {"token":"cg1://..."} JSON)
 // using 127.0.0.1:localProxyPort when localProxyPort > 0 (or direct when <= 0) with a 5-second timeout.
 func FetchRemoteSubscription(ctx context.Context, subURL string, localProxyPort int) (TokenPayload, error) {
@@ -69,8 +118,15 @@ func FetchRemoteSubscription(ctx context.Context, subURL string, localProxyPort 
 		return TokenPayload{}, fmt.Errorf("远程订阅地址为空")
 	}
 	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+	if err != nil || u.Hostname() == "" {
 		return TokenPayload{}, fmt.Errorf("远程订阅地址无效（需为 HTTPS 链接）")
+	}
+	if u.User != nil {
+		return TokenPayload{}, fmt.Errorf("远程订阅地址不允许内嵌账号密码凭据")
+	}
+	origLoopback := isLoopbackHost(u.Hostname())
+	if u.Scheme != "https" && !(u.Scheme == "http" && origLoopback) {
+		return TokenPayload{}, fmt.Errorf("远程订阅地址必须使用 HTTPS 协议")
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -94,6 +150,9 @@ func FetchRemoteSubscription(ctx context.Context, subURL string, localProxyPort 
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   5 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return checkSubscriptionRedirect(req, via, origLoopback)
+		},
 	}
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
@@ -113,9 +172,12 @@ func FetchRemoteSubscription(ctx context.Context, subURL string, localProxyPort 
 		return TokenPayload{}, fmt.Errorf("远程订阅返回异常状态码 (%d)", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSubscriptionResponseBytes+1))
 	if err != nil {
 		return TokenPayload{}, fmt.Errorf("读取远程订阅响应失败: %w", err)
+	}
+	if len(body) > maxSubscriptionResponseBytes {
+		return TokenPayload{}, fmt.Errorf("远程订阅响应体积超出安全上限 (64 KiB)")
 	}
 
 	trimmed := strings.TrimSpace(string(body))

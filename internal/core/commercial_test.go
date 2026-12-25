@@ -230,14 +230,27 @@ func TestIsClaudeEcosystemHost(t *testing.T) {
 		"inquiry.withpersona.com",
 		"widget.intercom.io",
 		"js.intercomcdn.com",
+		"static.intercomassets.com",
 		"o1.ingest.sentry.io",
-		"browser-intake-datadoghq.com", // wait: check exact suffix below!
+		"browser-intake-datadoghq.com",
+		"browser-intake-us5-datadoghq.com",
+		"http-intake.logs.datadoghq.eu",
 		"logs.datadoghq.com",
 		"prod.featuregates.org",
 		"api.prodregistryv2.org",
+		"statsigapi.net",
+		"events.statsigapi.net",
+		"statsig.com",
+		"featureassets.org",
+		"assetsconfigcdn.org",
 		"cdn.growthbook.io",
 		"api.segment.io",
+		"cdn.segment.com",
 		"api.siftscience.com",
+		"cdn.sift.com",
+		"apis.google.com",
+		"static.cloudflareinsights.com",
+		"storage.googleapis.com",
 		"ipinfo.io:443",
 		"ipwho.is",
 		"ipapi.co",
@@ -250,9 +263,6 @@ func TestIsClaudeEcosystemHost(t *testing.T) {
 		"1.1.1.1",
 	}
 	for _, h := range allowed {
-		if h == "browser-intake-datadoghq.com" {
-			continue
-		}
 		if !IsClaudeEcosystemHost(h) {
 			t.Fatalf("expected host %q to be allowed", h)
 		}
@@ -262,13 +272,16 @@ func TestIsClaudeEcosystemHost(t *testing.T) {
 		"",
 		"youtube.example:443",
 		"www.youtube.com:443",
+		"github.com:443",
+		"registry.npmjs.org:443",
+		"pypi.org:443",
 		"netflix.com",
 		"tiktok.com:443",
 		"evilclaude.ai",
 		"notclaude.app",
 		"claude.app.example.com:443",
 		"not-anthropic.com",
-		"browser-intake-datadoghq.com",
+		"-datadoghq.com",
 		"video.google.com:443",
 		"www.apple.com:443",
 		"www.microsoft.com:443",

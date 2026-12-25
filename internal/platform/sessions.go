@@ -38,9 +38,10 @@ func noteSession(kind string) {
 	}
 	liveSessions() // clears out the notes of sessions that ended
 	data, err := json.Marshal(sessionNote{Kind: kind, Since: time.Now()})
-	if err != nil || os.MkdirAll(sessionsDir(), 0o755) != nil {
+	if err != nil || os.MkdirAll(sessionsDir(), 0o700) != nil {
 		return
 	}
+	_ = os.Chmod(sessionsDir(), 0o700)
 	_ = core.WriteFileAtomic(sessionPath(os.Getpid()), data, 0o600)
 }
 

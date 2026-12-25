@@ -331,13 +331,16 @@ func probeHTTPProxyEndpoint(ctx context.Context, host string, port int, closedTa
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopCancel()
 
+	if !isValidConnectHostPort(closedTarget) {
+		return httpProbeOutcome{tcpOpen: true}
+	}
 	reqLine := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", closedTarget, closedTarget)
 	if _, err := io.WriteString(conn, reqLine); err != nil {
 		return httpProbeOutcome{tcpOpen: true}
 	}
 
 	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	resp, err := readBoundedHTTPConnectResponse(br)
 	if err != nil {
 		return httpProbeOutcome{tcpOpen: true}
 	}

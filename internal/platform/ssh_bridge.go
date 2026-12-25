@@ -82,10 +82,17 @@ func EnsureDarwinSandboxSSHShims(furciCoreExe string) error {
 		}
 	}
 
-	dir := SandboxBinDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	homeDir := core.HomeDir()
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		return err
 	}
+	_ = os.Chmod(homeDir, 0o700)
+
+	dir := SandboxBinDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	_ = os.Chmod(dir, 0o700)
 
 	quotedExe := posixSingleQuote(exe)
 	for _, tool := range sshSandboxTools {
@@ -248,11 +255,11 @@ func parseProxyConnectArgs(args []string) (proxyPort int, proxyProto, host, targ
 	}
 
 	if len(pos) != 2 {
-		return 0, "", "", "", errors.New("usage: __proxy-connect --port <p> [--proto <http|socks5>] <host> <port>")
+		return 0, "", "", "", errors.New("usage: __proxy-connect --port <p> [--proto <http|socks5>] -- <host> <port>")
 	}
 	host = trimHostBrackets(strings.TrimSpace(pos[0]))
 	targetPort = strings.TrimSpace(pos[1])
-	if host == "" || targetPort == "" || strings.ContainsAny(host, "\r\n \t\x00") || strings.ContainsAny(targetPort, "\r\n \t\x00") {
+	if !isValidProxyConnectHost(host) || !isValidProxyConnectPort(targetPort) {
 		return 0, "", "", "", errors.New("invalid target host or port")
 	}
 
@@ -282,6 +289,50 @@ func trimHostBrackets(host string) string {
 		return host[1 : len(host)-1]
 	}
 	return host
+}
+
+func isValidProxyConnectHost(host string) bool {
+	if len(host) == 0 || len(host) > 255 {
+		return false
+	}
+	if strings.HasPrefix(host, "-") {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c >= 0x7f {
+			return false
+		}
+		switch c {
+		case '/', '?', '#', '@', '\\':
+			return false
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return true
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		isDigit := c >= '0' && c <= '9'
+		if !(isAlpha || isDigit || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidProxyConnectPort(port string) bool {
+	if len(port) == 0 || len(port) > 5 {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
 }
 
 func isSSHLoopbackHost(host string) bool {
@@ -485,7 +536,7 @@ func buildSSHWrapArgs(tool, realTool, selfExe string, proxyPort int, proxyProto 
 		if sshConfigHasProxy(realTool, toolArgs) {
 			return toolArgs
 		}
-		proxyCmd := fmt.Sprintf("%s __proxy-connect --port %d --proto %s %%h %%p", sshProxyCommandQuote(selfExe), proxyPort, proxyProto)
+		proxyCmd := fmt.Sprintf("%s __proxy-connect --port %d --proto %s -- %%h %%p", sshProxyCommandQuote(selfExe), proxyPort, proxyProto)
 		out := make([]string, 0, len(toolArgs)+2)
 		out = append(out, "-o", "ProxyCommand="+proxyCmd)
 		out = append(out, toolArgs...)
@@ -581,22 +632,62 @@ func scpOrSFTPHasCustomSSH(tool string, args []string) bool {
 }
 
 func isSSHProxyOption(opt string, checkJump bool) bool {
-	s := strings.TrimLeft(strings.TrimSpace(opt), `"'`)
+	s := strings.TrimSpace(opt)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	} else {
+		s = strings.TrimLeft(s, `"'`)
+	}
 	lower := strings.ToLower(s)
-	matches := func(key string) bool {
+	matchesNonEmpty := func(key string) bool {
 		if !strings.HasPrefix(lower, key) || len(lower) <= len(key) {
 			return false
 		}
 		next := lower[len(key)]
-		return next == '=' || next == ' ' || next == '\t'
+		if next != '=' && next != ' ' && next != '\t' {
+			return false
+		}
+		val := strings.TrimSpace(s[len(key)+1:])
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = strings.TrimSpace(val[1 : len(val)-1])
+		}
+		return val != "" && !strings.EqualFold(val, "none")
 	}
-	if matches("proxycommand") {
+	if matchesNonEmpty("proxycommand") {
 		return true
 	}
-	return checkJump && matches("proxyjump")
+	return checkJump && matchesNonEmpty("proxyjump")
+}
+
+func sshArgsHasCustomConfigFile(args []string) bool {
+	const sshArgOpts = "BbcDEeFIiJLlmOopPQRSwW"
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || !strings.HasPrefix(arg, "-") || arg == "-" {
+			break
+		}
+		for j := 1; j < len(arg); j++ {
+			ch := arg[j]
+			if ch == 'F' {
+				return true
+			}
+			if strings.IndexByte(sshArgOpts, ch) >= 0 {
+				if j+1 == len(arg) && i+1 < len(args) {
+					i++
+				}
+				break
+			}
+		}
+	}
+	return false
 }
 
 func sshConfigHasProxy(realSSH string, args []string) bool {
+	// Never invoke `ssh -G` when the caller supplies a custom `-F <file>` config,
+	// because OpenSSH evaluates `Match exec` directives even under `-G`.
+	if sshArgsHasCustomConfigFile(args) {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), sshConfigInspectTimeout)
 	defer cancel()
 
@@ -639,11 +730,16 @@ func findRealSSHToolInPath(tool, pathEnv, sandboxDir, binDir, selfExe string) st
 	binClean := filepath.Clean(binDir)
 	sandboxReal := canonicalPath(sandboxDir)
 	binReal := canonicalPath(binDir)
+	sandboxInfo, _ := os.Stat(sandboxDir)
+	binInfo, _ := os.Stat(binDir)
+	wrapperInfo, _ := os.Stat(filepath.Join(sandboxDir, tool))
 	selfClean := ""
 	selfReal := ""
+	var selfInfo os.FileInfo
 	if strings.TrimSpace(selfExe) != "" {
 		selfClean = filepath.Clean(selfExe)
 		selfReal = canonicalPath(selfExe)
+		selfInfo, _ = os.Stat(selfExe)
 	}
 
 	isExcludedDir := func(dir string) bool {
@@ -652,10 +748,21 @@ func findRealSSHToolInPath(tool, pathEnv, sandboxDir, binDir, selfExe string) st
 			return true
 		}
 		r := canonicalPath(dir)
-		return (sandboxReal != "" && r == sandboxReal) || (binReal != "" && r == binReal)
+		if (sandboxReal != "" && r == sandboxReal) || (binReal != "" && r == binReal) {
+			return true
+		}
+		if dirInfo, err := os.Stat(dir); err == nil {
+			if sandboxInfo != nil && os.SameFile(dirInfo, sandboxInfo) {
+				return true
+			}
+			if binInfo != nil && os.SameFile(dirInfo, binInfo) {
+				return true
+			}
+		}
+		return false
 	}
 
-	isExcludedFile := func(cand string) bool {
+	isExcludedFile := func(cand string, candInfo os.FileInfo) bool {
 		c := filepath.Clean(cand)
 		if selfClean != "" && c == selfClean {
 			return true
@@ -667,26 +774,36 @@ func findRealSSHToolInPath(tool, pathEnv, sandboxDir, binDir, selfExe string) st
 		if pathWithinDir(r, sandboxReal) || pathWithinDir(r, binReal) {
 			return true
 		}
+		if candInfo != nil {
+			if selfInfo != nil && os.SameFile(candInfo, selfInfo) {
+				return true
+			}
+			if wrapperInfo != nil && os.SameFile(candInfo, wrapperInfo) {
+				return true
+			}
+		}
 		return false
 	}
 
-	isExecutableFile := func(cand string) bool {
+	statExecutableFile := func(cand string) (os.FileInfo, bool) {
 		info, err := os.Stat(cand)
 		if err != nil || info.IsDir() {
-			return false
+			return nil, false
 		}
 		if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
-			return false
+			return nil, false
 		}
-		return true
+		return info, true
 	}
 
-	for _, dir := range filepath.SplitList(pathEnv) {
-		if strings.TrimSpace(dir) == "" || isExcludedDir(dir) {
+	for _, rawDir := range filepath.SplitList(pathEnv) {
+		dir := strings.TrimSpace(rawDir)
+		if dir == "" || !filepath.IsAbs(dir) || isExcludedDir(dir) {
 			continue
 		}
 		cand := filepath.Join(dir, tool)
-		if !isExecutableFile(cand) || isExcludedFile(cand) {
+		info, ok := statExecutableFile(cand)
+		if !ok || isExcludedFile(cand, info) {
 			continue
 		}
 		return cand
@@ -694,7 +811,7 @@ func findRealSSHToolInPath(tool, pathEnv, sandboxDir, binDir, selfExe string) st
 
 	if runtime.GOOS != "windows" {
 		fallback := filepath.Join("/usr/bin", tool)
-		if isExecutableFile(fallback) && !isExcludedFile(fallback) {
+		if info, ok := statExecutableFile(fallback); ok && !isExcludedFile(fallback, info) {
 			return fallback
 		}
 	}

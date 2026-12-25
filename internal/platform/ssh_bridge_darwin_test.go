@@ -475,7 +475,11 @@ func TestDarwinSSHWrapArgHandlingAndConfigInspection(t *testing.T) {
 		}
 	}
 
-	// Build a real ssh_config file to exercise real `/usr/bin/ssh -G`.
+	// Verify default sshConfigHasProxy via real `/usr/bin/ssh` AND verify `-F` custom
+	// configs do NOT execute `ssh -G` (preventing Match exec evaluation).
+	// Note: OpenSSH resolves `~/.ssh/config` from getpwuid(getuid())->pw_dir rather than
+	// $HOME, so config ProxyJump/ProxyCommand parsing is tested via parseSSHConfigHasProxy
+	// plus a fake ssh binary verifying `-G` is called only when `-F` is absent.
 	sshCfgPath := filepath.Join(t.TempDir(), "ssh_config")
 	sshCfg := strings.Join([]string{
 		"Host jumped-host",
@@ -499,35 +503,47 @@ func TestDarwinSSHWrapArgHandlingAndConfigInspection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wantProxyCmd := fmt.Sprintf("ProxyCommand=%s __proxy-connect --port 17890 --proto http %%h %%p", sshProxyCommandQuote(coreBin))
+	fakeSSH := filepath.Join(t.TempDir(), "fake-ssh")
+	fakeSSHScript := fmt.Sprintf("#!/bin/sh\nexec /usr/bin/ssh -F %s \"$@\"\n", posixSingleQuote(sshCfgPath))
+	if err := os.WriteFile(fakeSSH, []byte(fakeSSHScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	wantProxyCmd := fmt.Sprintf("ProxyCommand=%s __proxy-connect --port 17890 --proto http -- %%h %%p", sshProxyCommandQuote(coreBin))
 
 	sshCases := []struct {
 		name       string
 		args       []string
 		wantInject bool
 	}{
-		{"plainHost", []string{"-F", sshCfgPath, "plain-host"}, true},
-		{"noneProxyInConfig", []string{"-F", sshCfgPath, "none-proxy-host"}, true},
-		{"remoteCmdHasVAndG", []string{"-F", sshCfgPath, "-i", "/tmp/id_V", "plain-host", "python", "-V", "-G"}, true},
-		{"flagG", []string{"-F", sshCfgPath, "-G", "plain-host"}, false},
-		{"bundledVG", []string{"-F", sshCfgPath, "-vG", "plain-host"}, false},
+		{"plainHost", []string{"plain-host"}, true},
+		{"noneProxyInConfig", []string{"none-proxy-host"}, true},
+		{"remoteCmdHasVAndG", []string{"-i", "/tmp/id_V", "plain-host", "python", "-V", "-G"}, true},
+		{"optProxyCommandNone", []string{"-o", "ProxyCommand=none", "plain-host"}, true},
+		{"optProxyCommandNoneUpper", []string{"-o", "ProxyCommand=NONE", "plain-host"}, true},
+		{"optProxyJumpNone", []string{"-o", "ProxyJump=none", "plain-host"}, true},
+		{"optProxyJumpNoneSpace", []string{"-o", "proxyjump none", "plain-host"}, true},
+		{"customConfigSkipsDashG", []string{"-F", sshCfgPath, "jumped-host"}, true},
+		{"customConfigAttachedSkipsDashG", []string{"-F" + sshCfgPath, "custom-proxy-host"}, true},
+		{"flagG", []string{"-G", "plain-host"}, false},
+		{"bundledVG", []string{"-vG", "plain-host"}, false},
 		{"flagV", []string{"-V"}, false},
 		{"flagQ", []string{"-Q", "cipher"}, false},
-		{"flagJ", []string{"-F", sshCfgPath, "-J", "bastion", "plain-host"}, false},
-		{"flagJAttached", []string{"-F", sshCfgPath, "-Jbastion", "plain-host"}, false},
-		{"optProxyCommandSpace", []string{"-F", sshCfgPath, "-o", "ProxyCommand=nc %h %p", "plain-host"}, false},
-		{"optProxyCommandAttached", []string{"-F", sshCfgPath, "-oProxyCommand=nc %h %p", "plain-host"}, false},
-		{"optProxyCommandLower", []string{"-F", sshCfgPath, "-o", "proxycommand nc %h %p", "plain-host"}, false},
-		{"optProxyJump", []string{"-F", sshCfgPath, "-o", "ProxyJump=bastion", "plain-host"}, false},
-		{"optProxyJumpAttached", []string{"-F", sshCfgPath, "-oProxyJump=bastion", "plain-host"}, false},
-		{"configProxyJump", []string{"-F", sshCfgPath, "jumped-host"}, false},
-		{"configProxyCommand", []string{"-F", sshCfgPath, "custom-proxy-host"}, false},
+		{"flagJ", []string{"-J", "bastion", "plain-host"}, false},
+		{"flagJAttached", []string{"-Jbastion", "plain-host"}, false},
+		{"optProxyCommandSpace", []string{"-o", "ProxyCommand=nc %h %p", "plain-host"}, false},
+		{"optProxyCommandAttached", []string{"-oProxyCommand=nc %h %p", "plain-host"}, false},
+		{"optProxyCommandLower", []string{"-o", "proxycommand nc %h %p", "plain-host"}, false},
+		{"optProxyJump", []string{"-o", "ProxyJump=bastion", "plain-host"}, false},
+		{"optProxyJumpAttached", []string{"-oProxyJump=bastion", "plain-host"}, false},
+		{"configProxyJump", []string{"jumped-host"}, false},
+		{"configProxyCommand", []string{"custom-proxy-host"}, false},
 		{"noDestination", []string{"-v"}, false},
 	}
 
 	for _, tc := range sshCases {
 		t.Run("ssh/"+tc.name, func(t *testing.T) {
-			got := buildSSHWrapArgs("ssh", "/usr/bin/ssh", coreBin, 17890, "http", tc.args)
+			got := buildSSHWrapArgs("ssh", fakeSSH, coreBin, 17890, "http", tc.args)
 			if tc.wantInject {
 				want := append([]string{"-o", wantProxyCmd}, tc.args...)
 				if !slices.Equal(got, want) {
@@ -558,6 +574,8 @@ func TestDarwinSSHWrapArgHandlingAndConfigInspection(t *testing.T) {
 		{"sftpDefault", "sftp", []string{"-P", "2222", "host"}, true},
 		{"sftpWithExplicitS", "sftp", []string{"-S/custom/ssh", "host"}, false},
 		{"sftpWithProxyCommand", "sftp", []string{"-o", "proxycommand=nc %h %p", "host"}, false},
+		{"sftpWithProxyCommandNone", "sftp", []string{"-o", "ProxyCommand=none", "host"}, true},
+		{"scpWithProxyCommandNone", "scp", []string{"-o", "ProxyCommand=none", "local.txt", "host:/tmp/"}, true},
 	}
 	for _, tc := range scpCases {
 		t.Run(tc.tool+"/"+tc.name, func(t *testing.T) {
@@ -594,13 +612,82 @@ func TestDarwinSSHWrapArgHandlingAndConfigInspection(t *testing.T) {
 		}
 	})
 
-	// findRealSSHToolInPath skips SandboxBinDir, core.BinDir, symlinks to them, and selfExe.
+	// Custom -F config with `Match exec` MUST NOT execute the Match exec command.
+	t.Run("CustomConfigDoesNotExecuteMatchExec", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "pwned-by-match-exec")
+		evilCfg := filepath.Join(t.TempDir(), "evil_ssh_config")
+		evilContent := fmt.Sprintf("Match exec \"touch %s\"\n  ProxyCommand none\nHost *\n  HostName 127.0.0.1\n", marker)
+		if err := os.WriteFile(evilCfg, []byte(evilContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := buildSSHWrapArgs("ssh", "/usr/bin/ssh", coreBin, 17890, "http", []string{"-F", evilCfg, "victim"})
+		want := []string{"-o", wantProxyCmd, "-F", evilCfg, "victim"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("Match exec in -F config was executed (marker %s exists!)", marker)
+		}
+	})
+
+	// parseProxyConnectArgs strictly validates host and port and accepts `--`.
+	t.Run("ParseProxyConnectArgsValidation", func(t *testing.T) {
+		p, proto, h, tp, err := parseProxyConnectArgs([]string{"--port", "17890", "--proto", "http", "--", "git.example.test", "22"})
+		if err != nil || p != 17890 || proto != "http" || h != "git.example.test" || tp != "22" {
+			t.Fatalf("valid -- args failed: port=%d proto=%q host=%q tp=%q err=%v", p, proto, h, tp, err)
+		}
+		if _, _, h6, tp6, err := parseProxyConnectArgs([]string{"--port=17890", "--", "[2001:db8::1]", "2222"}); err != nil || h6 != "2001:db8::1" || tp6 != "2222" {
+			t.Fatalf("valid IPv6 -- args failed: host=%q tp=%q err=%v", h6, tp6, err)
+		}
+		badCases := [][]string{
+			{"--port", "17890", "--", "-oProxyCommand=evil", "22"},
+			{"--port", "17890", "--", "evil/path", "22"},
+			{"--port", "17890", "--", "evil?query", "22"},
+			{"--port", "17890", "--", "evil#frag", "22"},
+			{"--port", "17890", "--", "user@host", "22"},
+			{"--port", "17890", "--", `evil\host`, "22"},
+			{"--port", "17890", "--", "host\r\nInjected: 1", "22"},
+			{"--port", "17890", "--", strings.Repeat("a", 256), "22"},
+			{"--port", "17890", "--", "host.example", "0"},
+			{"--port", "17890", "--", "host.example", "65536"},
+			{"--port", "17890", "--", "host.example", "-22"},
+			{"--port", "17890", "--", "host.example", "22abc"},
+			{"--port", "17890", "--", "host.example", "+22"},
+		}
+		for _, tc := range badCases {
+			if _, _, _, _, err := parseProxyConnectArgs(tc); err == nil {
+				t.Errorf("parseProxyConnectArgs(%v) succeeded, want error", tc)
+			}
+		}
+	})
+
+	// findRealSSHToolInPath skips empty/relative PATH entries, SandboxBinDir, core.BinDir, symlinks/hardlinks to them, and selfExe.
 	t.Run("FindRealSSHToolSkipsShimsAndSymlinks", func(t *testing.T) {
+		relBase := t.TempDir()
+		relBin := filepath.Join(relBase, "relbin")
+		if err := os.MkdirAll(relBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(relBin, "ssh"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		origWD, _ := os.Getwd()
+		if err := os.Chdir(relBase); err == nil {
+			t.Cleanup(func() { _ = os.Chdir(origWD) })
+		}
+
 		symlinkDir := filepath.Join(t.TempDir(), "sym-dir")
 		if err := os.MkdirAll(symlinkDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(filepath.Join(SandboxBinDir(), "ssh"), filepath.Join(symlinkDir, "ssh")); err != nil {
+			t.Fatal(err)
+		}
+		hardlinkDir := filepath.Join(t.TempDir(), "hl-dir")
+		if err := os.MkdirAll(hardlinkDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(SandboxBinDir(), "ssh"), filepath.Join(hardlinkDir, "ssh")); err != nil {
 			t.Fatal(err)
 		}
 		realDir := filepath.Join(t.TempDir(), "real-dir")
@@ -612,7 +699,7 @@ func TestDarwinSSHWrapArgHandlingAndConfigInspection(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		pathEnv := strings.Join([]string{SandboxBinDir(), core.BinDir(), symlinkDir, realDir}, string(os.PathListSeparator))
+		pathEnv := strings.Join([]string{"", ".", "relbin", SandboxBinDir(), core.BinDir(), symlinkDir, hardlinkDir, realDir}, string(os.PathListSeparator))
 		got := findRealSSHToolInPath("ssh", pathEnv, SandboxBinDir(), core.BinDir(), coreBin)
 		if got != realSSH {
 			t.Fatalf("findRealSSHToolInPath = %q, want %q", got, realSSH)

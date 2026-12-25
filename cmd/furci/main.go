@@ -10,6 +10,7 @@ import (
 	"image"
 	"image/png"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -232,6 +233,7 @@ func runCLI(selfExe, sub string, args []string) int {
 	baseURL := ""
 	relNotes := ""
 	privKey := ""
+	privKeyEnv := ""
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -332,6 +334,11 @@ func runCLI(selfExe, sub string, args []string) int {
 				i++
 				privKey = args[i]
 			}
+		case "--privkey-env":
+			if i+1 < len(args) {
+				i++
+				privKeyEnv = strings.TrimSpace(args[i])
+			}
 		default:
 			if sub == "import-token" && tokenArg == "" && !strings.HasPrefix(args[i], "-") {
 				tokenArg = args[i]
@@ -347,7 +354,7 @@ func runCLI(selfExe, sub string, args []string) int {
 	case "gen-update-key":
 		return generateUpdateKeyCLI(jsonMode, outFile)
 	case "sign-release":
-		return signReleaseCLI(relVersion, distDir, baseURL, relNotes, privKey, updatePubKey, outFile, jsonMode)
+		return signReleaseCLI(relVersion, distDir, baseURL, relNotes, privKey, privKeyEnv, updatePubKey, outFile, jsonMode)
 	}
 
 	ctrl := platform.NewCLIController(selfExe)
@@ -837,13 +844,50 @@ func generateUpdateKeyCLI(asJSON bool, outFile string) int {
 	return 0
 }
 
+const envReleaseSigningPrivKey = "FURCI_RELEASE_SIGNING_PRIVATE_KEY"
+
+func resolveSigningPrivKey(privKey, privKeyEnv string) (string, error) {
+	if envName := strings.TrimSpace(privKeyEnv); envName != "" {
+		v := strings.TrimSpace(os.Getenv(envName))
+		if v == "" {
+			return "", fmt.Errorf("环境变量 %s 未设置签名私钥", envName)
+		}
+		return v, nil
+	}
+	p := strings.TrimSpace(privKey)
+	if p == "" || strings.EqualFold(p, "env") {
+		if v := strings.TrimSpace(os.Getenv(envReleaseSigningPrivKey)); v != "" {
+			return v, nil
+		}
+		if v := strings.TrimSpace(os.Getenv(core.EnvUpdatePrivKey)); v != "" {
+			return v, nil
+		}
+		return "", nil
+	}
+	if strings.HasPrefix(strings.ToLower(p), "env:") {
+		envName := strings.TrimSpace(p[4:])
+		if envName == "" {
+			return "", errors.New("--privkey env:<环境变量名> 缺少环境变量名")
+		}
+		v := strings.TrimSpace(os.Getenv(envName))
+		if v == "" {
+			return "", fmt.Errorf("环境变量 %s 未设置签名私钥", envName)
+		}
+		return v, nil
+	}
+	return p, nil
+}
+
 // signReleaseCLI signs the packages in distDir into an update manifest (core.SignRelease). With
 // expectedPub (or FURCI_UPDATE_PUBKEY), the public key built into the apps, it refuses a
 // private key that does not match it.
-func signReleaseCLI(version, distDir, baseURL, notes, privKey, expectedPub, outFile string, asJSON bool) int {
-	if strings.TrimSpace(privKey) == "" {
-		privKey = strings.TrimSpace(os.Getenv(core.EnvUpdatePrivKey))
+func signReleaseCLI(version, distDir, baseURL, notes, privKey, privKeyEnv, expectedPub, outFile string, asJSON bool) int {
+	resolvedKey, err := resolveSigningPrivKey(privKey, privKeyEnv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
+	privKey = resolvedKey
 	if strings.TrimSpace(expectedPub) == "" {
 		expectedPub = strings.TrimSpace(os.Getenv(core.EnvUpdatePubKey))
 	}
@@ -868,9 +912,87 @@ func signReleaseCLI(version, distDir, baseURL, notes, privKey, expectedPub, outF
 	return 0
 }
 
+func isSensitiveQueryParam(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "token", "key", "secret", "password", "passwd", "pwd", "pass", "auth", "sig", "signature", "apikey", "authorization":
+		return true
+	}
+	for _, kw := range []string{"token", "key", "secret", "password", "passwd", "auth", "sig"} {
+		if strings.HasSuffix(lower, "_"+kw) || strings.HasSuffix(lower, "-"+kw) ||
+			strings.HasPrefix(lower, kw+"_") || strings.HasPrefix(lower, kw+"-") {
+			return true
+		}
+	}
+	return false
+}
+
+func redactQuerySegment(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	var b strings.Builder
+	start := 0
+	for start <= len(rawQuery) {
+		end := start
+		for end < len(rawQuery) && rawQuery[end] != '&' && rawQuery[end] != ';' {
+			end++
+		}
+		part := rawQuery[start:end]
+		if part != "" {
+			if eq := strings.IndexByte(part, '='); eq >= 0 {
+				rawKey := part[:eq]
+				decodedKey, err := url.QueryUnescape(rawKey)
+				if err != nil {
+					decodedKey = rawKey
+				}
+				if isSensitiveQueryParam(decodedKey) || isSensitiveQueryParam(rawKey) {
+					b.WriteString(rawKey)
+					b.WriteString("=REDACTED")
+				} else {
+					b.WriteString(part)
+				}
+			} else {
+				b.WriteString(part)
+			}
+		}
+		if end < len(rawQuery) {
+			b.WriteByte(rawQuery[end])
+		}
+		start = end + 1
+	}
+	return b.String()
+}
+
+func redactSubscriptionURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return core.SanitizeDiagText(trimmed)
+	}
+	if u.User != nil {
+		u.User = url.User("REDACTED")
+	}
+	if u.RawQuery != "" {
+		u.RawQuery = redactQuerySegment(u.RawQuery)
+	}
+	if u.Fragment != "" && strings.Contains(u.Fragment, "=") {
+		u.Fragment = redactQuerySegment(u.Fragment)
+	}
+	return u.String()
+}
+
+func sanitizeStatusSnapshotForJSON(snap core.StatusSnapshot) core.StatusSnapshot {
+	snap.SubscriptionURL = redactSubscriptionURL(snap.SubscriptionURL)
+	return snap
+}
+
 func printOutput(snap core.StatusSnapshot, asJSON bool) {
 	if asJSON {
-		enc, _ := json.MarshalIndent(snap, "", "  ")
+		enc, _ := json.MarshalIndent(sanitizeStatusSnapshotForJSON(snap), "", "  ")
 		fmt.Println(string(enc))
 		return
 	}

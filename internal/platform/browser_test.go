@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -25,6 +26,7 @@ type browserTestAdapter struct {
 	cmdline        string
 	unreadableCmd  bool // simulate RunningBrowser returning (pid, "") when cmdline cannot be read
 	wontQuit       bool // for longer than it is waited for
+	startErr       error
 	starts         [][]string
 	localeAlignLog []bool
 	quits          int
@@ -47,6 +49,9 @@ func (a *browserTestAdapter) RunningBrowser(dataDir string) (int, string) {
 }
 
 func (a *browserTestAdapter) StartBrowser(_ Browser, args []string, tz string, localeAlign bool) error {
+	if a.startErr != nil {
+		return a.startErr
+	}
 	a.starts = append(a.starts, append(slices.Clone(args), "TZ="+tz))
 	a.localeAlignLog = append(a.localeAlignLog, localeAlign)
 	if a.pid == 0 {
@@ -110,13 +115,17 @@ func TestOpenBrowser(t *testing.T) {
 		if page := args[len(args)-2]; page != "https://claude.ai" {
 			t.Errorf("opened %s", page)
 		}
+		if sep := args[len(args)-3]; sep != "--" {
+			t.Errorf("expected -- separator before URL, got %q in %q", sep, args)
+		}
 
 		for _, link := range []string{"https://claude.com/cai/oauth/authorize?code=true&state=a", DuetWebURL} {
 			if _, err := c.OpenBrowser(t.Context(), link); err != nil {
 				t.Fatal(err)
 			}
-			if again := a.starts[len(a.starts)-1]; again[len(again)-2] != link || !slices.Contains(again, "--proxy-server="+core.ProxyURL(c.relay.Port(), core.ProtoHTTP)) {
-				t.Errorf("handed over %q, not %s", again, link)
+			again := a.starts[len(a.starts)-1]
+			if again[len(again)-3] != "--" || again[len(again)-2] != link || !slices.Contains(again, "--proxy-server="+core.ProxyURL(c.relay.Port(), core.ProtoHTTP)) {
+				t.Errorf("handed over %q, not -- %s", again, link)
 			}
 		}
 		if a.quits != 0 {
@@ -279,12 +288,12 @@ func testOpenLink(t *testing.T) {
 	}
 	t.Setenv(gatewayPortEnv, strconv.Itoa(port))
 
-	for _, link := range []string{signIn, `"` + signIn + `"`} {
+	for _, link := range []string{signIn, `"` + signIn + `"`, `  "` + signIn + `"  `} {
 		if code := c.OpenLink(link); code != 0 {
 			t.Fatalf("OpenLink(%s) = %d", link, code)
 		}
 		args := a.starts[len(a.starts)-1]
-		if args[len(args)-2] != signIn || args[len(args)-1] != "TZ=America/New_York" || !slices.Contains(args, "--proxy-server="+core.ProxyURL(port, core.ProtoHTTP)) {
+		if args[len(args)-3] != "--" || args[len(args)-2] != signIn || args[len(args)-1] != "TZ=America/New_York" || !slices.Contains(args, "--proxy-server="+core.ProxyURL(port, core.ProtoHTTP)) {
 			t.Errorf("OpenLink(%s) started %q", link, args)
 		}
 	}
@@ -302,14 +311,45 @@ func testOpenLink(t *testing.T) {
 		t.Errorf("a page that is not Claude's went to the protected browser: %q", a.starts[started:])
 	}
 
+	// Non-HTTP(S) schemes, local paths, UNC paths, flags, control chars, and insecure Claude links must be rejected.
 	n := len(elsewhere)
+	for _, bad := range []string{
+		"file:///etc/passwd",
+		"smb://attacker.example/share/payload",
+		`\\attacker.example\share\payload.exe`,
+		"/Applications/Calculator.app",
+		"/tmp/run.command",
+		"report.html",
+		"javascript:alert(1)",
+		"ssh://user@host.example",
+		"-a",
+		`"--tray-only"`,
+		"https://example.com/path\r\nInjected: 1",
+		"https://example.com/path\x00tail",
+		"https://example.com/with space",
+		"http://claude.ai/login",
+		"https://user:pass@claude.ai/login",
+	} {
+		if code := c.OpenLink(bad); code == 0 || len(a.starts) != started || len(elsewhere) != n {
+			t.Errorf("OpenLink(%q) should fail closed: code=%d starts=%d elsewhere=%q", bad, code, len(a.starts)-started, elsewhere[n:])
+		}
+	}
+
+	// StartBrowser error on a Claude sign-in link must fail closed without falling back to everydayBrowser.
+	a.startErr = errors.New("launch failed")
+	if code := c.OpenLink(signIn); code == 0 || len(a.starts) != started || len(elsewhere) != n {
+		t.Errorf("on StartBrowser error: code=%d, started=%d, elsewhere=%q", code, len(a.starts)-started, elsewhere[n:])
+	}
+	a.startErr = nil
+
 	c.stopRelay() // that Claude has ended
 	if code := c.OpenLink(signIn); code == 0 || len(a.starts) != started || len(elsewhere) != n {
 		t.Errorf("without the gateway: %d, started %d, elsewhere %q", code, len(a.starts)-started, elsewhere[n:])
 	}
+	// Missing protected browser must also fail closed for Claude sign-in links (never fall back to everydayBrowser).
 	a.browser = Browser{}
-	if code := c.OpenLink(signIn); code != 0 || elsewhere[len(elsewhere)-1] != signIn {
-		t.Errorf("without a browser for it: %d, opened %q", code, elsewhere[n:])
+	if code := c.OpenLink(signIn); code == 0 || len(a.starts) != started || len(elsewhere) != n {
+		t.Errorf("without a browser for Claude sign-in must fail closed: code=%d, started=%d, elsewhere=%q", code, len(a.starts)-started, elsewhere[n:])
 	}
 
 	t.Setenv("BROWSER", "/usr/bin/lynx")
@@ -349,14 +389,117 @@ func TestTerminalClaudeOpensLinksHere(t *testing.T) {
 
 func TestCalledAsBrowser(t *testing.T) {
 	t.Setenv(gatewayPortEnv, "")
-	for arg, want := range map[string]bool{"https://claude.ai": true, `"https://claude.ai/a?b"`: true, "--tray-only": false, "report.html": false} {
+	for arg, want := range map[string]bool{
+		"https://claude.ai":           true,
+		`"https://claude.ai/a?b"`:     true,
+		`  "https://claude.ai/a?b"  `: true,
+		"--tray-only":                 false,
+		`"--tray-only"`:               false,
+		`  "--tray-only"  `:           false,
+		"--url=https://claude.ai":     false,
+		`"--url=https://claude.ai"`:   false,
+		` " -a https://claude.ai " `:  false,
+		"":                            false,
+		`""`:                          false,
+		"   ":                         false,
+		"report.html":                 false,
+	} {
 		if got := CalledAsBrowser(arg); got != want {
-			t.Errorf("CalledAsBrowser(%s) = %v", arg, got)
+			t.Errorf("CalledAsBrowser(%q) = %v, want %v", arg, got, want)
 		}
 	}
 	t.Setenv(gatewayPortEnv, "17890") // by Claude Code
-	if !CalledAsBrowser("report.html") || CalledAsBrowser("--tray-only") {
-		t.Error("a file to show is not told from a switch")
+	for arg, want := range map[string]bool{
+		"report.html":                 true, // routed to OpenLink so non-HTTP(S) is rejected cleanly instead of launching GUI
+		"https://claude.ai":           true,
+		`  "https://claude.ai"  `:     true,
+		"--tray-only":                 false,
+		`"--tray-only"`:               false,
+		`  " --silent "  `:            false,
+		"--flag=https://evil.local":   false,
+		`"--flag=https://evil.local"`: false,
+		"":                            false,
+		`""`:                          false,
+		"   ":                         false,
+	} {
+		if got := CalledAsBrowser(arg); got != want {
+			t.Errorf("with %s set, CalledAsBrowser(%q) = %v, want %v", gatewayPortEnv, arg, got, want)
+		}
+	}
+}
+
+func TestValidateExternalHTTPURLAndOpenAsUsual(t *testing.T) {
+	for _, valid := range []string{
+		"https://claude.ai",
+		"https://claude.com/cai/oauth/authorize?code=true&state=a",
+		"http://localhost:3000/callback",
+		"http://[::1]:8080/ok",
+		"HTTPS://EXAMPLE.COM/path?x=1#frag",
+	} {
+		got, err := validateExternalHTTPURL(valid)
+		if err != nil || got != valid {
+			t.Errorf("validateExternalHTTPURL(%q) = %q, %v; want valid", valid, got, err)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"-a",
+		"--proxy-server=http://127.0.0.1:8080",
+		"file:///etc/passwd",
+		"smb://attacker/share",
+		`\\attacker\share\evil.exe`,
+		"/Applications/Calculator.app",
+		"evil.command",
+		"report.html",
+		"javascript:alert(1)",
+		"ms-msdt:id",
+		"http:///nohost",
+		"http://:8080/empty-host",
+		"https://example.com/a b",
+		"https://example.com/a\r\nb",
+		"https://example.com/a\x00b",
+		`"https://example.com"`,
+		`https://example.com\evil`,
+	} {
+		if got, err := validateExternalHTTPURL(invalid); err == nil {
+			t.Errorf("validateExternalHTTPURL(%q) unexpectedly succeeded: %q", invalid, got)
+		}
+	}
+
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		origExec := browserExecCommand
+		t.Cleanup(func() { browserExecCommand = origExec })
+		var calledName string
+		var calledArgs []string
+		browserExecCommand = func(name string, arg ...string) *exec.Cmd {
+			calledName = name
+			calledArgs = append([]string(nil), arg...)
+			if runtime.GOOS == "darwin" {
+				return exec.Command("/usr/bin/true")
+			}
+			return exec.Command("cmd.exe", "/c", "exit", "0")
+		}
+
+		for _, bad := range []string{"file:///etc/passwd", "smb://evil/share", `\\evil\share\x.exe`, "/Applications/Calculator.app", "evil.command", "-a"} {
+			calledName, calledArgs = "", nil
+			if code := openAsUsual(bad); code == 0 {
+				t.Errorf("openAsUsual(%q) = 0, want non-zero", bad)
+			}
+			if calledName != "" {
+				t.Errorf("openAsUsual(%q) invoked %q %q before rejecting", bad, calledName, calledArgs)
+			}
+		}
+
+		const okURL = "https://github.com/login/device"
+		calledName, calledArgs = "", nil
+		if code := openAsUsual(okURL); code != 0 {
+			t.Fatalf("openAsUsual(%q) = %d, want 0", okURL, code)
+		}
+		if runtime.GOOS == "darwin" {
+			if calledName != "/usr/bin/open" || !slices.Equal(calledArgs, []string{"--", okURL}) {
+				t.Errorf("darwin openAsUsual invoked %q %q, want /usr/bin/open [-- %s]", calledName, calledArgs, okURL)
+			}
+		}
 	}
 }
 

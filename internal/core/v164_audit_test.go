@@ -269,7 +269,9 @@ func TestV164_AuthenticatedProbeHeaderAndEphemeralRelayPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer upLn.Close()
-	go serveMockHTTPConnectProxy(upLn, "", "")
+	go serveMockHTTPConnectProxyRewrite(upLn, "", "", map[string]string{
+		"claude.ai:80": originAddr,
+	})
 
 	relay := NewRelayServer(UpstreamConfig{
 		Protocol: UpstreamProtoHTTP,
@@ -285,7 +287,7 @@ func TestV164_AuthenticatedProbeHeaderAndEphemeralRelayPort(t *testing.T) {
 
 	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", rPort))
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: 5 * time.Second}
-	req, _ := http.NewRequest(http.MethodGet, origin.URL+"/check", nil)
+	req, _ := http.NewRequest(http.MethodGet, "http://claude.ai/check", nil)
 	req.Header.Set(probeHeader, probeToken)
 	resp, err := client.Do(req)
 	if err != nil {
@@ -302,8 +304,8 @@ func TestV164_AuthenticatedProbeHeaderAndEphemeralRelayPort(t *testing.T) {
 	}
 	defer wsConn.Close()
 	_ = wsConn.SetDeadline(time.Now().Add(5 * time.Second))
-	fmt.Fprintf(wsConn, "GET http://%s/ws HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n%s: %s\r\n\r\n",
-		originAddr, originAddr, probeHeader, probeToken)
+	fmt.Fprintf(wsConn, "GET http://claude.ai/ws HTTP/1.1\r\nHost: claude.ai\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n%s: %s\r\n\r\n",
+		probeHeader, probeToken)
 	wsResp, err := http.ReadResponse(bufio.NewReader(wsConn), &http.Request{Method: http.MethodGet})
 	if err != nil || wsResp.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("WebSocket upgrade failed: resp=%v err=%v", wsResp, err)

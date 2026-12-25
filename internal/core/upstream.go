@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -20,9 +21,18 @@ const (
 	PresetTrailerEnd   = "__CG_PRESET_END__"
 )
 
-// IsValid reports whether the upstream configuration has a usable host and port.
+// IsValid reports whether the upstream configuration has a usable host, port, and safe credentials.
 func (u UpstreamConfig) IsValid() bool {
-	return strings.TrimSpace(u.Host) != "" && u.Port > 0 && u.Port <= 65535
+	if u.Host == "" || hasUnsafeHostChars(u.Host) || strings.ContainsAny(u.Host, "@%") {
+		return false
+	}
+	if u.Port <= 0 || u.Port > 65535 {
+		return false
+	}
+	if hasUnsafeHostChars(u.Username) || hasUnsafeHostChars(u.Password) {
+		return false
+	}
+	return true
 }
 
 // Key returns a deterministic hash of the upstream endpoint & credentials to detect config changes.
@@ -304,10 +314,31 @@ func parsePort(s string) (int, error) {
 	return p, nil
 }
 
-// ApplyPresetIfNeeded checks for a distributor-packaged preset (inside macOS .app Resources,
-// sibling preset.json, or appended binary trailer on Windows) and imports it once per BundleID.
+// ApplyPresetIfNeeded checks for a distributor-packaged preset (inside ~/.furci/preset.json,
+// macOS .app Resources, sibling preset.json, or appended binary trailer on Windows) and imports
+// it once per BundleID.
+//
+// Once an installation is already configured (OnboardingDone, valid Upstream, SubscriptionURL,
+// or AppliedBundleID), ONLY filepath.Join(HomeDir(), "preset.json") is consulted so an unsigned
+// external sibling file can never hijack an initialized installation. When BuiltinUpdatePublicKey
+// is compiled in, preset.json is never allowed to overwrite UpdatePublicKey or UpdateURL.
 func ApplyPresetIfNeeded(selfExe string) (applied bool, preset PresetBundle) {
-	preset, ok := DiscoverPresetBundle(selfExe)
+	cfg := LoadConfig()
+	alreadyConfigured := cfg.OnboardingDone ||
+		cfg.Upstream.IsValid() ||
+		strings.TrimSpace(cfg.SubscriptionURL) != "" ||
+		strings.TrimSpace(cfg.AppliedBundleID) != ""
+
+	var ok bool
+	if alreadyConfigured {
+		preset, ok = loadHomePresetBundle()
+	} else {
+		if p, found := loadHomePresetBundle(); found {
+			preset, ok = p, true
+		} else {
+			preset, ok = DiscoverPresetBundle(selfExe)
+		}
+	}
 	if !ok || !preset.Upstream.IsValid() {
 		return false, PresetBundle{}
 	}
@@ -315,7 +346,6 @@ func ApplyPresetIfNeeded(selfExe string) (applied bool, preset PresetBundle) {
 		preset.BundleID = preset.Upstream.Key()
 	}
 
-	cfg := LoadConfig()
 	if cfg.AppliedBundleID == preset.BundleID {
 		return false, preset
 	}
@@ -368,11 +398,13 @@ func ApplyPresetIfNeeded(selfExe string) (applied bool, preset PresetBundle) {
 	if preset.SubscriptionURL != "" {
 		cfg.SubscriptionURL = strings.TrimSpace(preset.SubscriptionURL)
 	}
-	if preset.UpdateURL != "" {
-		cfg.UpdateURL = strings.TrimSpace(preset.UpdateURL)
-	}
-	if preset.UpdatePublicKey != "" {
-		cfg.UpdatePublicKey = strings.TrimSpace(preset.UpdatePublicKey)
+	if strings.TrimSpace(BuiltinUpdatePublicKey) == "" {
+		if preset.UpdateURL != "" {
+			cfg.UpdateURL = strings.TrimSpace(preset.UpdateURL)
+		}
+		if preset.UpdatePublicKey != "" {
+			cfg.UpdatePublicKey = strings.TrimSpace(preset.UpdatePublicKey)
+		}
 	}
 	if preset.AutoEnable {
 		cfg.Enabled = true
@@ -396,6 +428,34 @@ func ApplyPresetIfNeeded(selfExe string) (applied bool, preset PresetBundle) {
 	return true, preset
 }
 
+func loadHomePresetBundle() (PresetBundle, bool) {
+	p := filepath.Join(HomeDir(), "preset.json")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return PresetBundle{}, false
+	}
+	return unmarshalPresetBundle(data)
+}
+
+func isUntrustedExternalPresetDir(dir string) bool {
+	cleaned := filepath.Clean(dir)
+	for _, seg := range strings.Split(filepath.ToSlash(cleaned), "/") {
+		if strings.EqualFold(seg, "downloads") {
+			return true
+		}
+	}
+	st, err := os.Stat(cleaned)
+	if err != nil || !st.IsDir() {
+		return true
+	}
+	// On Windows, os.Stat synthesizes POSIX mode 0777 for every writable directory
+	// regardless of NTFS ACLs, so the world-writable permission bit check only applies on Unix.
+	if runtime.GOOS != "windows" && st.Mode().Perm()&0o002 != 0 {
+		return true
+	}
+	return false
+}
+
 // DiscoverPresetBundle locates a distributor preset from Resources/preset.json, sibling preset.json, or executable trailer.
 func DiscoverPresetBundle(selfExe string) (PresetBundle, bool) {
 	if selfExe == "" {
@@ -410,12 +470,23 @@ func DiscoverPresetBundle(selfExe string) (PresetBundle, bool) {
 	}
 	exeDir := filepath.Dir(selfExe)
 
-	candidates := []string{
-		filepath.Join(exeDir, "..", "Resources", "preset.json"),
+	// 1. Inside macOS .app bundle Resources (trusted bundle interior)
+	resPath := filepath.Join(exeDir, "..", "Resources", "preset.json")
+	if data, err := os.ReadFile(resPath); err == nil {
+		if b, ok := unmarshalPresetBundle(data); ok {
+			return b, true
+		}
+	}
+
+	// 2. External sibling preset.json paths (skip Downloads or world-writable directories)
+	externalCandidates := []string{
 		filepath.Join(exeDir, "preset.json"),
 		filepath.Join(exeDir, "..", "..", "..", "preset.json"), // Sibling to "Furci.app"
 	}
-	for _, p := range candidates {
+	for _, p := range externalCandidates {
+		if isUntrustedExternalPresetDir(filepath.Dir(p)) {
+			continue
+		}
 		if data, err := os.ReadFile(p); err == nil {
 			if b, ok := unmarshalPresetBundle(data); ok {
 				return b, true
@@ -423,7 +494,7 @@ func DiscoverPresetBundle(selfExe string) (PresetBundle, bool) {
 		}
 	}
 
-	// Fallback: inspect last 16 KB of selfExe for single-file Windows .exe trailer
+	// 3. Fallback: inspect last 16 KB of selfExe for single-file Windows .exe trailer
 	if b, ok := readTrailerPreset(selfExe); ok {
 		return b, true
 	}

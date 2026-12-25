@@ -53,14 +53,24 @@ func (p ProxyProfile) IsLoopback() bool {
 
 func isLoopbackHost(host string) bool {
 	h := strings.TrimSpace(host)
+	if h == "" {
+		return true
+	}
 	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") && len(h) > 2 {
 		h = strings.TrimSpace(h[1 : len(h)-1])
 	}
-	if h == "" || h == "127.0.0.1" || h == "::1" || strings.EqualFold(h, "localhost") {
+	if idx := strings.IndexByte(h, '%'); idx >= 0 {
+		h = h[:idx]
+	}
+	h = strings.TrimRight(strings.ToLower(strings.TrimSpace(h)), ".")
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
-	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
-		return true
+	if ip, ok := parseAndNormalizeIP(h); ok {
+		return ip.IsLoopback() || ip.IsUnspecified()
 	}
 	return false
 }

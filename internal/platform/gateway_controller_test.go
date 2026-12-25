@@ -218,6 +218,11 @@ func startMockHTTPConnectProxyRewrite(t *testing.T, rewrite map[string]string) (
 // startMockPureSOCKS5Proxy starts a pure RFC 1928 SOCKS5 (no-auth) proxy that rejects HTTP CONNECT.
 func startMockPureSOCKS5Proxy(t *testing.T) (port int, hits *atomic.Int32) {
 	t.Helper()
+	return startMockPureSOCKS5ProxyRewrite(t, nil)
+}
+
+func startMockPureSOCKS5ProxyRewrite(t *testing.T, rewrite map[string]string) (port int, hits *atomic.Int32) {
+	t.Helper()
 	hits = &atomic.Int32{}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -287,7 +292,11 @@ func startMockPureSOCKS5Proxy(t *testing.T) (port int, hits *atomic.Int32) {
 				}
 				targetPort := int(binary.BigEndian.Uint16(pb))
 				hits.Add(1)
-				up, err := net.DialTimeout("tcp", net.JoinHostPort(host, fmt.Sprintf("%d", targetPort)), 2*time.Second)
+				dialTarget := net.JoinHostPort(host, fmt.Sprintf("%d", targetPort))
+				if mapped, ok := rewrite[dialTarget]; ok {
+					dialTarget = mapped
+				}
+				up, err := net.DialTimeout("tcp", dialTarget, 2*time.Second)
 				if err != nil {
 					_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 					return
@@ -381,9 +390,11 @@ func TestUnifiedGatewayZeroRestartChannelSwitchAndAllowClaudeOnlyRedLine(t *test
 	t.Cleanup(func() { core.CommonProxyPorts = origCommon })
 	core.InvalidateProxyProtocolCache()
 
-	localProxyPort, localHits := startMockHTTPConnectProxy(t)
-	upstreamProxyPort, upHits := startMockHTTPConnectProxy(t)
 	echoAddr := startEchoTarget(t)
+	echoTarget := "echo.example:443"
+	echoRewrite := map[string]string{echoTarget: echoAddr}
+	localProxyPort, localHits := startMockHTTPConnectProxyRewrite(t, echoRewrite)
+	upstreamProxyPort, upHits := startMockHTTPConnectProxyRewrite(t, echoRewrite)
 
 	adp := &gatewayTestAdapter{
 		sysProxies:   []OSProxyCandidate{{Host: "127.0.0.1", Port: localProxyPort, Scheme: "http"}},
@@ -433,8 +444,13 @@ func TestUnifiedGatewayZeroRestartChannelSwitchAndAllowClaudeOnlyRedLine(t *test
 		t.Fatal("RED LINE VIOLATION: AllowClaudeOnly must be false in ChannelLocal")
 	}
 
-	// Non-Claude domain (127.0.0.1 echo target) MUST pass in ChannelLocal (WebFetch/git/npm/MCP safe).
-	conn, code, err := dialHTTPConnect(gwPort, echoAddr)
+	// Direct loopback target MUST be rejected by RelayServer SSRF protection (v1.6.6).
+	if _, lbCode, err := dialHTTPConnect(gwPort, echoAddr); err != nil || lbCode != http.StatusForbidden {
+		t.Fatalf("RelayServer must reject loopback CONNECT %q with 403, got code=%d err=%v", echoAddr, lbCode, err)
+	}
+
+	// Non-Claude domain (echo.example:443) MUST pass in ChannelLocal (WebFetch/git/npm/MCP safe).
+	conn, code, err := dialHTTPConnect(gwPort, echoTarget)
 	if err != nil || code != http.StatusOK {
 		t.Fatalf("ChannelLocal must allow non-Claude target, got code=%d err=%v", code, err)
 	}
@@ -473,7 +489,7 @@ func TestUnifiedGatewayZeroRestartChannelSwitchAndAllowClaudeOnlyRedLine(t *test
 	// Non-Claude domain offloads to the running local proxy in ChannelUpstream (v1.6.5 smart split)
 	// without hitting the Dedicated IP upstream even while AllowClaudeOnly=true.
 	localHitsBeforeOffload := localHits.Load()
-	connOffload, codeOffload, err := dialHTTPConnect(gwPort, echoAddr)
+	connOffload, codeOffload, err := dialHTTPConnect(gwPort, echoTarget)
 	if err != nil || codeOffload != http.StatusOK {
 		t.Fatalf("ChannelUpstream with running local proxy must offload non-Claude target, got code=%d err=%v", codeOffload, err)
 	}
@@ -488,7 +504,7 @@ func TestUnifiedGatewayZeroRestartChannelSwitchAndAllowClaudeOnlyRedLine(t *test
 	adp.mu.Unlock()
 	ctrl.forgetLocalProxies()
 
-	_, codeBlocked, err := dialHTTPConnect(gwPort, echoAddr)
+	_, codeBlocked, err := dialHTTPConnect(gwPort, echoTarget)
 	if err != nil || codeBlocked != http.StatusForbidden {
 		t.Fatalf("ChannelUpstream with AllowClaudeOnly=true and no local proxy must block non-Claude target with 403, got code=%d err=%v", codeBlocked, err)
 	}
@@ -498,7 +514,7 @@ func TestUnifiedGatewayZeroRestartChannelSwitchAndAllowClaudeOnlyRedLine(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn2, code2, err := dialHTTPConnect(gwPort, echoAddr)
+	conn2, code2, err := dialHTTPConnect(gwPort, echoTarget)
 	if err != nil || code2 != http.StatusOK {
 		t.Fatalf("ChannelUpstream with AllowClaudeOnly=false should forward to upstream, got code=%d err=%v", code2, err)
 	}
@@ -548,8 +564,9 @@ func TestPureSOCKS5GatewayAndCLIFallback(t *testing.T) {
 	t.Cleanup(func() { core.CommonProxyPorts = origCommon })
 	core.InvalidateProxyProtocolCache()
 
-	socksPort, socksHits := startMockPureSOCKS5Proxy(t)
 	echoAddr := startEchoTarget(t)
+	echoTarget := "echo.example:443"
+	socksPort, socksHits := startMockPureSOCKS5ProxyRewrite(t, map[string]string{echoTarget: echoAddr})
 
 	adp := &gatewayTestAdapter{
 		sysProxies:   []OSProxyCandidate{{Host: "127.0.0.1", Port: socksPort, Scheme: "socks5"}},
@@ -574,7 +591,7 @@ func TestPureSOCKS5GatewayAndCLIFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ensureRelayRunning: %v", err)
 	}
-	conn, code, err := dialHTTPConnect(gwPort, echoAddr)
+	conn, code, err := dialHTTPConnect(gwPort, echoTarget)
 	if err != nil || code != http.StatusOK {
 		ctrl.Shutdown()
 		t.Fatalf("unified gateway must bridge HTTP CONNECT over pure SOCKS5, got code=%d err=%v", code, err)
@@ -647,8 +664,9 @@ func TestWatchdogFourStatesSettlingDegradedRestrictedCloseAllTunnels(t *testing.
 	t.Cleanup(func() { core.CommonProxyPorts = origCommon })
 	core.InvalidateProxyProtocolCache()
 
-	localProxyPort, _ := startMockHTTPConnectProxy(t)
 	echoAddr := startEchoTarget(t)
+	echoTarget := "echo.example:443"
+	localProxyPort, _ := startMockHTTPConnectProxyRewrite(t, map[string]string{echoTarget: echoAddr})
 
 	adp := &gatewayTestAdapter{
 		sysProxies: []OSProxyCandidate{{Host: "127.0.0.1", Port: localProxyPort, Scheme: "http"}},
@@ -716,7 +734,7 @@ func TestWatchdogFourStatesSettlingDegradedRestrictedCloseAllTunnels(t *testing.
 		t.Fatal("Degraded must enable relay SoftBlocked")
 	}
 	// Live CONNECT to gateway must immediately return 503 Service Unavailable.
-	_, statusCode, err := dialHTTPConnect(gwPort, echoAddr)
+	_, statusCode, err := dialHTTPConnect(gwPort, echoTarget)
 	if err != nil || statusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 while Degraded, got status=%d err=%v", statusCode, err)
 	}
@@ -726,7 +744,7 @@ func TestWatchdogFourStatesSettlingDegradedRestrictedCloseAllTunnels(t *testing.
 	if err != nil {
 		t.Fatalf("serveBypassProbeProxy: %v", err)
 	}
-	bypassConn, bypassCode, bypassErr := dialHTTPConnect(bypassPort, echoAddr)
+	bypassConn, bypassCode, bypassErr := dialHTTPConnect(bypassPort, echoTarget)
 	cleanupBypass()
 	if bypassErr != nil || bypassCode != http.StatusOK {
 		t.Fatalf("bypass probe proxy must succeed while relay is soft-blocked: code=%d err=%v", bypassCode, bypassErr)
@@ -750,7 +768,7 @@ func TestWatchdogFourStatesSettlingDegradedRestrictedCloseAllTunnels(t *testing.
 	}
 
 	// 3. Confirmed Restricted region MUST immediately call SetSoftBlocked + CloseAllTunnels + FreezeClaudeDesktop!
-	liveTunnel, liveCode, err := dialHTTPConnect(gwPort, echoAddr)
+	liveTunnel, liveCode, err := dialHTTPConnect(gwPort, echoTarget)
 	if err != nil || liveCode != http.StatusOK {
 		t.Fatalf("failed to establish live tunnel before restricted test: code=%d err=%v", liveCode, err)
 	}
@@ -900,7 +918,7 @@ func TestWatchdogUpstreamPassiveAntiFalseFreezeVsLocalRedLine(t *testing.T) {
 	}
 	_, _ = ctrl.ensureRelayRunning(localCfg)
 	// Pump bytes through local gateway too so LastUpstreamRxAt is guaranteed <15s.
-	conn2, code2, err := dialHTTPConnect(gwPort, echoAddr)
+	conn2, code2, err := dialHTTPConnect(gwPort, "claude.ai:443")
 	if err != nil || code2 != http.StatusOK {
 		t.Fatalf("dial local gateway: code=%d err=%v", code2, err)
 	}
@@ -1369,8 +1387,9 @@ func TestGatewaySoftBlockClearedOnSettlingAndStep4Recovery(t *testing.T) {
 	t.Cleanup(func() { core.CommonProxyPorts = origCommon })
 	core.InvalidateProxyProtocolCache()
 
-	localProxyPort, _ := startMockHTTPConnectProxy(t)
 	echoAddr := startEchoTarget(t)
+	echoTarget := "echo.example:443"
+	localProxyPort, _ := startMockHTTPConnectProxyRewrite(t, map[string]string{echoTarget: echoAddr})
 	adp := &gatewayTestAdapter{
 		sysProxies: []OSProxyCandidate{{Host: "127.0.0.1", Port: localProxyPort, Scheme: "http"}},
 		appRunning: true,
@@ -1421,7 +1440,7 @@ func TestGatewaySoftBlockClearedOnSettlingAndStep4Recovery(t *testing.T) {
 	if blocked, _ := ctrl.relay.IsSoftBlocked(); blocked {
 		t.Fatal("P0-1 regression: relay remained softBlocked=true after transitioning to WatchdogHealthy in step 4")
 	}
-	conn, code, err := dialHTTPConnect(gwPort, echoAddr)
+	conn, code, err := dialHTTPConnect(gwPort, echoTarget)
 	if err != nil || code != http.StatusOK {
 		t.Fatalf("gateway must forward traffic after step-4 recovery, got code=%d err=%v", code, err)
 	}

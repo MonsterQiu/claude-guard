@@ -616,7 +616,11 @@ func TestLocalGatewayRelayBridgesSOCKS5AndSkipsBadPorts(t *testing.T) {
 				var pb [2]byte
 				_, _ = io.ReadFull(conn, pb[:])
 				port := binary.BigEndian.Uint16(pb[:])
-				dst, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+				dialAddr := net.JoinHostPort(host, strconv.Itoa(int(port)))
+				if dialAddr == "nonclaude.example:80" {
+					dialAddr = strings.TrimPrefix(target.URL, "http://")
+				}
+				dst, err := net.Dial("tcp", dialAddr)
 				if err != nil {
 					_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 					return
@@ -664,7 +668,7 @@ func TestLocalGatewayRelayBridgesSOCKS5AndSkipsBadPorts(t *testing.T) {
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true},
 		Timeout:   3 * time.Second,
 	}
-	resp, err := client.Get(target.URL)
+	resp, err := client.Get("http://nonclaude.example/")
 	if err != nil {
 		t.Fatalf("GET via LocalGatewayRelay->SOCKS5 failed: %v", err)
 	}
@@ -684,7 +688,7 @@ func TestLocalGatewayRelayBridgesSOCKS5AndSkipsBadPorts(t *testing.T) {
 	}
 	// Because LocalProxyRegistry probed socksPort once, subsequent dials must speak SOCKS5 on byte 0.
 	before := httpRejectedOnSocks.Load()
-	resp2, err := client.Get(target.URL)
+	resp2, err := client.Get("http://nonclaude.example/")
 	if err != nil {
 		t.Fatalf("2nd GET failed: %v", err)
 	}
@@ -746,13 +750,16 @@ func TestRelayPlainHTTPWebSocketUpgradeAndStreamingFlush(t *testing.T) {
 		}
 	}()
 
-	// Simple direct HTTP CONNECT upstream proxy.
+	// Simple direct HTTP CONNECT upstream proxy rewriting synthetic hostnames to local test servers.
 	upLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer upLn.Close()
-	go serveMockHTTPConnectProxy(upLn, "", "")
+	go serveMockHTTPConnectProxyRewrite(upLn, "", "", map[string]string{
+		"sse.example:80": strings.TrimPrefix(sseSrv.URL, "http://"),
+		"ws.example:80":  wsLn.Addr().String(),
+	})
 
 	relay := NewRelayServer(UpstreamConfig{
 		Protocol: UpstreamProtoHTTP,
@@ -772,7 +779,7 @@ func TestRelayPlainHTTPWebSocketUpgradeAndStreamingFlush(t *testing.T) {
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true},
 		Timeout:   4 * time.Second,
 	}
-	resp, err := client.Get(sseSrv.URL)
+	resp, err := client.Get("http://sse.example/")
 	if err != nil {
 		t.Fatalf("SSE GET failed: %v", err)
 	}
@@ -797,11 +804,9 @@ func TestRelayPlainHTTPWebSocketUpgradeAndStreamingFlush(t *testing.T) {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	wsAddr := wsLn.Addr().String()
-	_, err = io.WriteString(conn, fmt.Sprintf(
-		"GET http://%s/mcp HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-		wsAddr, wsAddr,
-	))
+	_, err = io.WriteString(conn,
+		"GET http://ws.example/mcp HTTP/1.1\r\nHost: ws.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -858,7 +863,9 @@ func TestRelaySoftBlockCloseAllTunnelsAndZeroByteTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer upLn.Close()
-	go serveMockHTTPConnectProxy(upLn, "", "")
+	go serveMockHTTPConnectProxyRewrite(upLn, "", "", map[string]string{
+		"tunnel.example:443": targetLn.Addr().String(),
+	})
 
 	relay := NewRelayServer(UpstreamConfig{
 		Protocol: UpstreamProtoHTTP,
@@ -878,7 +885,7 @@ func TestRelaySoftBlockCloseAllTunnelsAndZeroByteTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c1.Close()
-	tAddr := targetLn.Addr().String()
+	tAddr := "tunnel.example:443"
 	_, _ = io.WriteString(c1, fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", tAddr, tAddr))
 	br1 := bufio.NewReader(c1)
 	resp1, err := http.ReadResponse(br1, &http.Request{Method: http.MethodConnect})
@@ -1259,7 +1266,7 @@ func TestEvaluateUpstreamPoolWithTunPropagatesTunActive(t *testing.T) {
 	poolProbeExitFn = func(ctx context.Context, port int) ExitInfo {
 		proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
 		client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}, Timeout: 3 * time.Second}
-		resp, err := client.Get(target.URL)
+		resp, err := client.Get("http://ipinfo.io/json")
 		if err != nil {
 			return ExitInfo{Reachable: false, Message: err.Error()}
 		}

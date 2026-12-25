@@ -122,7 +122,11 @@ func (w *windowsAdapter) QuitBrowser(pid int, force bool) bool {
 
 // openAsUsual opens a page as if Furci was not there.
 func openAsUsual(link string) int {
-	if err := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", link).Start(); err != nil {
+	cleanURL, err := validateExternalHTTPURL(link)
+	if err != nil {
+		return 1
+	}
+	if err := browserExecCommand("rundll32.exe", "url.dll,FileProtocolHandler", cleanURL).Start(); err != nil {
 		return 1
 	}
 	return 0
