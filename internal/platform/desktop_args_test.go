@@ -99,8 +99,41 @@ func TestParseDarwinClaudeRunState(t *testing.T) {
 	t.Run("only isolated profile running", func(t *testing.T) {
 		ps := "60800 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/demo/.furci/profiles/work --proxy-server=http://127.0.0.1:17891"
 		st := parseDarwinClaudeRunState(ps, 99999, subs, 17890, "http://127.0.0.1:17890")
-		if st.MainRunning || st.SameProxy || !st.IsolatedRunning {
+		if st.MainRunning || st.SameProxy || st.Unprotected || !st.IsolatedRunning {
 			t.Fatalf("expected only IsolatedRunning=true, got %+v", st)
+		}
+	})
+
+	t.Run("user-data-dir without proxy-server is flagged unprotected", func(t *testing.T) {
+		ps := "60801 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/tmp/rogue-profile"
+		st := parseDarwinClaudeRunState(ps, 99999, subs, 17890, "http://127.0.0.1:17890")
+		if !st.MainRunning || st.SameProxy || !st.Unprotected || st.IsolatedRunning {
+			t.Fatalf("user-data-dir without --proxy-server must be flagged unprotected, got %+v", st)
+		}
+		if !slices.Equal(st.MainPIDs, []int{60801}) {
+			t.Fatalf("MainPIDs = %v, want [60801]", st.MainPIDs)
+		}
+	})
+
+	t.Run("user-data-dir with non-Furci or direct proxy-server is flagged unprotected", func(t *testing.T) {
+		for _, proxyFlag := range []string{
+			"--proxy-server=direct://",
+			"--proxy-server=http://127.0.0.1:7890",
+			"--proxy-server=http://198.51.100.10:8080",
+		} {
+			ps := "60802 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/tmp/rogue " + proxyFlag
+			st := parseDarwinClaudeRunState(ps, 99999, subs, 17890, "http://127.0.0.1:17890")
+			if !st.MainRunning || st.SameProxy || !st.Unprotected || st.IsolatedRunning {
+				t.Fatalf("user-data-dir with %s must be flagged unprotected, got %+v", proxyFlag, st)
+			}
+		}
+	})
+
+	t.Run("user-data-dir pointing to active localhost Furci relay is accepted", func(t *testing.T) {
+		ps := "60803 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/Users/demo/.furci/profiles/work --proxy-server=http://localhost:17890"
+		st := parseDarwinClaudeRunState(ps, 99999, subs, 17890, "http://127.0.0.1:17890")
+		if st.MainRunning || st.Unprotected || !st.IsolatedRunning {
+			t.Fatalf("expected valid localhost Furci relay profile to be isolated & protected, got %+v", st)
 		}
 	})
 }
@@ -195,6 +228,27 @@ func TestParseWindowsClaudeRunState(t *testing.T) {
 		st := parseWindowsClaudeRunState(cim, 9999, nil, 17890, "http://127.0.0.1:17890")
 		if st.MainRunning || st.Unprotected || !st.IsolatedRunning {
 			t.Fatalf("child of protected isolated profile must not be flagged unprotected main: %+v", st)
+		}
+	})
+
+	t.Run("Windows user-data-dir without Furci proxy-server is flagged unprotected", func(t *testing.T) {
+		for _, cmd := range []string{
+			`7001	100	"C:\Users\Demo\AppData\Local\AnthropicClaude\app-1.0.0\Claude.exe" --user-data-dir=C:\Temp\rogue`,
+			`7002	100	"C:\Users\Demo\AppData\Local\AnthropicClaude\app-1.0.0\Claude.exe" --user-data-dir=C:\Temp\rogue --proxy-server=direct://`,
+			`7003	100	"C:\Users\Demo\AppData\Local\AnthropicClaude\app-1.0.0\Claude.exe" --user-data-dir=C:\Temp\rogue --proxy-server=http://127.0.0.1:7890`,
+		} {
+			st := parseWindowsClaudeRunState(cmd, 9999, nil, 17890, "http://127.0.0.1:17890")
+			if !st.MainRunning || !st.Unprotected || st.SameProxy || st.IsolatedRunning {
+				t.Fatalf("Windows user-data-dir bypass must be flagged unprotected (%s): %+v", cmd, st)
+			}
+		}
+	})
+
+	t.Run("Windows user-data-dir with localhost Furci relay is accepted", func(t *testing.T) {
+		cim := `7004	100	"C:\Users\Demo\AppData\Local\AnthropicClaude\app-1.0.0\Claude.exe" --user-data-dir=C:\Users\Demo\.furci\profiles\work --proxy-server=http://localhost:17890`
+		st := parseWindowsClaudeRunState(cim, 9999, nil, 17890, "http://127.0.0.1:17890")
+		if st.MainRunning || st.Unprotected || !st.IsolatedRunning {
+			t.Fatalf("Windows localhost Furci relay profile should be protected isolated: %+v", st)
 		}
 	})
 }

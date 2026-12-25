@@ -28,11 +28,104 @@ import (
 	"furci/internal/core"
 )
 
+func darwinSeatbeltProfilePath() string {
+	return filepath.Join(core.HomeDir(), "claude.sb")
+}
+
+func escapeSBPLString(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return s
+}
+
+func buildMacSandboxProfile(proxyPort int, blockedLocalPorts []int) string {
+	var sb strings.Builder
+	sb.WriteString("(version 1)\n")
+	sb.WriteString("(allow default)\n")
+
+	rawHome := filepath.Clean(core.HomeDir())
+	canonHome := rawHome
+	if resolved, err := filepath.EvalSymlinks(rawHome); err == nil && strings.TrimSpace(resolved) != "" {
+		canonHome = filepath.Clean(resolved)
+	}
+	if canonHome != "" && canonHome != "." {
+		fmt.Fprintf(&sb, "(deny file-write* (subpath \"%s\"))\n", escapeSBPLString(canonHome))
+	}
+	if rawHome != "" && rawHome != "." && rawHome != canonHome {
+		fmt.Fprintf(&sb, "(deny file-write* (subpath \"%s\"))\n", escapeSBPLString(rawHome))
+	}
+
+	// Block background NSURLSession daemon lookup so sandboxed children cannot hand off requests out-of-band.
+	sb.WriteString("(deny mach-lookup (global-name \"com.apple.nsurlsessiond\"))\n")
+
+	// Deny all outbound network by default, then permit Unix sockets and loopback except
+	// underlying system proxy ports (e.g. Shadowrocket/Clash :7890) so sandboxed children
+	// cannot bypass Furci's loopback gateway while local dev servers/databases stay reachable.
+	// Note: macOS Seatbelt evaluates rules last-match-wins, and `(deny network-outbound)` without
+	// a remote-ip predicate allows subsequent port-specific `(deny network-outbound (remote ip "localhost:<sp>"))`
+	// rules after `(allow network-outbound (remote ip "localhost:*"))` to deny only `<sp>`.
+	sb.WriteString("(deny network-outbound)\n")
+	sb.WriteString("(allow network-outbound (remote unix-socket))\n")
+	sb.WriteString("(allow network-outbound (remote ip \"localhost:*\"))\n")
+	sb.WriteString("(allow network-inbound (local ip \"localhost:*\"))\n")
+	sb.WriteString("(allow network-bind (local ip \"localhost:*\"))\n")
+
+	seen := make(map[int]bool)
+	ports := make([]int, 0, len(blockedLocalPorts))
+	for _, sp := range blockedLocalPorts {
+		if sp <= 0 || sp > 65535 || sp == proxyPort || seen[sp] {
+			continue
+		}
+		seen[sp] = true
+		ports = append(ports, sp)
+	}
+	sort.Ints(ports)
+	for _, sp := range ports {
+		fmt.Fprintf(&sb, "(deny network-outbound (remote ip \"localhost:%d\"))\n", sp)
+	}
+	return sb.String()
+}
+
+func writeMacSandboxProfile(proxyPort int, blockedLocalPorts []int) (string, error) {
+	home := core.HomeDir()
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(home, 0o700)
+	profile := buildMacSandboxProfile(proxyPort, blockedLocalPorts)
+	path := darwinSeatbeltProfilePath()
+	if err := core.WriteFileAtomic(path, []byte(profile), 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func (d *darwinAdapter) detectBlockedLocalProxyPorts(proxyPort int) []int {
+	var ports []int
+	seen := make(map[int]bool)
+	add := func(p int) {
+		if p <= 0 || p > 65535 || p == proxyPort || core.IsGuardRelayPort(p) || seen[p] {
+			return
+		}
+		seen[p] = true
+		ports = append(ports, p)
+	}
+	add(d.DetectSystemProxyPort())
+	for _, cand := range d.DetectSystemProxies() {
+		if cand.IsLoopback() {
+			add(cand.Port)
+		}
+	}
+	sort.Ints(ports)
+	return ports
+}
+
 const darwinSeatbeltProfile = `(version 1)
 (allow default)
-(deny network-outbound (remote ip "*:*"))
-(allow network-outbound (remote ip "localhost:*"))
+(deny mach-lookup (global-name "com.apple.nsurlsessiond"))
+(deny network-outbound)
 (allow network-outbound (remote unix-socket))
+(allow network-outbound (remote ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
 (allow network-bind (local ip "localhost:*"))
 `
@@ -793,10 +886,17 @@ func shellSingleQuote(s string) string {
 }
 
 func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
-	binDir := core.BinDir()
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
+	homeDir := core.HomeDir()
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		return err
 	}
+	_ = os.Chmod(homeDir, 0o700)
+
+	binDir := core.BinDir()
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		return err
+	}
+	_ = os.Chmod(binDir, 0o700)
 
 	coreBin := filepath.Join(binDir, "furci-core")
 	if selfExe != "" {
@@ -811,13 +911,13 @@ func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 
 	shimPath := filepath.Join(binDir, "claude")
 	shimScript := fmt.Sprintf("#!/bin/zsh\nexec %s __shim \"$@\"\n", shellSingleQuote(coreBin))
-	if err := os.WriteFile(shimPath, []byte(shimScript), 0o755); err != nil {
+	if err := writeExecutableAtomically(binDir, shimPath, "claude", shimScript); err != nil {
 		return err
 	}
 
 	ideWrapper := d.IDEWrapperPath()
 	wrapScript := fmt.Sprintf("#!/bin/zsh\nexec %s __wrap \"$@\"\n", shellSingleQuote(coreBin))
-	if err := os.WriteFile(ideWrapper, []byte(wrapScript), 0o755); err != nil {
+	if err := writeExecutableAtomically(binDir, ideWrapper, "claude-ide-wrapper", wrapScript); err != nil {
 		return err
 	}
 
@@ -846,7 +946,7 @@ func (d *darwinAdapter) InstallCLIShim(selfExe string) error {
 		}
 		existing, _ := os.ReadFile(rc)
 		if updated, changed := upsertFurciRCBlock(string(existing)); changed {
-			_ = os.WriteFile(rc, []byte(updated), mode)
+			_ = core.WriteFileAtomic(rc, []byte(updated), mode)
 		}
 	}
 	return nil
@@ -959,12 +1059,16 @@ func (d *darwinAdapter) UninstallCLIShim() error {
 		filepath.Join(home, ".zprofile"),
 		filepath.Join(home, ".bash_profile"),
 	} {
+		mode := os.FileMode(0o644)
+		if st, statErr := os.Stat(rc); statErr == nil {
+			mode = st.Mode().Perm()
+		}
 		data, err := os.ReadFile(rc)
 		if err != nil {
 			continue
 		}
 		if updated, changed := stripFurciRCBlock(string(data)); changed {
-			_ = os.WriteFile(rc, []byte(updated), 0o644)
+			_ = core.WriteFileAtomic(rc, []byte(updated), mode)
 		}
 	}
 	return nil
@@ -1054,7 +1158,7 @@ func (d *darwinAdapter) SetAutoStart(enable bool, selfExe string) error {
 	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(plistPath, []byte(plist), 0o644)
+	return core.WriteFileAtomic(plistPath, []byte(plist), 0o644)
 }
 
 func (d *darwinAdapter) IsAutoStartEnabled() bool {
@@ -1112,9 +1216,17 @@ func (d *darwinAdapter) ExecProtectedClaudeCLIWithProto(realClaude string, args 
 	if coreBin != "" {
 		_ = EnsureDarwinSandboxSSHShims(coreBin)
 	}
+	blockedLocalPorts := d.detectBlockedLocalProxyPorts(proxyPort)
+	profilePath, profileErr := writeMacSandboxProfile(proxyPort, blockedLocalPorts)
+	var sbFlag, sbVal string
+	if profileErr == nil && profilePath != "" {
+		sbFlag, sbVal = "-f", profilePath
+	} else {
+		sbFlag, sbVal = "-p", buildMacSandboxProfile(proxyPort, blockedLocalPorts)
+	}
 	env := buildProtectedEnvWithProto(proxyPort, proto, effectiveTZ, localeAlign)
 	if !keepAliveProcess {
-		sbArgs := append([]string{"sandbox-exec", "-p", darwinSeatbeltProfile, realClaude}, args...)
+		sbArgs := append([]string{"sandbox-exec", sbFlag, sbVal, realClaude}, args...)
 		if err := syscall.Exec("/usr/bin/sandbox-exec", sbArgs, env); err != nil {
 			fmt.Fprintf(os.Stderr, "⛔ [Furci] 启动内核防直连沙盒失败: %v\n", err)
 			return 1
@@ -1127,7 +1239,7 @@ func (d *darwinAdapter) ExecProtectedClaudeCLIWithProto(realClaude string, args 
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGWINCH)
 	defer signal.Stop(sigCh)
 
-	cmdArgs := append([]string{"-p", darwinSeatbeltProfile, realClaude}, args...)
+	cmdArgs := append([]string{sbFlag, sbVal, realClaude}, args...)
 	cmd := exec.Command("/usr/bin/sandbox-exec", cmdArgs...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
@@ -1667,20 +1779,22 @@ func (d *darwinAdapter) watchRoutes(ctx context.Context, signalFn func()) {
 
 // TestDirectLeakBlocked runs this binary's IPv4 leak probe inside the Seatbelt profile:
 // only a kernel denial (EPERM/EACCES) is a verified pass; offline/other errors report LeakUnverified.
-func (d *darwinAdapter) TestDirectLeakBlocked(ctx context.Context, _ int) (core.LeakCheck, string) {
-	return runDarwinSandboxLeakProbe(ctx, false)
+func (d *darwinAdapter) TestDirectLeakBlocked(ctx context.Context, proxyPort int) (core.LeakCheck, string) {
+	return d.runDarwinSandboxLeakProbe(ctx, proxyPort, false)
 }
 
 func (d *darwinAdapter) TestIPv6LeakBlocked(ctx context.Context) (core.LeakCheck, string) {
-	return runDarwinSandboxLeakProbe(ctx, true)
+	return d.runDarwinSandboxLeakProbe(ctx, 0, true)
 }
 
-func runDarwinSandboxLeakProbe(ctx context.Context, ipv6 bool) (core.LeakCheck, string) {
+func (d *darwinAdapter) runDarwinSandboxLeakProbe(ctx context.Context, proxyPort int, ipv6 bool) (core.LeakCheck, string) {
 	self, err := os.Executable()
 	if err != nil {
 		return core.LeakUnverified, "无法定位自身可执行文件：" + err.Error()
 	}
-	sbArgs := []string{"-p", darwinSeatbeltProfile, self, "__leakprobe"}
+	blockedLocalPorts := d.detectBlockedLocalProxyPorts(proxyPort)
+	profile := buildMacSandboxProfile(proxyPort, blockedLocalPorts)
+	sbArgs := []string{"-p", profile, self, "__leakprobe"}
 	label := "1.1.1.1:443"
 	if ipv6 {
 		sbArgs = append(sbArgs, "-6")

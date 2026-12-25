@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -32,7 +33,113 @@ const (
 	wfpWeightSpecificRule   = 15
 	wfpWeightLoopbackPermit = 12
 	wfpWeightCatchAllBlock  = 10
+
+	// maxWFPDesiredFileBytes bounds reads of user-writable wfp_desired.json from elevated helpers.
+	maxWFPDesiredFileBytes = 4 << 10
 )
+
+// stagedWFPDirFrom returns the Admin-protected ProgramData staging directory for
+// the elevated Windows WFP scheduled-task helper (C:\ProgramData\Furci by default).
+func stagedWFPDirFrom(programData string) string {
+	pd := strings.TrimSpace(programData)
+	if pd == "" {
+		pd = `C:\ProgramData`
+	}
+	clean, err := cleanWindowsPath(pd)
+	if err != nil {
+		clean = `C:\ProgramData`
+	}
+	return strings.TrimRight(clean, `\`) + `\Furci`
+}
+
+func stagedWFPDir() string {
+	return stagedWFPDirFrom(os.Getenv("ProgramData"))
+}
+
+func stagedWFPHelperExePathFrom(programData string) string {
+	return stagedWFPDirFrom(programData) + `\bin\furci-wfp.exe`
+}
+
+func stagedWFPHelperExePath() string {
+	return stagedWFPHelperExePathFrom(os.Getenv("ProgramData"))
+}
+
+// isAllowedWFPResolvedBasename reports whether a symlink/reparse-resolved final executable
+// basename is an allowed Claude Desktop / CLI / updater binary for WFP filter attachment.
+func isAllowedWFPResolvedBasename(finalPath string) bool {
+	clean, err := ValidateWindowsTaskExePath(finalPath)
+	if err != nil {
+		return false
+	}
+	idx := strings.LastIndexByte(clean, '\\')
+	base := clean
+	if idx >= 0 {
+		base = clean[idx+1:]
+	}
+	switch strings.ToLower(base) {
+	case "claude.exe", "update.exe", "updater.exe", "squirrel.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseScheduledTaskCommand extracts and normalizes the <Actions><Exec><Command> path
+// from `schtasks /Query /TN FurciWFPHelper /XML` output.
+func parseScheduledTaskCommand(xmlData []byte) (string, bool) {
+	raw := decodeTaskXMLBytes(xmlData)
+	dec := xml.NewDecoder(strings.NewReader(raw))
+	dec.CharsetReader = func(_ string, input io.Reader) (io.Reader, error) { return input, nil }
+	var doc struct {
+		Actions struct {
+			Exec struct {
+				Command string `xml:"Command"`
+			} `xml:"Exec"`
+		} `xml:"Actions"`
+	}
+	if err := dec.Decode(&doc); err != nil {
+		return "", false
+	}
+	cmd := strings.TrimSpace(doc.Actions.Exec.Command)
+	cmd = strings.Trim(cmd, `"`)
+	clean, err := ValidateWindowsTaskExePath(cmd)
+	if err != nil {
+		return "", false
+	}
+	return clean, true
+}
+
+func decodeTaskXMLBytes(data []byte) string {
+	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xFE {
+		n := (len(data) - 2) / 2
+		u16 := make([]uint16, n)
+		for i := 0; i < n; i++ {
+			u16[i] = binary.LittleEndian.Uint16(data[2+i*2:])
+		}
+		return string(utf16.Decode(u16))
+	}
+	if len(data) >= 2 && data[0] == 0xFE && data[1] == 0xFF {
+		n := (len(data) - 2) / 2
+		u16 := make([]uint16, n)
+		for i := 0; i < n; i++ {
+			u16[i] = binary.BigEndian.Uint16(data[2+i*2:])
+		}
+		return string(utf16.Decode(u16))
+	}
+	return string(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
+}
+
+func isExpectedWFPTaskCommand(taskXML []byte, expectedExe string) bool {
+	cmd, ok := parseScheduledTaskCommand(taskXML)
+	if !ok {
+		return false
+	}
+	want, err := ValidateWindowsTaskExePath(expectedExe)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(cmd, want)
+}
 
 // ValidateWindowsTaskExePath validates and normalizes a Windows local-drive .exe path
 // in an OS-independent way so XML generation and tests behave identically on macOS and Windows.
@@ -427,6 +534,10 @@ func schtasksQueryArgs() []string {
 	return []string{"/Query", "/TN", WFPTaskName}
 }
 
+func schtasksQueryXMLArgs() []string {
+	return []string{"/Query", "/TN", WFPTaskName, "/XML"}
+}
+
 func schtasksRunArgs() []string {
 	return []string{"/Run", "/TN", WFPTaskName}
 }
@@ -520,10 +631,36 @@ func SaveWFPDesiredState(st WFPDesiredState) error {
 	return core.WriteFileAtomic(WFPDesiredStatePath(), data, 0o600)
 }
 
+// readWFPDesiredFile reads wfp_desired.json safely: rejects symlinks/reparse points via
+// os.Lstat and caps reads to maxWFPDesiredFileBytes (4 KiB) via io.LimitReader so an
+// unelevated user cannot trick the elevated __wfp-daemon into reading arbitrary files or OOMing.
+func readWFPDesiredFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular or symlink wfp desired state file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxWFPDesiredFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxWFPDesiredFileBytes {
+		return nil, fmt.Errorf("wfp desired state file exceeds %d bytes", maxWFPDesiredFileBytes)
+	}
+	return data, nil
+}
+
 // LoadWFPDesiredState reads wfp_desired.json if present and valid.
 func LoadWFPDesiredState() (WFPDesiredState, bool) {
 	var st WFPDesiredState
-	data, err := os.ReadFile(WFPDesiredStatePath())
+	data, err := readWFPDesiredFile(WFPDesiredStatePath())
 	if err != nil {
 		return st, false
 	}
@@ -545,10 +682,10 @@ type wfpDesiredCache struct {
 }
 
 func (c *wfpDesiredCache) Get() (WFPDesiredState, bool) {
-	info, err := os.Stat(WFPDesiredStatePath())
+	info, err := os.Lstat(WFPDesiredStatePath())
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err != nil {
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		c.valid = false
 		c.st = WFPDesiredState{}
 		c.ok = false

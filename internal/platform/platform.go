@@ -271,6 +271,7 @@ type Controller struct {
 	watchdogRun       bool
 	cancelWatch       context.CancelFunc
 	watchdogDone      chan struct{}
+	watchdogWG        sync.WaitGroup
 	cancelUpkeep      context.CancelFunc
 	lastTakeover      time.Time
 	lastSnapshot      core.StatusSnapshot
@@ -3622,6 +3623,7 @@ func (c *Controller) stopWatchdog() {
 	if done != nil {
 		<-done
 	}
+	c.watchdogWG.Wait()
 }
 
 // watchdogLoop combines zero-subprocess 2s checks, 1.5s debounced OS network notifications,
@@ -4097,7 +4099,9 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 		}
 		c.mu.Unlock()
 	}()
+	c.watchdogWG.Add(1)
 	go func() {
+		defer c.watchdogWG.Done()
 		for {
 			select {
 			case <-ctx.Done():

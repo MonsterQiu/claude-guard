@@ -3,6 +3,9 @@
 package platform
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -67,5 +70,44 @@ func TestRunWFPDaemonRefusesBadArguments(t *testing.T) {
 		if got := RunWFPDaemon(args); got != 2 {
 			t.Errorf("RunWFPDaemon(%q) = %d, want 2", args, got)
 		}
+	}
+}
+
+func TestV166WinSystemPathsCryptoNonceAndSymlinkVerification(t *testing.T) {
+	nonce1, err := generateCryptoEventNonce()
+	if err != nil {
+		t.Fatalf("generateCryptoEventNonce: %v", err)
+	}
+	nonce2, err := generateCryptoEventNonce()
+	if err != nil {
+		t.Fatalf("generateCryptoEventNonce #2: %v", err)
+	}
+	if len(nonce1) != 32 || !isValidEventNonce(nonce1) || nonce1 == nonce2 {
+		t.Fatalf("invalid crypto event nonces: %q vs %q", nonce1, nonce2)
+	}
+
+	schtasks := schtasksExePath()
+	ps := powershellExePath()
+	if !filepath.IsAbs(schtasks) || !strings.HasSuffix(strings.ToLower(schtasks), `\schtasks.exe`) {
+		t.Fatalf("unexpected schtasksExePath: %q", schtasks)
+	}
+	if !filepath.IsAbs(ps) || !strings.HasSuffix(strings.ToLower(ps), `\windowspowershell\v1.0\powershell.exe`) {
+		t.Fatalf("unexpected powershellExePath: %q", ps)
+	}
+
+	// Verify resolveAndVerifyWFPTargetPath accepts allowed basenames and rejects disallowed ones.
+	dir := t.TempDir()
+	allowedFile := filepath.Join(dir, "claude.exe")
+	disallowedFile := filepath.Join(dir, "svchost.exe")
+	for _, f := range []string{allowedFile, disallowedFile} {
+		if err := os.WriteFile(f, []byte("MZ"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, ok := resolveAndVerifyWFPTargetPath(allowedFile); !ok || !strings.HasSuffix(strings.ToLower(got), `\claude.exe`) {
+		t.Fatalf("resolveAndVerifyWFPTargetPath(claude.exe) = (%q, %v), want ok", got, ok)
+	}
+	if got, ok := resolveAndVerifyWFPTargetPath(disallowedFile); ok {
+		t.Fatalf("resolveAndVerifyWFPTargetPath(svchost.exe) = (%q, true), want false", got)
 	}
 }

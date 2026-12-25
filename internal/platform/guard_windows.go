@@ -386,7 +386,7 @@ func (w *windowsAdapter) discoverClaudeDesktopExePaths() []string {
 func runHiddenPowerShell(timeout time.Duration, script string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+	cmd := exec.CommandContext(ctx, powershellExePath(), "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return cmd.Output()
 }
@@ -1052,24 +1052,87 @@ func openDynamicWFP(claudePaths []string) (uintptr, bool) {
 		return 0, false
 	}
 
-	addedAny := false
+	// Deduplicate valid target paths (excluding .cmd scripts) and require ALL of them
+	// to mount cleanly before reporting WFP kernel lock active.
+	validTargetPaths := make([]string, 0, len(claudePaths))
+	seenTargets := make(map[string]bool, len(claudePaths))
 	for _, p := range claudePaths {
 		if strings.HasSuffix(strings.ToLower(p), ".cmd") {
 			continue
 		}
+		key := strings.ToLower(strings.TrimSpace(p))
+		if key == "" || seenTargets[key] {
+			continue
+		}
+		seenTargets[key] = true
+		validTargetPaths = append(validTargetPaths, p)
+	}
+	if len(validTargetPaths) == 0 {
+		procFwpmEngineClose0.Call(engine)
+		return 0, false
+	}
+
+	addedAppIDs := 0
+	for _, p := range validTargetPaths {
 		if addDynamicAppFilters(engine, subLayerKey, p) {
-			addedAny = true
+			addedAppIDs++
 		}
 	}
-	if !addedAny {
+	if addedAppIDs == 0 || addedAppIDs != len(validTargetPaths) {
+		fmt.Fprintf(os.Stderr, "[furci/wfp] partial WFP filter mount (%d/%d targets succeeded); failing closed\n", addedAppIDs, len(validTargetPaths))
 		procFwpmEngineClose0.Call(engine)
 		return 0, false
 	}
 	return engine, true
 }
 
+// resolveAndVerifyWFPTargetPath opens exePath, resolves its final volume DOS path via
+// GetFinalPathNameByHandle, and verifies that the resolved basename is still an allowed
+// Claude executable (claude.exe / Update.exe / Updater.exe / Squirrel.exe) to block
+// symlink/junction redirection onto arbitrary system binaries.
+func resolveAndVerifyWFPTargetPath(exePath string) (string, bool) {
+	namePtr, err := windows.UTF16PtrFromString(exePath)
+	if err != nil {
+		return "", false
+	}
+	h, err := windows.CreateFile(
+		namePtr,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		return "", false
+	}
+	defer windows.CloseHandle(h)
+
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	const volumeNameDOS = 0x0
+	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), volumeNameDOS)
+	if err != nil || n == 0 || int(n) >= len(buf) {
+		return "", false
+	}
+	finalRaw := strings.TrimPrefix(windows.UTF16ToString(buf[:n]), `\\?\`)
+	cleanFinal, err := ValidateWindowsTaskExePath(finalRaw)
+	if err != nil {
+		return "", false
+	}
+	if !isAllowedWFPResolvedBasename(cleanFinal) {
+		fmt.Fprintf(os.Stderr, "[furci/wfp] rejecting symlinked WFP target %s -> %s (disallowed basename)\n", exePath, cleanFinal)
+		return "", false
+	}
+	return cleanFinal, true
+}
+
 func addDynamicAppFilters(engine uintptr, subLayerKey windows.GUID, exePath string) bool {
-	pathPtr, err := windows.UTF16PtrFromString(exePath)
+	verifiedPath, ok := resolveAndVerifyWFPTargetPath(exePath)
+	if !ok {
+		return false
+	}
+	pathPtr, err := windows.UTF16PtrFromString(verifiedPath)
 	if err != nil {
 		return false
 	}
@@ -1077,7 +1140,7 @@ func addDynamicAppFilters(engine uintptr, subLayerKey windows.GUID, exePath stri
 	r1, _, _ := procFwpmGetAppId0.Call(uintptr(unsafe.Pointer(pathPtr)), uintptr(unsafe.Pointer(&appBlob)))
 	runtime.KeepAlive(pathPtr)
 	if r1 != 0 || appBlob == nil {
-		fmt.Fprintf(os.Stderr, "[furci/wfp] FwpmGetAppIdFromFileName0 failed (%s): 0x%x\n", exePath, r1)
+		fmt.Fprintf(os.Stderr, "[furci/wfp] FwpmGetAppIdFromFileName0 failed (%s): 0x%x\n", verifiedPath, r1)
 		return false
 	}
 	defer procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(&appBlob)))
