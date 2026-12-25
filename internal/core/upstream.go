@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -447,7 +448,9 @@ func isUntrustedExternalPresetDir(dir string) bool {
 	if err != nil || !st.IsDir() {
 		return true
 	}
-	if st.Mode().Perm()&0o002 != 0 {
+	// On Windows, os.Stat synthesizes POSIX mode 0777 for every writable directory
+	// regardless of NTFS ACLs, so the world-writable permission bit check only applies on Unix.
+	if runtime.GOOS != "windows" && st.Mode().Perm()&0o002 != 0 {
 		return true
 	}
 	return false
