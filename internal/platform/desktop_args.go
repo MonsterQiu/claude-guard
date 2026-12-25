@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"furci/internal/core"
 )
 
 const (
@@ -158,7 +160,7 @@ func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []s
 		if strings.Contains(p.cmd, "--type=") || strings.Contains(p.cmd, "crashpad") {
 			continue
 		}
-		if extractProxyServerArg(p.cmd) != "" {
+		if proxyArg := extractProxyServerArg(p.cmd); proxyArg != "" && isProtectedProxyServerArg(proxyArg, proxyPort, proxyURL) {
 			protectedTree[p.pid] = true
 		}
 	}
@@ -190,12 +192,26 @@ func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []s
 		if strings.Contains(p.cmd, "--type=") || strings.Contains(p.cmd, "crashpad") {
 			continue
 		}
+		proxyArg := extractProxyServerArg(p.cmd)
 		if strings.Contains(p.cmd, "--user-data-dir=") {
-			st.IsolatedRunning = true
-			isolatedRoots[p.pid] = true
+			if proxyArg != "" && isProtectedIsolatedProxyServerArg(proxyArg, proxyPort, proxyURL) {
+				st.IsolatedRunning = true
+				isolatedRoots[p.pid] = true
+				continue
+			}
+			// A Claude Desktop instance launched with --user-data-dir= without a valid
+			// Furci relay --proxy-server= (127.0.0.1:<port> / localhost:<port>) is unprotected
+			// and must NOT bypass detection.
+			st.MainRunning = true
+			st.MainPIDs = append(st.MainPIDs, p.pid)
+			mainSet[p.pid] = true
+			st.Unprotected = true
+			allMatch = false
+			if proxyArg != "" {
+				st.CurrentProxy = proxyArg
+			}
 			continue
 		}
-		proxyArg := extractProxyServerArg(p.cmd)
 		// Exempt descendant child processes of protected Claude Desktop instances
 		// (e.g. ELECTRON_RUN_AS_NODE=1 workers) from being flagged unprotected.
 		if proxyArg == "" && p.ppid > 0 && protectedTree[p.ppid] {
@@ -211,6 +227,12 @@ func parseDarwinClaudeRunState(psOutput string, selfPID int, matchSubstrings []s
 		}
 		if st.CurrentProxy == "" {
 			st.CurrentProxy = proxyArg
+		}
+		if !isProtectedProxyServerArg(proxyArg, proxyPort, proxyURL) {
+			st.Unprotected = true
+			allMatch = false
+			st.CurrentProxy = proxyArg
+			continue
 		}
 		if !proxyServerMatches(proxyArg, proxyPort, proxyURL) {
 			allMatch = false
@@ -310,7 +332,7 @@ func parseWindowsClaudeRunState(cimOutput string, selfPID int, verifiedPIDs map[
 		if strings.Contains(lower, "--type=") || strings.Contains(lower, "crashpad") || squirrelHookRe.MatchString(lower) {
 			continue
 		}
-		if extractProxyServerArg(p.cmd) != "" {
+		if proxyArg := extractProxyServerArg(p.cmd); proxyArg != "" && isProtectedProxyServerArg(proxyArg, proxyPort, proxyURL) {
 			protectedTree[p.pid] = true
 		}
 	}
@@ -340,12 +362,26 @@ func parseWindowsClaudeRunState(cimOutput string, selfPID int, verifiedPIDs map[
 		if strings.Contains(lower, "--type=") || strings.Contains(lower, "crashpad") || squirrelHookRe.MatchString(lower) {
 			continue
 		}
+		proxyArg := extractProxyServerArg(p.cmd)
 		if strings.Contains(lower, "--user-data-dir=") {
-			st.IsolatedRunning = true
-			isolatedRoots[p.pid] = true
+			if proxyArg != "" && isProtectedIsolatedProxyServerArg(proxyArg, proxyPort, proxyURL) {
+				st.IsolatedRunning = true
+				isolatedRoots[p.pid] = true
+				continue
+			}
+			// A Claude Desktop instance launched with --user-data-dir= without a valid
+			// Furci relay --proxy-server= (127.0.0.1:<port> / localhost:<port>) is unprotected
+			// and must NOT bypass detection.
+			st.MainRunning = true
+			st.MainPIDs = append(st.MainPIDs, p.pid)
+			mainSet[p.pid] = true
+			st.Unprotected = true
+			allMatch = false
+			if proxyArg != "" {
+				st.CurrentProxy = proxyArg
+			}
 			continue
 		}
-		proxyArg := extractProxyServerArg(p.cmd)
 		// Exempt descendant child processes of protected Claude Desktop instances
 		// (e.g. ELECTRON_RUN_AS_NODE=1 workers) from being flagged unprotected.
 		if proxyArg == "" && p.ppid > 0 && protectedTree[p.ppid] {
@@ -361,6 +397,12 @@ func parseWindowsClaudeRunState(cimOutput string, selfPID int, verifiedPIDs map[
 		}
 		if st.CurrentProxy == "" {
 			st.CurrentProxy = proxyArg
+		}
+		if !isProtectedProxyServerArg(proxyArg, proxyPort, proxyURL) {
+			st.Unprotected = true
+			allMatch = false
+			st.CurrentProxy = proxyArg
+			continue
 		}
 		if !proxyServerMatches(proxyArg, proxyPort, proxyURL) {
 			allMatch = false
@@ -657,6 +699,10 @@ func proxyServerMatches(val string, proxyPort int, proxyURL string) bool {
 			fmt.Sprintf("socks5h://127.0.0.1:%d", proxyPort),
 			fmt.Sprintf("socks5://127.0.0.1:%d", proxyPort),
 			fmt.Sprintf("127.0.0.1:%d", proxyPort),
+			fmt.Sprintf("http://localhost:%d", proxyPort),
+			fmt.Sprintf("socks5h://localhost:%d", proxyPort),
+			fmt.Sprintf("socks5://localhost:%d", proxyPort),
+			fmt.Sprintf("localhost:%d", proxyPort),
 		} {
 			if strings.EqualFold(val, cand) {
 				return true
@@ -664,4 +710,70 @@ func proxyServerMatches(val string, proxyPort int, proxyURL string) bool {
 		}
 	}
 	return false
+}
+
+func parseLoopbackProxyServerPort(val string) (int, bool) {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0, false
+	}
+	raw := val
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return 0, false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return 0, false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host != "127.0.0.1" && host != "localhost" {
+		return 0, false
+	}
+	p, err := strconv.Atoi(u.Port())
+	if err != nil || p <= 0 || p > 65535 {
+		return 0, false
+	}
+	return p, true
+}
+
+// isProtectedProxyServerArg reports whether a --proxy-server= value points to a valid
+// loopback proxy (127.0.0.1:<port> or localhost:<port>), rather than `direct://` or an
+// arbitrary external/spoofed host. When proxyPort/proxyURL are provided, matching them
+// is also accepted.
+func isProtectedProxyServerArg(val string, proxyPort int, proxyURL string) bool {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return false
+	}
+	if proxyServerMatches(val, proxyPort, proxyURL) {
+		return true
+	}
+	_, ok := parseLoopbackProxyServerPort(val)
+	return ok
+}
+
+// isProtectedIsolatedProxyServerArg reports whether a `--user-data-dir=...` Claude Desktop
+// instance carries a `--proxy-server=` pointing to Furci's active relay (`127.0.0.1:<port>`
+// or `localhost:<port>`, either matching the requested proxyPort/proxyURL or in Furci's
+// dedicated/active guard relay port set). Arbitrary non-Furci ports (e.g. direct:// or :7890)
+// or missing --proxy-server= fail closed as unprotected.
+func isProtectedIsolatedProxyServerArg(val string, proxyPort int, proxyURL string) bool {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return false
+	}
+	if proxyServerMatches(val, proxyPort, proxyURL) {
+		return true
+	}
+	p, ok := parseLoopbackProxyServerPort(val)
+	if !ok {
+		return false
+	}
+	return core.IsGuardRelayPort(p)
 }
