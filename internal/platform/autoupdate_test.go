@@ -27,6 +27,7 @@ type updateFeed struct {
 	downloads    atomic.Int32
 	fail         atomic.Bool // the manifest answers 500
 	failPackages atomic.Bool // the packages answer 404
+	publish      func(version, notes string)
 }
 
 func newUpdateFeed(t *testing.T, version string) *updateFeed {
@@ -48,14 +49,14 @@ func newUpdateFeed(t *testing.T, version string) *updateFeed {
 		_ = f.Close()
 	}
 	feed := &updateFeed{pub: pub}
-	var manifest core.UpdateManifest
+	var manifest atomic.Pointer[core.UpdateManifest]
 	feed.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/latest.json" {
 			if feed.fail.Load() {
 				http.Error(w, "boom", http.StatusInternalServerError)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(manifest)
+			_ = json.NewEncoder(w).Encode(manifest.Load())
 			return
 		}
 		feed.downloads.Add(1)
@@ -66,11 +67,15 @@ func newUpdateFeed(t *testing.T, version string) *updateFeed {
 		http.ServeFile(w, r, filepath.Join(dist, filepath.Base(r.URL.Path)))
 	}))
 	t.Cleanup(feed.srv.Close)
-	m, err := core.BuildSignedManifest(version, dist, feed.srv.URL, "· 修复若干问题", priv)
-	if err != nil {
-		t.Fatal(err)
+	feed.publish = func(version, notes string) {
+		t.Helper()
+		m, err := core.BuildSignedManifest(version, dist, feed.srv.URL, notes, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifest.Store(&m)
 	}
-	manifest = m
+	feed.publish(version, "· 修复若干问题")
 	return feed
 }
 
@@ -121,8 +126,53 @@ func (r *updateRig) state() (notices []string, snap core.StatusSnapshot, exe str
 	return append([]string(nil), r.notices...), r.snap, string(data)
 }
 
+func TestUpdateDefaultOnlyNotifies(t *testing.T) {
+	rig := newUpdateRig(t)
+	feed := newUpdateFeed(t, "9.9.9")
+	if err := rig.ctrl.SaveUpdateSettings(feed.srv.URL, feed.pub); err != nil {
+		t.Fatal(err)
+	}
+	rig.ctrl.autoUpdateOnce(context.Background())
+	notices, snap, exe := rig.state()
+	if feed.downloads.Load() != 0 || exe != "exe-old" || snap.AutoUpdate || len(notices) != 1 ||
+		snap.UpdateAvailableVersion != "9.9.9" || snap.UpdateNotes != "· 修复若干问题" {
+		t.Fatalf("default must offer notes before downloading, got %d downloads, version %q", feed.downloads.Load(), snap.UpdateAvailableVersion)
+	}
+}
+
+func enableAutoUpdate(t *testing.T) {
+	t.Helper()
+	cfg := core.LoadConfig()
+	cfg.SetAutoUpdate(true)
+	if err := core.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManualUpdateCheckDoesNotScheduleDownload(t *testing.T) {
+	rig := newUpdateRig(t)
+	enableAutoUpdate(t)
+	feed := newUpdateFeed(t, "9.9.9")
+	if err := rig.ctrl.SaveUpdateSettings(feed.srv.URL, feed.pub); err != nil {
+		t.Fatal(err)
+	}
+	rig.ctrl.updateKick = make(chan struct{}, 1)
+	res, err := rig.ctrl.CheckAppUpdate(context.Background())
+	if err != nil || !res.Available || !res.Verified || res.Notes != "· 修复若干问题" {
+		t.Fatalf("manual check did not return the signed notes: %v", err)
+	}
+	if len(rig.ctrl.updateKick) != 0 || feed.downloads.Load() != 0 {
+		t.Fatal("manual check started a download before confirmation")
+	}
+	rig.ctrl.autoUpdateOnce(context.Background())
+	if feed.downloads.Load() != 0 || !core.LoadConfig().AutoUpdateEnabled() {
+		t.Fatal("a scheduled check bypassed the decision or overwrote the user's setting")
+	}
+}
+
 func TestAutoUpdate_InstallsOnceAndAnnouncesOnce(t *testing.T) {
 	rig := newUpdateRig(t)
+	enableAutoUpdate(t)
 	feed := newUpdateFeed(t, "9.9.9")
 	if err := rig.ctrl.SaveUpdateSettings(feed.srv.URL, feed.pub); err != nil {
 		t.Fatal(err)
@@ -191,14 +241,24 @@ func TestAutoUpdate_OffAnnouncesAndWaitsForTheUser(t *testing.T) {
 
 func TestStartAppUpdateDownload_RunsInTheBackground(t *testing.T) {
 	rig := newUpdateRig(t)
-	if err := rig.ctrl.StartAppUpdateDownload(); err == nil {
+	if err := rig.ctrl.StartAppUpdateDownload(""); err == nil {
 		t.Fatal("a download started without an update source")
 	}
 	feed := newUpdateFeed(t, "9.9.9")
 	if err := rig.ctrl.SaveUpdateSettings(feed.srv.URL, feed.pub); err != nil {
 		t.Fatal(err)
 	}
-	if err := rig.ctrl.StartAppUpdateDownload(); err != nil {
+	if _, err := rig.ctrl.CheckAppUpdate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, reviewed, _ := rig.state()
+	if reviewed.UpdateManifestID == "" || feed.downloads.Load() != 0 {
+		t.Fatal("expected a signed offer and no download until confirmation")
+	}
+	if err := rig.ctrl.StartAppUpdateDownload("different"); err == nil {
+		t.Fatal("accepted an unreviewed release")
+	}
+	if err := rig.ctrl.StartAppUpdateDownload(reviewed.UpdateManifestID); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(15 * time.Second)
@@ -209,13 +269,52 @@ func TestStartAppUpdateDownload_RunsInTheBackground(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if _, _, exe := rig.state(); exe != "exe-9.9.9" {
-		t.Fatalf("exe = %q", exe)
+	if _, _, exe := rig.state(); exe != "exe-9.9.9" || feed.downloads.Load() != 1 {
+		t.Fatalf("exe = %q, downloads = %d", exe, feed.downloads.Load())
+	}
+	feed.publish("9.9.10", "另一版的说明")
+	if _, err := rig.ctrl.CheckAppUpdate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, s, _ := rig.state(); s.UpdateReadyVersion != "9.9.9" || s.UpdateNotes != reviewed.UpdateNotes {
+		t.Fatal("restart would show another release's notes")
+	}
+}
+
+func TestConfirmedDownloadRejectsChangedSignedNotes(t *testing.T) {
+	rig := newUpdateRig(t)
+	feed := newUpdateFeed(t, "9.9.9")
+	if err := rig.ctrl.SaveUpdateSettings(feed.srv.URL, feed.pub); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rig.ctrl.CheckAppUpdate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, reviewed, _ := rig.state()
+	feed.publish("9.9.9", "替换后的说明")
+	if err := rig.ctrl.StartAppUpdateDownload(reviewed.UpdateManifestID); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		notices, s, exe := rig.state()
+		if len(notices) > 0 {
+			if s.UpdateBusy || !strings.Contains(s.UpdateStatus, "重新查看") || s.UpdateNotes != "替换后的说明" ||
+				s.UpdateManifestID == reviewed.UpdateManifestID || feed.downloads.Load() != 0 || exe != "exe-old" {
+				t.Fatal("the changed release must be offered again without downloading or installing it")
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no changed-release notice")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
 func TestAutoUpdate_FailingDownloadLoggedOnce(t *testing.T) {
 	rig := newUpdateRig(t)
+	enableAutoUpdate(t)
 	feed := newUpdateFeed(t, "9.9.9")
 	feed.failPackages.Store(true)
 	if err := rig.ctrl.SaveUpdateSettings(feed.srv.URL, feed.pub); err != nil {
@@ -263,6 +362,7 @@ func TestAutoUpdate_UnconfiguredAndFailedChecks(t *testing.T) {
 
 func TestUpdateLoop_KickChecksNow(t *testing.T) {
 	rig := newUpdateRig(t)
+	enableAutoUpdate(t)
 	feed := newUpdateFeed(t, "9.9.9")
 	if err := rig.ctrl.SaveUpdateSettings(feed.srv.URL, feed.pub); err != nil {
 		t.Fatal(err)
@@ -329,9 +429,14 @@ func TestStartAppUpdateDownload_DoubleClickGuardAndStopUpdateLoopWait(t *testing
 	manifestStarted := make(chan struct{}, 4)
 	releaseManifest := make(chan struct{})
 	var reqCount atomic.Int32
+	var reviewed atomic.Bool
 	var manifest core.UpdateManifest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/latest.json" {
+			if !reviewed.Load() {
+				_ = json.NewEncoder(w).Encode(manifest)
+				return
+			}
 			reqCount.Add(1)
 			select {
 			case manifestStarted <- struct{}{}:
@@ -369,11 +474,16 @@ func TestStartAppUpdateDownload_DoubleClickGuardAndStopUpdateLoopWait(t *testing
 		t.Fatal(err)
 	}
 
-	if err := rig.ctrl.StartAppUpdateDownload(); err != nil {
+	if _, err := rig.ctrl.CheckAppUpdate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	reviewed.Store(true)
+	_, snap, _ := rig.state()
+	if err := rig.ctrl.StartAppUpdateDownload(snap.UpdateManifestID); err != nil {
 		t.Fatalf("first StartAppUpdateDownload failed: %v", err)
 	}
 	// Immediate double-click while checking must be rejected with errUpdateBusy.
-	if err := rig.ctrl.StartAppUpdateDownload(); err != errUpdateBusy {
+	if err := rig.ctrl.StartAppUpdateDownload(snap.UpdateManifestID); err != errUpdateBusy {
 		t.Fatalf("second StartAppUpdateDownload = %v, want %v", err, errUpdateBusy)
 	}
 	select {

@@ -131,6 +131,8 @@ type DesktopUI struct {
 	confirmRestartClaude  bool
 	confirmQuitWithClaude bool
 	confirmRestartUpdate  bool
+	confirmDownloadUpdate bool
+	review                updateReview
 	cutOff                string // whom the quit being confirmed cuts off, see cutOffByQuit
 	duetStopped           bool   // the quit being confirmed lets Claude Duet go on, which Furci has stopped
 	restartCutOff         string // whom the update restart being confirmed cuts off
@@ -316,6 +318,9 @@ func RenderPreview(pv Preview) *image.RGBA {
 		confirmRestartClaude:  pv.ConfirmRestartClaude,
 		confirmQuitWithClaude: pv.ConfirmQuitWithClaude,
 		confirmRestartUpdate:  pv.ConfirmRestartUpdate,
+		review:                reviewOf(pv.Snap),
+		restartCutOff:         pv.CutOff,
+		restartDuetStopped:    pv.DuetStopped,
 		cutOff:                pv.CutOff,
 		duetStopped:           pv.DuetStopped,
 		restartPromptTitle:    "重启 Claude 以切换代理？",
@@ -1061,7 +1066,7 @@ func (d *DesktopUI) hasOpenModal() bool {
 	return d.showUpstreamModal || d.showProfileModal ||
 		d.confirmUninstall || d.confirmDelete ||
 		d.confirmRestartClaude || d.confirmQuitWithClaude ||
-		d.confirmRestartUpdate
+		d.confirmRestartUpdate || d.confirmDownloadUpdate
 }
 
 func (d *DesktopUI) focusConfirmWindow() {
@@ -1080,7 +1085,7 @@ func (d *DesktopUI) requestQuit() {
 	if d.quitting {
 		return
 	}
-	if d.confirmRestartUpdate || d.confirmQuitWithClaude {
+	if d.confirmDownloadUpdate || d.confirmRestartUpdate || d.confirmQuitWithClaude {
 		d.focusConfirmWindow()
 		return
 	}
@@ -1276,15 +1281,15 @@ func menuName(name, goos string) string {
 	return name
 }
 
-// trayUpdateItem offers the restart into an update installed in the background, and is
-// hidden while there is none.
+// The tray opens the same release notes and decision as the window header.
 func (d *DesktopUI) trayUpdateItem() *mygo.MenuItem {
-	ver := d.snap.UpdateReadyVersion
+	label, actionable := d.updateButtonLabel()
 	return &mygo.MenuItem{
-		Label:  "重启并更新到 v" + ver,
-		Hidden: ver == "",
+		Label:    label,
+		Hidden:   label == "",
+		Disabled: !actionable || d.busy,
 		Click: func(*mygo.MenuItem, *mygo.Window) {
-			d.runTrayAction(d.triggerRestartToUpdate)
+			d.runTrayAction(d.openUpdateReview)
 		},
 	}
 }
@@ -1374,18 +1379,7 @@ func (d *DesktopUI) View(c *ui.Context) {
 		d.quitting = true
 		mygo.App.Quit()
 	}
-	updateTitle := "确定重启 Furci 并完成更新？"
-	if ver := strings.TrimSpace(d.snap.UpdateReadyVersion); ver != "" {
-		updateTitle = fmt.Sprintf("确定重启 Furci 并更新到 v%s？", ver)
-	}
-	if choice := ui.AlertDialog(c, &d.confirmRestartUpdate,
-		updateTitle,
-		d.quitWarning(true),
-		"稍后再说", "立即重启更新",
-	); choice == 1 {
-		d.performRestartToUpdate()
-	}
-
+	d.updateDialog(c, p)
 	d.upstreamModal(c, p)
 	d.profileModal(c, p)
 	d.flushNotice(c)
@@ -1433,6 +1427,11 @@ func (d *DesktopUI) flushNotice(c *ui.Context) {
 		return
 	}
 	d.noticeShown = d.noticeSeq
+	if (d.confirmRestartUpdate || d.confirmDownloadUpdate) && !d.busy {
+		c.CloseToast("notice")
+		d.noticeBusy = false
+		return
+	}
 	msg := strings.TrimSpace(strings.TrimPrefix(d.feedback, "✓"))
 	if msg == "" {
 		return
@@ -1620,9 +1619,7 @@ func (d *DesktopUI) sidebarStatus(c *ui.Context, p palette) {
 	}
 }
 
-// updateButtonLabel is what the header's update button says, and whether a
-// click acts: restart into a release that is ready, or download one that is
-// available. The label is "" while there is no newer release.
+// updateButtonLabel names the release to review, or hides the button if none is available.
 func (d *DesktopUI) updateButtonLabel() (label string, actionable bool) {
 	s := d.snap
 	ver := s.UpdateAvailableVersion
@@ -1648,19 +1645,15 @@ func (d *DesktopUI) headerUpdateButton(c *ui.Context, p palette) {
 		return
 	}
 	tip := d.snap.UpdateStatus
-	if notes := strings.TrimSpace(d.snap.UpdateNotes); notes != "" {
-		tip = "更新内容\n" + notes
+	if actionable {
+		tip = "查看更新内容"
 	}
 	b := pillButton(c, p, toneGood, UpgradeSVG, label, !actionable || d.busy)
 	if tip != "" {
 		b.Tooltip(tip)
 	}
 	if actionable && b.Clicked() {
-		if d.snap.UpdateReadyVersion != "" {
-			d.triggerRestartToUpdate()
-		} else {
-			d.triggerApplyUpdate()
-		}
+		d.openUpdateReview()
 	}
 }
 
@@ -2733,7 +2726,7 @@ func (d *DesktopUI) triggerSaveUpdateURL() {
 }
 
 func (d *DesktopUI) triggerCheckUpdate() {
-	if d.busy || d.ctrl == nil {
+	if d.busy || d.ctrl == nil || d.snap.UpdateBusy || d.hasOpenModal() {
 		return
 	}
 	rawURL := strings.TrimSpace(d.updateURLInput)
@@ -2754,7 +2747,12 @@ func (d *DesktopUI) triggerCheckUpdate() {
 			}
 		}
 		res, err := d.ctrl.CheckAppUpdate(ctx)
-		snap := d.ctrl.RefreshStatus(ctx)
+		// CheckAppUpdate has already published the update fields. Avoid waiting
+		// for unrelated network probes before displaying the release notes.
+		snap := d.ctrl.LastSnapshot()
+		if snap.Version == "" {
+			snap = d.ctrl.RefreshStatus(ctx)
+		}
 		d.dispatchUI(func() {
 			d.busy = false
 			d.savedUpdateURL = snap.UpdateURL
@@ -2764,38 +2762,24 @@ func (d *DesktopUI) triggerCheckUpdate() {
 				d.report(toneBad, "检查更新失败："+err.Error())
 				return
 			}
-			switch {
-			case res.Available && snap.UpdateReadyVersion == core.NormalizeSemver(res.LatestVersion):
-				d.report(toneGood, fmt.Sprintf("v%s 已就绪，重启后生效", snap.UpdateReadyVersion))
-			case res.Available && snap.AutoUpdate:
-				d.report(toneGood, fmt.Sprintf("发现新版本 v%s（签名校验通过），正在后台下载", res.LatestVersion))
-			case res.Available:
-				d.report(toneGood, fmt.Sprintf("发现新版本 v%s（签名校验通过）", res.LatestVersion))
-			default:
-				d.report(toneGood, fmt.Sprintf("当前已是最新版本 v%s", core.Version))
+			if res.Available || snap.UpdateReadyVersion != "" {
+				d.openUpdateReview()
+				return
 			}
+			d.report(toneGood, res.Summary)
 		})
 	}()
 }
 
-// triggerRestartToUpdate restarts Furci into the update installed in the background,
-// asking for confirmation first when that cuts off a running Claude or while Claude Duet is paused.
+// Even an idle app asks before relaunching. A running Claude adds a warning to the same dialog.
 func (d *DesktopUI) triggerRestartToUpdate() {
-	if d.busy || d.quitting {
+	if d.busy || d.quitting || d.hasOpenModal() || d.snap.UpdateReadyVersion == "" {
 		return
 	}
-	if d.confirmQuitWithClaude || d.confirmRestartUpdate {
-		d.focusConfirmWindow()
-		return
-	}
-	cutOff, duetStopped := d.cutOffByQuit(), d.quitResumesDuet()
-	if cutOff != "" || duetStopped {
-		d.restartCutOff, d.restartDuetStopped = cutOff, duetStopped
-		d.confirmRestartUpdate = true
-		d.focusConfirmWindow()
-		return
-	}
-	d.performRestartToUpdate()
+	d.review = reviewOf(d.snap)
+	d.restartCutOff, d.restartDuetStopped = d.cutOffByQuit(), d.quitResumesDuet()
+	d.confirmRestartUpdate = true
+	d.focusConfirmWindow()
 }
 
 func (d *DesktopUI) performRestartToUpdate() {
@@ -2816,31 +2800,19 @@ func (d *DesktopUI) performRestartToUpdate() {
 
 // triggerApplyUpdate downloads the newer release in the background: the System page shows the
 // download, and a notification tells when it is ready.
-func (d *DesktopUI) triggerApplyUpdate() {
+func (d *DesktopUI) triggerApplyUpdate(reviewedID string) {
 	if d.busy || d.ctrl == nil {
 		return
 	}
-	rawURL := strings.TrimSpace(d.updateURLInput)
-	needSave := rawURL != strings.TrimSpace(d.savedUpdateURL)
-	pubKey := d.savedUpdatePubKey
 	d.busy = true
 	go func() {
-		var saveErr, err error
-		if needSave {
-			saveErr = d.ctrl.SaveUpdateSettings(rawURL, pubKey)
-		}
-		if saveErr == nil {
-			err = d.ctrl.StartAppUpdateDownload()
-		}
+		err := d.ctrl.StartAppUpdateDownload(reviewedID)
 		d.dispatchUI(func() {
 			d.busy = false
-			switch {
-			case saveErr != nil:
-				d.report(toneBad, "更新源无效："+saveErr.Error())
-			case err != nil:
+			if err != nil {
 				d.report(toneBad, "更新下载失败："+err.Error())
-			default:
-				d.report(toneGood, "正在后台下载更新，校验完成后会通知你")
+			} else {
+				d.report(toneGood, "正在核对更新，下载并验证后会通知你")
 			}
 		})
 	}()

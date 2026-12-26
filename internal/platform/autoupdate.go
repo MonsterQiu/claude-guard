@@ -32,6 +32,9 @@ var errUpdateBusy = errors.New("正在下载更新，请稍候")
 type updateStatus struct {
 	latest     string          // newest verified release newer than this one, "" when up to date
 	notes      string          // its release notes
+	manifestID string          // signature covers the version, notes and packages
+	reviewID   string          // leave a manual decision to the user for this session
+	readyNotes string          // a later check can find a different release before restart
 	ready      string          // the release installed in place, which runs from the next start
 	manual     string          // the release saved for the user to install by hand
 	manualNote string          // where it is saved and why, the status while it is the latest
@@ -133,9 +136,10 @@ func (c *Controller) stopUpdateLoop() (ended <-chan struct{}) {
 
 // kickUpdates has the update loop check now, if it runs.
 func (c *Controller) kickUpdates() {
-	c.mu.RLock()
+	c.mu.Lock()
+	c.upd.reviewID = "" // the user just turned automatic updates on
 	kick := c.updateKick
-	c.mu.RUnlock()
+	c.mu.Unlock()
 	if kick == nil {
 		return
 	}
@@ -153,7 +157,7 @@ func (c *Controller) autoUpdateOnce(ctx context.Context) time.Duration {
 	if manifestURL == "" || pubKey == "" {
 		return updateCheckEvery // no update source in this build or config
 	}
-	res, manifest, err := c.checkForUpdate(ctx, cfg, manifestURL, pubKey)
+	res, manifest, err := c.checkForUpdate(ctx, cfg, manifestURL, pubKey, false)
 	if err != nil {
 		return updateRetryAfter
 	}
@@ -162,17 +166,20 @@ func (c *Controller) autoUpdateOnce(ctx context.Context) time.Duration {
 	}
 	if !cfg.AutoUpdateEnabled() {
 		ver := core.NormalizeSemver(res.LatestVersion)
-		c.announce("available", ver, "发现 Furci 新版本 v"+ver, "在「系统」页下载更新。")
+		if c.UpdateReady() != ver {
+			c.announce("available", ver, "发现 Furci 新版本 v"+ver, "点击窗口右上角的更新按钮查看更新内容。")
+		}
 		return updateCheckEvery
 	}
-	if _, err := c.installUpdate(ctx, cfg, *manifest, pubKey); err != nil {
+	if _, err := c.installUpdate(ctx, cfg, *manifest, pubKey, true); err != nil {
 		return updateRetryAfter
 	}
 	return updateCheckEvery
 }
 
-// checkForUpdate reads and verifies the update manifest, recording the outcome.
-func (c *Controller) checkForUpdate(ctx context.Context, cfg core.Config, manifestURL, pubKey string) (core.UpdateCheckResult, *core.UpdateManifest, error) {
+// checkForUpdate records a manual review before publishing the offer. A scheduled
+// check for the same release must not download it while the user decides.
+func (c *Controller) checkForUpdate(ctx context.Context, cfg core.Config, manifestURL, pubKey string, forReview bool) (core.UpdateCheckResult, *core.UpdateManifest, error) {
 	c.mu.Lock()
 	c.upd.checking = true
 	c.mu.Unlock()
@@ -190,6 +197,10 @@ func (c *Controller) checkForUpdate(ctx context.Context, cfg core.Config, manife
 		c.upd.status = fmt.Sprintf("检查更新失败（%s）：%s", now, err.Error())
 	case res.Available:
 		c.upd.latest, c.upd.notes = core.NormalizeSemver(res.LatestVersion), res.Notes
+		c.upd.manifestID = manifest.Signature
+		if forReview {
+			c.upd.reviewID = manifest.Signature
+		}
 		switch c.upd.latest {
 		case c.upd.ready: // its status stays
 		case c.upd.manual:
@@ -198,7 +209,7 @@ func (c *Controller) checkForUpdate(ctx context.Context, cfg core.Config, manife
 			c.upd.status = fmt.Sprintf("已通过签名校验（%s 检查）", now) // the badge names the version
 		}
 	default:
-		c.upd.latest, c.upd.notes = "", ""
+		c.upd.latest, c.upd.notes, c.upd.manifestID = "", "", ""
 		if c.upd.ready == "" {
 			c.upd.status = fmt.Sprintf("已是最新版本（%s 检查）", now)
 		}
@@ -210,10 +221,13 @@ func (c *Controller) checkForUpdate(ctx context.Context, cfg core.Config, manife
 
 // installUpdate downloads, verifies and installs the release that m describes, unless it is
 // installed already, recording the outcome and announcing it once.
-func (c *Controller) installUpdate(ctx context.Context, cfg core.Config, m core.UpdateManifest, pubKey string) (core.UpdateStageResult, error) {
+func (c *Controller) installUpdate(ctx context.Context, cfg core.Config, m core.UpdateManifest, pubKey string, automatic bool) (core.UpdateStageResult, error) {
 	ver := core.NormalizeSemver(m.Version)
 	c.mu.Lock()
 	switch {
+	case automatic && c.upd.reviewID == m.Signature:
+		c.mu.Unlock()
+		return core.UpdateStageResult{}, nil
 	case c.upd.installing:
 		c.mu.Unlock()
 		return core.UpdateStageResult{}, errUpdateBusy
@@ -246,6 +260,7 @@ func (c *Controller) installUpdate(ctx context.Context, cfg core.Config, m core.
 		c.upd.failLogged = err.Error()
 	case res.Applied:
 		c.upd.ready, c.upd.manual, c.upd.manualNote, c.upd.failLogged = ver, "", "", ""
+		c.upd.readyNotes = m.Notes
 		c.upd.status = "已下载并通过签名校验，重启后生效" // the badge names the version
 		res.Summary = readyText(ver)
 		kind, title, body = "ready", "Furci 新版本已就绪", readyText(ver)+"。"
@@ -321,7 +336,10 @@ func (c *Controller) fillUpdateSnapshotLocked(snap *core.StatusSnapshot, cfg cor
 	if u.latest != "" && u.latest != u.ready {
 		snap.UpdateAvailableVersion = u.latest
 	}
-	snap.UpdateNotes = u.notes
+	snap.UpdateNotes, snap.UpdateManifestID = u.notes, u.manifestID
+	if u.ready != "" {
+		snap.UpdateNotes, snap.UpdateManifestID = u.readyNotes, ""
+	}
 	snap.UpdateBusy = u.checking || u.installing
 	snap.UpdateStatus = u.status
 	switch {
@@ -371,14 +389,14 @@ func (c *Controller) SaveUpdateSettings(rawURL, pubKey string) error {
 		return err
 	}
 	c.mu.Lock()
-	c.upd.latest, c.upd.notes, c.upd.status = "", "", ""
+	c.upd.latest, c.upd.notes, c.upd.manifestID, c.upd.status = "", "", "", ""
 	c.mu.Unlock()
 	c.publishUpdate()
 	return nil
 }
 
-// CheckAppUpdate checks the configured Ed25519-signed update manifest URL for a newer release.
-// With automatic updates on, a newer release then downloads in the background.
+// CheckAppUpdate only checks the signed manifest. A user-initiated check opens
+// the release notes for review, even when periodic automatic updates are on.
 func (c *Controller) CheckAppUpdate(ctx context.Context) (core.UpdateCheckResult, error) {
 	cfg := core.LoadConfig()
 	manifestURL, pubKey := core.ResolveEffectiveUpdateSettings(cfg.UpdateURL, cfg.UpdatePublicKey)
@@ -388,17 +406,14 @@ func (c *Controller) CheckAppUpdate(ctx context.Context) (core.UpdateCheckResult
 	if pubKey == "" {
 		return core.UpdateCheckResult{CurrentVersion: core.Version}, core.ErrUpdateKeyMissing
 	}
-	res, _, err := c.checkForUpdate(ctx, cfg, manifestURL, pubKey)
-	if err == nil && res.Available && cfg.AutoUpdateEnabled() {
-		c.kickUpdates()
-	}
+	res, _, err := c.checkForUpdate(ctx, cfg, manifestURL, pubKey, true)
 	return res, err
 }
 
 // StartAppUpdateDownload downloads and installs the newer release in the background, whether
 // automatic updates are on or not. The snapshots it publishes, and its notification, tell how it
 // goes; Shutdown and UninstallAll cancel and wait for it via stopUpdateLoop.
-func (c *Controller) StartAppUpdateDownload() error {
+func (c *Controller) StartAppUpdateDownload(reviewedID string) error {
 	cfg := core.LoadConfig()
 	manifestURL, pubKey := core.ResolveEffectiveUpdateSettings(cfg.UpdateURL, cfg.UpdatePublicKey)
 	if manifestURL == "" {
@@ -411,6 +426,10 @@ func (c *Controller) StartAppUpdateDownload() error {
 	if c.upd.checking || c.upd.installing {
 		c.mu.Unlock()
 		return errUpdateBusy
+	}
+	if reviewedID == "" || c.upd.manifestID != reviewedID || c.upd.ready != "" {
+		c.mu.Unlock()
+		return errors.New("更新内容已变化，请重新检查更新")
 	}
 	parentCtx := c.updateCtx
 	if parentCtx == nil { // no update loop (uninstalled, or a test)
@@ -448,9 +467,19 @@ func (c *Controller) StartAppUpdateDownload() error {
 			c.publishUpdate()
 			return
 		}
-		res, manifest, err := c.checkForUpdate(dlCtx, cfg, manifestURL, pubKey)
+		res, manifest, err := c.checkForUpdate(dlCtx, cfg, manifestURL, pubKey, true)
 		if err == nil && res.Available && manifest != nil && dlCtx.Err() == nil {
-			_, _ = c.installUpdate(dlCtx, cfg, *manifest, pubKey)
+			// The feed can change between review and confirmation. Never
+			// substitute a different signed release for the one the user saw.
+			if manifest.Signature != reviewedID {
+				c.mu.Lock()
+				c.upd.status = "更新内容已变化，请重新查看后确认"
+				c.mu.Unlock()
+				c.publishUpdate()
+				c.announce("changed", res.LatestVersion, "Furci 更新内容已变化", "请重新查看更新内容后确认下载。")
+				return
+			}
+			_, _ = c.installUpdate(dlCtx, cfg, *manifest, pubKey, false)
 		}
 	}()
 	return nil
@@ -466,14 +495,14 @@ func (c *Controller) ApplyAppUpdate(ctx context.Context) (string, error) {
 	if pubKey == "" {
 		return "", core.ErrUpdateKeyMissing
 	}
-	res, manifest, err := c.checkForUpdate(ctx, cfg, manifestURL, pubKey)
+	res, manifest, err := c.checkForUpdate(ctx, cfg, manifestURL, pubKey, false)
 	if err != nil {
 		return "", err
 	}
 	if !res.Available || manifest == nil {
 		return res.Summary, nil
 	}
-	stage, err := c.installUpdate(ctx, cfg, *manifest, pubKey)
+	stage, err := c.installUpdate(ctx, cfg, *manifest, pubKey, false)
 	if err != nil {
 		return "", err
 	}

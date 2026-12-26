@@ -290,10 +290,9 @@ func (c *Config) SetFastTerminalLaunch(enabled bool) {
 	c.FastTerminalLaunch = &v
 }
 
-// AutoUpdateEnabled reports whether newer signed releases are downloaded and installed in the
-// background, to take effect at the next start. Defaults to true when unset.
+// Automatic installation is opt-in. An unset preference still checks for updates.
 func (c Config) AutoUpdateEnabled() bool {
-	return c.AutoUpdate == nil || *c.AutoUpdate
+	return c.AutoUpdate != nil && *c.AutoUpdate
 }
 
 // SetAutoUpdate sets AutoUpdate without mutating any shared bool pointer.
@@ -413,6 +412,7 @@ type StatusSnapshot struct {
 	UpdateAvailableVersion  string   `json:"updateAvailableVersion,omitempty"`
 	UpdateReadyVersion      string   `json:"updateReadyVersion,omitempty"` // installed, takes effect after a restart
 	UpdateNotes             string   `json:"updateNotes,omitempty"`
+	UpdateManifestID        string   `json:"-"`                      // identifies the exact signed release shown for review
 	UpdateStatus            string   `json:"updateStatus,omitempty"` // the last check or download, for the System page
 	UpdateBusy              bool     `json:"updateBusy,omitempty"`   // a check or download is running
 	UpdateConfigured        bool     `json:"updateConfigured"`       // an update URL and signing key are set

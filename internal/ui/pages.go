@@ -1268,7 +1268,7 @@ func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 			}
 		})
 		rowSeparator(c, p)
-		descRow(c, p, "自动更新", "在后台下载并验证新版本，重启 Furci 后生效", func() {
+		descRow(c, p, "自动更新", "开启后自动下载并验证，关闭时只提醒有新版本", func() {
 			if toggleSwitch(c, p, &d.autoUpdateOn, "自动更新", d.busy).Changed() {
 				d.triggerPolicyToggle("autoUpdate", d.autoUpdateOn)
 			}
