@@ -411,3 +411,98 @@ func (l *countingListener) Accept() (net.Conn, error) {
 	}
 	return c, err
 }
+
+func TestUpdateProgressWaitsForResponseEnd(t *testing.T) {
+	// This server writes the expected bytes but never finishes the chunked
+	// response. While waiting for EOF the download must still be cancelable.
+	const version = "9.9.9"
+	t.Setenv("FURCI_HOME", t.TempDir())
+	pub, priv, err := GenerateUpdateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dist := everyPlatformDist(t, "new")
+	finalChunk := make(chan struct{})
+	stop := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := os.ReadFile(filepath.Join(dist, filepath.Base(r.URL.Path)))
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(data[:1])
+		w.(http.Flusher).Flush()
+		<-finalChunk
+		_, _ = w.Write(data[1:])
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-stop:
+		}
+	}))
+	defer srv.Close()
+	defer close(stop)
+	m, err := BuildSignedManifest(version, dist, srv.URL, "notes", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, asset, ok := ResolvePlatformAsset(m, runtime.GOOS, runtime.GOARCH)
+	if !ok {
+		t.Fatal("missing test asset")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	received := make(chan int64, 8)
+	done := make(chan error, 1)
+	exe := filepath.Join(t.TempDir(), "Furci.exe")
+	if err := os.WriteFile(exe, []byte("old"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, err := InstallUpdateWithProgress(ctx, m, pub, UpdateRoute{}, exe, func(n int64) { received <- n })
+		done <- err
+	}()
+	select {
+	case n := <-received:
+		close(finalChunk)
+		if n != 1 {
+			t.Fatalf("first chunk length %d", n)
+		}
+	case <-time.After(5 * time.Second):
+		close(finalChunk)
+		t.Fatal("no initial progress")
+	}
+	// Wait for the temporary file itself to contain all bytes before checking
+	// the progress callback. Avoid reliance on scheduler timing or throughput.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		parts, _ := filepath.Glob(filepath.Join(UpdateStagingDir(version), "*.part"))
+		if len(parts) == 1 {
+			if st, err := os.Stat(parts[0]); err == nil && st.Size() == asset.Size {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("final bytes did not reach disk")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel result %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("download did not stop")
+	}
+	if len(received) != 0 {
+		t.Fatal("reached verification before the response ended")
+	}
+	if data, _ := os.ReadFile(exe); string(data) != "old" {
+		t.Fatal("cancellation replaced the executable")
+	}
+	if files, err := os.ReadDir(UpdateStagingDir(version)); err != nil || len(files) > 0 {
+		t.Fatal("canceled download was not cleaned up")
+	}
+}

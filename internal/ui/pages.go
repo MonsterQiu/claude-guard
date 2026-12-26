@@ -1261,7 +1261,12 @@ func (d *DesktopUI) updateSummary() string {
 const guideURL = "https://github.com/MonsterQiu/claude-guard/blob/main/docs/GUIDE.md"
 
 func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
-	section(c, p, "软件更新", nil, func() {
+	section(c, p, "软件更新", func() {
+		if button(c, p, buttonGhost, ClockSVG, "更新日志", false).Clicked() && !d.hasOpenModal() {
+			d.releaseIndex = 0
+			d.showUpdateHistory = true
+		}
+	}, func() {
 		descRow(c, p, "当前版本 v"+core.Version, d.updateSummary(), func() {
 			if button(c, p, buttonPlain, nil, "检查更新", d.busy || d.snap.UpdateBusy).Clicked() {
 				d.triggerCheckUpdate()
@@ -1269,7 +1274,7 @@ func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 		})
 		rowSeparator(c, p)
 		descRow(c, p, "自动更新", "开启后自动下载并验证，关闭时只提醒有新版本", func() {
-			if toggleSwitch(c, p, &d.autoUpdateOn, "自动更新", d.busy).Changed() {
+			if toggleSwitch(c, p, &d.autoUpdateOn, "自动更新", d.busy || d.snap.UpdateBusy).Changed() {
 				d.triggerPolicyToggle("autoUpdate", d.autoUpdateOn)
 			}
 		})
@@ -1279,10 +1284,11 @@ func (d *DesktopUI) systemPage(c *ui.Context, p palette) {
 		rowSeparator(c, p)
 		ui.Row(c).MinHeight(48).Padding(8, rowPadX).AlignItems(ui.Center).Gap(16).Children(func() {
 			ui.Text(c, "更新源地址").FontSize(textBody).TextColor(p.label).SingleLine().Shrink(0)
-			in := field(c, p, &d.updateURLInput, "选填，HTTPS 签名清单地址 (latest.json)", "更新源地址", false).Grow(1).Shrink(1)
+			locked := d.busy || d.snap.UpdateBusy
+			in := field(c, p, &d.updateURLInput, "选填，HTTPS 签名清单地址 (latest.json)", "更新源地址", false).Grow(1).Shrink(1).Disabled(locked)
 			urlDirty := strings.TrimSpace(d.updateURLInput) != strings.TrimSpace(d.savedUpdateURL)
 			if urlDirty {
-				if button(c, p, buttonPlain, nil, "保存", d.busy).Clicked() || in.Submitted() {
+				if button(c, p, buttonPlain, nil, "保存", locked).Clicked() || in.Submitted() {
 					d.triggerSaveUpdateURL()
 				}
 			} else if in.Submitted() && strings.TrimSpace(d.updateURLInput) != "" {

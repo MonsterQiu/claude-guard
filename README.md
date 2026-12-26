@@ -4,12 +4,12 @@
 >
 > **只是想用它？看[使用说明](docs/GUIDE.md)**（安装、设置、登录和常见问题，带截图）。下面是写给开发者的。
 
-仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude`、macOS `Claude Duet`、VS Code / Cursor / Windsurf 内置 Claude Code 插件及网页版 claude.ai）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.6.7`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。
+仅针对 **Claude（终端 `claude` CLI、桌面端 `Claude`、macOS `Claude Duet`、VS Code / Cursor / Windsurf 内置 Claude Code 插件及网页版 claude.ai）** 生效的一体化防直连泄漏与专属静态 IP 守护工具（`v1.6.8`），支持 **macOS (`arm64` / `amd64`)** 与 **Windows (`amd64`)**。
 基于 `Go 1.27 + egoist/mygo` 原生 GPU 视图与系统托盘构建（`CGO_ENABLED=0`，无 WebView 进程；后台守护由系统网络事件驱动，不修改系统全局代理或路由，与本机代理工具零冲突）。
 
 ---
 
-## 一、核心能力（v1.6.7）
+## 一、核心能力（v1.6.8）
 
 1. **双通道零冲突架构 + 多节点池测速择优与同国容灾**
    - **专属静态 IP 模式**：支持粘贴 `gate.isp.example:10002:<账号>:<密码>` 等格式静态住宅/ISP 节点或 `cg1://` 加密激活码，由本地隔离回环中转（`127.0.0.1:17890+`）单独供给 Claude，不改系统代理、不开虚拟网卡。
@@ -33,7 +33,7 @@
 
 ## 二、界面结构
 
-控制面板采用「侧边导航 + 页面」结构，操作进度与结果以底部浮动提示显示，几秒后自动消失（`⌘1`–`⌘6` / `Ctrl+1`–`Ctrl+6` 切换页面，`⌘R` 刷新，快捷键在导航项的悬停提示里；托盘菜单可直接打开 Claude、网页版、网页版 Duet 和分身；有新版本时，点右上角或托盘的「更新到 vX」查看更新内容并决定是否下载，下载好后可再次查看说明并选择何时重启）：
+控制面板采用「侧边导航 + 页面」结构，操作进度与结果以底部浮动提示显示，几秒后自动消失（`⌘1`–`⌘6` / `Ctrl+1`–`Ctrl+6` 切换页面，`⌘R` 刷新，快捷键在导航项的悬停提示里；托盘菜单可直接打开 Claude、网页版、网页版 Duet 和分身；有新版本时，点右上角或托盘的「更新到 vX」查看说明、发布时间和安装包大小。可以下载、明天再看或跳过此版本。下载时可查看进度和速度、转到后台或取消，失败后可直接重试。验证完成后自行选择重启时间）：
 
 | 页面 | 内容 |
 | --- | --- |
@@ -42,7 +42,7 @@
 | 分身 (`⌘3`) | 多账号独立 Claude 桌面端分身列表、新建 / 编辑 / 删除（删除前确认）、一键启动 |
 | 防护 (`⌘4`) | 防护总开关、急停守护与开机自启、Windows 管理员启用 WFP 内核拦截与开机免弹窗计划任务、终端 claude 快速启动与编辑器插件、桌面端直接打开接管、受保护的浏览器（登录、网页版 Claude Duet） |
 | 诊断 (`⌘5`) | 五项自检清单（通过项只显示结论，异常项附原因）、自检历史（最近 7 次的通过项、延迟与纯净度）、复制脱敏诊断单、事件日志（界面操作与后台守护的记录，可筛选、导出） |
-| 系统 (`⌘6`) | 软件更新（当前版本与最近一次检查结果、检查更新、自动更新开关；开发版另有更新源地址）、使用说明、关于、受限地区清单、还原卸载与退出 |
+| 系统 (`⌘6`) | 软件更新（当前版本与最近一次检查结果、检查更新、自动更新开关、离线更新日志，开发版另有更新源地址）、使用说明、关于、受限地区清单、还原卸载与退出 |
 
 界面中文使用系统自带的界面字体（macOS 苹方 PingFang SC、Windows 微软雅黑 Microsoft YaHei UI），与主流软件一致、不占安装包体积；英文、数字与西文标点使用内置的圆体 **Guard Rounded**（有爱圆体 CN 的西文子集，三档字重合计约 75 KB，SIL OFL 1.1，许可见 `internal/ui/fonts/OFL.txt`），端口、IP 与时间为等宽数字。字体仅在打开控制面板时注册，终端 `claude` 包装器不受影响；重新生成见 `scripts/build-ui-font.py`（需 `pip install fonttools`）。
 
@@ -83,7 +83,7 @@ chmod +x ./scripts/bundle-ip.sh
 # 5. 自动更新：生成 Ed25519 更新密钥（一次性）；之后把版本号改动合并到 main，CI 通过后自动打 tag、构建、签名并发布
 #    （改 mygo.json 与 internal/core/types.go 的版本号，更新内容写在 docs/releases/v<版本号>.md）
 go run ./cmd/furci gen-update-key
-git tag -a v1.6.7 -F docs/releases/v1.6.7.md && git push origin v1.6.7   # 也可手动打 tag 发版
+git tag -a v1.6.8 -F docs/releases/v1.6.8.md && git push origin v1.6.8   # 也可手动打 tag 发版
 # 本地构建时内置更新源：UPDATE_MANIFEST_URL=... UPDATE_PUBLIC_KEY=... ./scripts/package.sh
 # 完整步骤（发布位置、仓库变量与密钥、老版本过渡）见 docs/UPDATES.md
 # 让系统第一次打开时不再拦的正式签名：见 docs/SIGNING.md

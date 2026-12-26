@@ -82,6 +82,7 @@ type logEvent struct {
 // DesktopUI manages the system tray icon, native context menu, and the control window.
 type DesktopUI struct {
 	ctrl       *platform.Controller
+	postUI     func(func()) // main-thread scheduler, defaults to mygo.App.WhenReady
 	win        *mygo.Window
 	tray       *mygo.Tray
 	quitting   bool
@@ -133,6 +134,9 @@ type DesktopUI struct {
 	confirmRestartUpdate  bool
 	confirmDownloadUpdate bool
 	review                updateReview
+	updateError           string
+	showUpdateHistory     bool
+	releaseIndex          int
 	cutOff                string // whom the quit being confirmed cuts off, see cutOffByQuit
 	duetStopped           bool   // the quit being confirmed lets Claude Duet go on, which Furci has stopped
 	restartCutOff         string // whom the update restart being confirmed cuts off
@@ -734,11 +738,7 @@ func (d *DesktopUI) Ready() {
 		})
 	}
 
-	d.ctrl.SetOnUpdate(func(snap core.StatusSnapshot) {
-		d.dispatchUI(func() {
-			d.applySnapshot(snap)
-		})
-	})
+	d.ctrl.SetOnUpdate(d.receiveSnapshot)
 
 	go func() {
 		snap := d.ctrl.Init(context.Background())
@@ -775,7 +775,11 @@ func (d *DesktopUI) runTrayAction(fn func()) {
 // dispatchUI runs fn on the main thread, which owns all UI state, and redraws
 // the window if one is open. Background goroutines never mutate DesktopUI directly.
 func (d *DesktopUI) dispatchUI(fn func()) {
-	mygo.App.WhenReady(func() {
+	post := d.postUI
+	if post == nil {
+		post = mygo.App.WhenReady
+	}
+	post(func() {
 		if d.win != nil && !d.win.IsDestroyed() {
 			d.win.Update(fn)
 			return
@@ -838,7 +842,18 @@ func (d *DesktopUI) closeWindowToTray() {
 	d.win.Close()
 }
 
+func (d *DesktopUI) receiveSnapshot(snap core.StatusSnapshot) {
+	d.dispatchUI(func() { d.applySnapshot(snap) })
+}
+
 func (d *DesktopUI) applySnapshot(snap core.StatusSnapshot) {
+	// A byte count does not change proxy settings, form drafts or tray icons.
+	if snap.UpdateProgressOnly {
+		if d.snap.UpdateBusy && d.snap.UpdateManifestID == snap.UpdateManifestID {
+			d.snap.UpdateDetail, d.snap.UpdateStatus = snap.UpdateDetail, snap.UpdateStatus
+		}
+		return
+	}
 	prev, had := d.snap, d.hasSnap
 	d.snap, d.hasSnap, d.snapAt = snap, true, time.Now()
 	d.cfg = core.LoadConfig()
@@ -1066,7 +1081,7 @@ func (d *DesktopUI) hasOpenModal() bool {
 	return d.showUpstreamModal || d.showProfileModal ||
 		d.confirmUninstall || d.confirmDelete ||
 		d.confirmRestartClaude || d.confirmQuitWithClaude ||
-		d.confirmRestartUpdate || d.confirmDownloadUpdate
+		d.confirmRestartUpdate || d.confirmDownloadUpdate || d.showUpdateHistory
 }
 
 func (d *DesktopUI) focusConfirmWindow() {
@@ -1085,7 +1100,7 @@ func (d *DesktopUI) requestQuit() {
 	if d.quitting {
 		return
 	}
-	if d.confirmDownloadUpdate || d.confirmRestartUpdate || d.confirmQuitWithClaude {
+	if d.confirmDownloadUpdate || d.confirmRestartUpdate || d.showUpdateHistory || d.confirmQuitWithClaude {
 		d.focusConfirmWindow()
 		return
 	}
@@ -1380,6 +1395,7 @@ func (d *DesktopUI) View(c *ui.Context) {
 		mygo.App.Quit()
 	}
 	d.updateDialog(c, p)
+	d.historyDialog(c, p)
 	d.upstreamModal(c, p)
 	d.profileModal(c, p)
 	d.flushNotice(c)
@@ -1628,6 +1644,16 @@ func (d *DesktopUI) updateButtonLabel() (label string, actionable bool) {
 		return "重启并更新 v" + s.UpdateReadyVersion, true
 	case ver == "":
 		return "", false
+	case s.UpdateDetail.Phase == core.UpdateConfirming:
+		return "正在核对更新…", true
+	case s.UpdateDetail.Phase == core.UpdateDownloading:
+		return fmt.Sprintf("正在下载 %d%%", updatePercent(s.UpdateDetail)), true
+	case s.UpdateDetail.Phase == core.UpdatePreparing:
+		return "正在校验更新…", true
+	case s.UpdateDetail.Phase == core.UpdateFailed:
+		return "更新失败 · 重试", true
+	case s.UpdateDetail.Phase == core.UpdateManual:
+		return "查看安装包", true
 	case s.UpdateBusy && strings.HasPrefix(s.UpdateStatus, "正在下载"):
 		return "正在下载 v" + ver + "…", false
 	case s.UpdateBusy:
@@ -1648,7 +1674,14 @@ func (d *DesktopUI) headerUpdateButton(c *ui.Context, p palette) {
 	if actionable {
 		tip = "查看更新内容"
 	}
-	b := pillButton(c, p, toneGood, UpgradeSVG, label, !actionable || d.busy)
+	tn := toneGood
+	if d.snap.UpdateDetail.Phase == core.UpdateFailed {
+		tn = toneBad
+		tip = "查看失败原因并重试"
+	} else if d.snap.UpdateBusy && actionable {
+		tip = "查看更新进度"
+	}
+	b := pillButton(c, p, tn, UpgradeSVG, label, !actionable || d.busy)
 	if tip != "" {
 		b.Tooltip(tip)
 	}
@@ -2585,7 +2618,13 @@ func (d *DesktopUI) triggerUninstall() {
 	d.busy = true
 	d.progress("正在还原配置…")
 	go func() {
-		_ = d.ctrl.UninstallAll()
+		if err := d.ctrl.UninstallAll(); err != nil {
+			d.dispatchUI(func() {
+				d.busy = false
+				d.report(toneBad, "还原未完成："+core.SanitizeDiagText(err.Error()))
+			})
+			return
+		}
 		snap := d.ctrl.RefreshStatus(context.Background())
 		d.dispatchUI(func() {
 			d.busy = false
@@ -2701,7 +2740,7 @@ func (d *DesktopUI) triggerSelectBestPool(fromModal bool) {
 }
 
 func (d *DesktopUI) triggerSaveUpdateURL() {
-	if d.busy || d.ctrl == nil {
+	if d.busy || d.snap.UpdateBusy || d.ctrl == nil {
 		return
 	}
 	rawURL := strings.TrimSpace(d.updateURLInput)
@@ -2710,7 +2749,10 @@ func (d *DesktopUI) triggerSaveUpdateURL() {
 	d.progress("正在保存更新源…")
 	go func() {
 		err := d.ctrl.SaveUpdateSettings(rawURL, pubKey)
-		snap := d.ctrl.RefreshStatus(context.Background())
+		snap := d.ctrl.LastSnapshot()
+		if snap.Version == "" && err == nil {
+			snap = d.ctrl.RefreshStatus(context.Background())
+		}
 		d.dispatchUI(func() {
 			d.busy = false
 			if err != nil {
@@ -2759,7 +2801,7 @@ func (d *DesktopUI) triggerCheckUpdate() {
 			d.updateURLInput = snap.UpdateURL
 			d.applySnapshot(snap)
 			if err != nil {
-				d.report(toneBad, "检查更新失败："+err.Error())
+				d.report(toneBad, "检查更新失败："+core.SanitizeDiagText(err.Error()))
 				return
 			}
 			if res.Available || snap.UpdateReadyVersion != "" {
@@ -2777,6 +2819,7 @@ func (d *DesktopUI) triggerRestartToUpdate() {
 		return
 	}
 	d.review = reviewOf(d.snap)
+	d.updateError = ""
 	d.restartCutOff, d.restartDuetStopped = d.cutOffByQuit(), d.quitResumesDuet()
 	d.confirmRestartUpdate = true
 	d.focusConfirmWindow()
@@ -2805,14 +2848,18 @@ func (d *DesktopUI) triggerApplyUpdate(reviewedID string) {
 		return
 	}
 	d.busy = true
+	d.updateError = ""
 	go func() {
 		err := d.ctrl.StartAppUpdateDownload(reviewedID)
 		d.dispatchUI(func() {
 			d.busy = false
 			if err != nil {
-				d.report(toneBad, "更新下载失败："+err.Error())
-			} else {
-				d.report(toneGood, "正在核对更新，下载并验证后会通知你")
+				d.updateError = core.SanitizeDiagText(err.Error())
+				if !d.confirmDownloadUpdate {
+					d.report(toneBad, d.updateError)
+				}
+			} else if !d.confirmDownloadUpdate && d.snap.UpdateBusy {
+				d.progress("正在后台更新，可点击右上角查看进度")
 			}
 		})
 	}()
