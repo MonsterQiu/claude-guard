@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -456,11 +455,9 @@ func (c *Controller) openClaudeLink(link string) error {
 		defer cancel()
 		return core.RequestOpenLink(ctx, port, link, timezone)
 	}
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
-	if err != nil {
-		return errors.New("Furci 的网关没有在运行")
+	if !core.LinkGatewayReady(port) {
+		return errors.New("Furci 的网关暂时无法打开登录页，请检查防护状态或重启 Furci")
 	}
-	_ = conn.Close()
 	return c.showLink(port, link, timezone)
 }
 

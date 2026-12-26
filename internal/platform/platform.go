@@ -280,7 +280,7 @@ type Controller struct {
 	upd               updateStatus
 	cancelUpdates     context.CancelFunc
 	updateKick        chan struct{}
-	updateCtx         context.Context // the update loop's, which Shutdown cancels
+	updateMu          sync.Mutex      // serialize transfers, reminder writes and update source changes
 	updatesEnded      <-chan struct{} // closed once the update loop has ended
 	cfg               core.ConfigCache
 	savedRelay        core.RelayState // what relay.json should hold while this app runs
@@ -1847,10 +1847,17 @@ func (c *Controller) UninstallAll() error {
 	select { // its downloads would recreate ~/.furci
 	case <-c.stopUpdateLoop():
 	case <-time.After(5 * time.Second):
+		return errors.New("更新仍在结束中，请稍后重试卸载")
 	}
 	c.mu.Lock()
-	c.upd = updateStatus{}
+	c.upd = updateStatus{stopped: true}
 	c.mu.Unlock()
+	defer func() {
+		// Restoring settings leaves the app running. Allow a later manual check.
+		c.mu.Lock()
+		c.upd.stopped = false
+		c.mu.Unlock()
+	}()
 	_, _ = c.Disable(context.Background())
 	c.stopRelay()
 	c.stopAllProfileRelays()
@@ -1873,7 +1880,14 @@ func (c *Controller) RestartIntoUpdate() {
 
 func (c *Controller) Shutdown() {
 	c.stopUpkeep()
-	c.stopUpdateLoop()
+	updatesEnded := c.stopUpdateLoop()
+	defer func() {
+		// Give interrupted transfers time to unlink their partial files.
+		select {
+		case <-updatesEnded:
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}()
 	c.switchMu.Lock() // let a switch under way finish, or it would put up again what this takes down
 	defer c.switchMu.Unlock()
 	c.stopWatchdog()

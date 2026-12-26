@@ -163,6 +163,28 @@ func (r *RelayServer) handleOpenLink(w http.ResponseWriter, req *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// LinkGatewayReady checks the local link opener before starting a browser
+// outside the sandbox. An open TCP port alone may now belong to a different
+// service. Never send the sign-in URL or token, follow redirects or use a proxy.
+func LinkGatewayReady(port int) bool {
+	if port < 1 || port > 65535 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, fmt.Sprintf("http://127.0.0.1:%d/", port), nil)
+	if err != nil {
+		return false
+	}
+	tr := &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 8 << 10}
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == http.StatusOK && resp.Header.Get("X-Furci-Relay") == "1" && resp.Header.Get(openLinkHeader) == "1"
+}
+
 // RequestOpenLink has the gateway on port open link, one of Claude's, in the protected browser.
 func RequestOpenLink(ctx context.Context, port int, link, timezone string) error {
 	body, err := json.Marshal(openLinkRequest{Link: link, Timezone: timezone})

@@ -775,6 +775,17 @@ func shouldIgnoreDistFile(name string) bool {
 	return false
 }
 
+// MatchesUpdateFile checks a previously verified manual download again before
+// offering it to the user. A symlink or replacement must not inherit its badge.
+func MatchesUpdateFile(path string, size int64, digest string) bool {
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() != size || size <= 0 || size > MaxUpdateAssetBytes {
+		return false
+	}
+	sum, n, err := hashAndSizeFile(path)
+	return err == nil && n == size && strings.EqualFold(sum, digest)
+}
+
 func hashAndSizeFile(path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -1032,6 +1043,25 @@ func CheckForUpdate(ctx context.Context, manifestURL string, currentVersion stri
 // with direct fallback), verifies exact SHA-256 and byte size, and atomically renames into destPath.
 // Any size/hash/network mismatch deletes the temporary file.
 func DownloadVerifiedAsset(ctx context.Context, asset UpdateAsset, destPath string, route UpdateRoute) error {
+	return downloadVerifiedAsset(ctx, asset, destPath, route, nil)
+}
+
+type progressWriter struct {
+	written, total int64
+	report         func(int64)
+}
+
+func (w *progressWriter) Write(p []byte) (int, error) {
+	w.written += int64(len(p))
+	// The signed size may arrive before a chunked response has ended. The
+	// transfer stays cancelable while waiting for EOF or an oversized byte.
+	if w.written < w.total {
+		w.report(w.written)
+	}
+	return len(p), nil
+}
+
+func downloadVerifiedAsset(ctx context.Context, asset UpdateAsset, destPath string, route UpdateRoute, report func(int64)) error {
 	cleanDest := strings.TrimSpace(destPath)
 	if cleanDest == "" {
 		return errors.New("目标保存路径为空")
@@ -1057,7 +1087,7 @@ func DownloadVerifiedAsset(ctx context.Context, asset UpdateAsset, destPath stri
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("下载更新包返回异常状态码 (%d)", resp.StatusCode)
+		return fmt.Errorf("服务器暂时无法提供安装包（HTTP %d），请稍后重试。", resp.StatusCode)
 	}
 
 	tmpFile, err := os.CreateTemp(filepath.Dir(cleanDest), ".cg-update-*.part")
@@ -1078,7 +1108,17 @@ func DownloadVerifiedAsset(ctx context.Context, asset UpdateAsset, destPath stri
 		maxRead = asset.Size
 	}
 	hasher := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), io.LimitReader(resp.Body, maxRead+1))
+	writers := []io.Writer{tmpFile, hasher}
+	if report != nil {
+		writers = append(writers, &progressWriter{total: asset.Size, report: report})
+	}
+	written, copyErr := io.Copy(io.MultiWriter(writers...), io.LimitReader(resp.Body, maxRead+1))
+	if report != nil && copyErr == nil && written == asset.Size {
+		report(written)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	syncErr := tmpFile.Sync()
 	closeErr := tmpFile.Close()
 	if copyErr != nil {
@@ -1104,6 +1144,9 @@ func DownloadVerifiedAsset(ctx context.Context, asset UpdateAsset, destPath stri
 		return fmt.Errorf("更新包 SHA-256 校验失败（已拦截并清理损坏文件）")
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_ = os.Chmod(tmpPath, 0o644)
 	if err := renameWithRetry(tmpPath, cleanDest); err != nil {
 		return fmt.Errorf("原子替换目标文件失败: %w", err)
@@ -1250,6 +1293,12 @@ func DownloadAndStageUpdate(ctx context.Context, manifestURL, currentVersion, pu
 // StageOrApplyUpdate. The download is deleted once installed; a package that could not be
 // installed in place stays where the result's StagedPath says, for the user to open.
 func InstallUpdate(ctx context.Context, m UpdateManifest, pubKey string, route UpdateRoute, currentExePath string) (UpdateStageResult, error) {
+	return InstallUpdateWithProgress(ctx, m, pubKey, route, currentExePath, nil)
+}
+
+// InstallUpdateWithProgress reports cumulative bytes written to the temporary file.
+// Reaching the signed size ends the cancelable transfer, not the subsequent verification.
+func InstallUpdateWithProgress(ctx context.Context, m UpdateManifest, pubKey string, route UpdateRoute, currentExePath string, report func(int64)) (UpdateStageResult, error) {
 	if strings.TrimSpace(pubKey) == "" {
 		return UpdateStageResult{}, ErrUpdateKeyMissing
 	}
@@ -1269,7 +1318,11 @@ func InstallUpdate(ctx context.Context, m UpdateManifest, pubKey string, route U
 	}
 	fileName := sanitizeUpdateDownloadFilename(u.Path)
 	destPath := filepath.Join(UpdateStagingDir(m.Version), fileName)
-	if err := DownloadVerifiedAsset(ctx, asset, destPath, route); err != nil {
+	if err := downloadVerifiedAsset(ctx, asset, destPath, route, report); err != nil {
+		return UpdateStageResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(destPath)
 		return UpdateStageResult{}, err
 	}
 	res, err := StageOrApplyUpdate(destPath, m.Version, currentExePath)

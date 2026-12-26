@@ -8,7 +8,7 @@ import (
 // Version is the dev-build fallback; release builds inject the version via
 // -ldflags "-X furci/internal/core.Version=…" (scripts/package.sh),
 // taken from the git tag or mygo.json.
-var Version = "1.6.7"
+var Version = "1.6.8"
 
 const (
 	TimezoneAuto   = "auto"
@@ -358,6 +358,31 @@ func (e ExitInfo) DisplayIP() string {
 	return strings.TrimSpace(e.MaskedIP)
 }
 
+// UpdatePhase describes a user-initiated check of a reviewed release or a transfer.
+// An empty phase is the normal idle, available or restart-ready state.
+type UpdatePhase string
+
+const (
+	UpdateConfirming  UpdatePhase = "confirming"
+	UpdateDownloading UpdatePhase = "downloading"
+	UpdatePreparing   UpdatePhase = "preparing"
+	UpdateFailed      UpdatePhase = "failed"
+	UpdateCanceled    UpdatePhase = "canceled"
+	UpdateManual      UpdatePhase = "manual"
+)
+
+func (p UpdatePhase) CanCancel() bool {
+	return p == UpdateConfirming || p == UpdateDownloading
+}
+
+// UpdateDetail is local to the desktop. Never include the staging path in CLI reports.
+type UpdateDetail struct {
+	Phase                          UpdatePhase
+	PublishedAt, Target            string
+	Size, Received, BytesPerSecond int64
+	ManualPath, ManualSHA256       string
+}
+
 // StatusSnapshot represents the full runtime state exposed to Tray, UI, and --json CLI.
 type StatusSnapshot struct {
 	Version                 string   `json:"version"`
@@ -441,6 +466,9 @@ type StatusSnapshot struct {
 	LeakEnforcedByKernel    bool     `json:"leakEnforcedByKernel,omitempty"`
 	RouteConsistentVerified bool     `json:"routeConsistentVerified,omitempty"`
 	ExitProbeWarning        string   `json:"exitProbeWarning,omitempty"`
+
+	UpdateDetail       UpdateDetail `json:"-"`
+	UpdateProgressOnly bool         `json:"-"` // callback hint, never persisted in LastSnapshot
 }
 
 // DisplayExitIP returns the full unmasked exit IP when available, falling back to ExitIPMasked.
