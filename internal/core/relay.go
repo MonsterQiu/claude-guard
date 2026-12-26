@@ -1366,6 +1366,11 @@ func (r *RelayServer) handleLocalStatusOrOpenLink(w http.ResponseWriter, req *ht
 		http.Error(w, "Furci: not allowed", http.StatusForbidden)
 		return
 	}
+	if req.Method == http.MethodHead && req.URL.Path == "/" && r.openLink != nil {
+		if blocked, _ := r.IsSoftBlocked(); !blocked {
+			w.Header().Set(openLinkHeader, "1")
+		}
+	}
 	http.Error(w, "Furci Local Relay Ready", http.StatusOK)
 }
 

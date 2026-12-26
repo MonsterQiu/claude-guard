@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -251,6 +253,47 @@ func TestOpenLink(t *testing.T) {
 	for _, inSandbox = range []bool{false, true} {
 		t.Run(fmt.Sprintf("in a sandbox: %v", inSandbox), testOpenLink)
 	}
+}
+
+func TestOpenLinkRejectsUnavailableGateway(t *testing.T) {
+	was, oldBrowser := inSandbox, everydayBrowser
+	t.Cleanup(func() { inSandbox, everydayBrowser = was, oldBrowser })
+	inSandbox = false
+	everydayBrowser = func(string) int {
+		t.Fatal("sign-in must never use the everyday browser")
+		return 1
+	}
+	c, a := browserController(t, exitIn("US", "203.0.113.1"))
+	check := func(port int) {
+		t.Helper()
+		t.Setenv(gatewayPortEnv, strconv.Itoa(port))
+		if code := c.OpenLink("https://claude.ai/login"); code == 0 || len(a.starts) != 0 {
+			t.Fatalf("unexpected browser launch: code=%d, starts=%d", code, len(a.starts))
+		}
+	}
+	// A different listener may have taken over the closed gateway's port.
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodHead || req.URL.RequestURI() != "/" || req.ContentLength != 0 || req.Header.Get("X-Furci-Open-Token") != "" {
+			t.Error("the availability check must not send the sign-in link or token")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+	check(other.Listener.Addr().(*net.TCPAddr).Port)
+
+	relay := core.NewLocalGatewayRelay(nil, nil)
+	port, err := relay.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Stop()
+	check(port) // a relay that does not open links
+	port, err = c.ensureRelayRunning(core.LoadConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.relay.SetSoftBlocked(true, "test")
+	check(port)
 }
 
 func testOpenLink(t *testing.T) {

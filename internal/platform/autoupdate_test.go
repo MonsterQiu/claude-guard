@@ -296,6 +296,11 @@ func TestStartAppUpdateDownload_RunsInTheBackground(t *testing.T) {
 	if _, _, exe := rig.state(); exe != "exe-9.9.9" || feed.downloads.Load() != 1 {
 		t.Fatalf("exe = %q, downloads = %d", exe, feed.downloads.Load())
 	}
+	// The file is in place before the final UI callback returns. Join it before
+	// starting the next check, which must still reject overlapping operations.
+	if ready := rig.waitForUpdate(t, "", false); ready.UpdateReadyVersion != "9.9.9" || ready.UpdateNotes != reviewed.UpdateNotes {
+		t.Fatal("the completed download did not publish the reviewed release")
+	}
 	feed.publish("9.9.10", "另一版的说明")
 	if _, err := rig.ctrl.CheckAppUpdate(context.Background()); err != nil {
 		t.Fatal(err)
