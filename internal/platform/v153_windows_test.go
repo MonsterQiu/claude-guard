@@ -46,6 +46,8 @@ func playRole(role string) int {
 		}
 		conn.Close()
 		return 0
+	case "daemon": // the helper that holds the filters
+		return RunWFPDaemon(nil)
 	case "shim": // Furci's, in a terminal
 		cmd := exec.Command(os.Args[0])
 		cmd.Env = append(os.Environ(), "FURCI_TEST_ROLE=claude")

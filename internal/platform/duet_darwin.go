@@ -5,6 +5,8 @@ package platform
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"time"
@@ -125,6 +127,18 @@ func (d *darwinAdapter) askPAC(ctx context.Context, pacURL, pacJS string, fresh 
 	d.pac = pacAnswers{url: pacURL, js: pacJS, at: time.Now(), says: says}
 	d.mu.Unlock()
 	return says, nil
+}
+
+// OpenClaudeDuetApp implements duetGuardAdapter.
+func (d *darwinAdapter) OpenClaudeDuetApp() error {
+	app := d.FindClaudeDuetApp()
+	if app == "" {
+		return errors.New("没有找到 Claude Duet")
+	}
+	if out, err := d.runOpen([]string{"-a", app}); err != nil {
+		return fmt.Errorf("无法打开 Claude Duet: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // hasDarwinIPv6Route reports whether there is a way to the internet for IPv6. Without one for IPv4

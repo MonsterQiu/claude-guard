@@ -21,8 +21,8 @@ func updateStates() map[string]core.StatusSnapshot {
 	return map[string]core.StatusSnapshot{"": none, "更新到 v1.10.10": available, "正在下载 v1.10.10…": downloading, "重启并更新 v1.10.10": ready}
 }
 
-// Every button for Claude Duet opens its web version in the protected browser, whatever else there is to
-// open there.
+// Without the app, every button for Claude Duet opens its web version in the protected browser, whatever
+// else there is to open there.
 func TestV163_DuetButtonsOpenTheWebVersion(t *testing.T) {
 	t.Setenv("FURCI_HOME", t.TempDir())
 	opened := make(chan string, 4)
@@ -67,7 +67,7 @@ func TestV163_DuetButtonsOpenTheWebVersion(t *testing.T) {
 	}
 	d := &DesktopUI{snap: sampleSnapshot(), hasSnap: true}
 	for _, it := range d.buildTrayMenu().Items() {
-		if strings.HasPrefix(it.Label, "打开 Duet") {
+		if strings.HasPrefix(it.Label, "打开 Duet") && !it.Hidden {
 			it.Click(it, nil)
 		}
 	}
@@ -112,9 +112,9 @@ func TestV163_ProblemsAreExplainedInFull(t *testing.T) {
 	t.Setenv("FURCI_HOME", t.TempDir())
 	const lineHeight = textSmall * 1.4
 	for _, detail := range []string{
-		"Claude Duet 只认系统代理；当前无系统代理且无虚拟网卡，会用本机真实 IP 直连。请在代理软件里打开「系统代理」或「虚拟网卡」，或者点「打开 Duet」用网页版",
+		"Claude Duet 只认系统代理；当前无系统代理且无虚拟网卡，会用本机真实 IP 直连。请在代理软件里打开「系统代理」或「虚拟网卡」，或者在 Furci 的「防护」页改用 Duet 网页版",
 		"系统代理的忽略名单里有 api.anthropic.com，Claude Duet 会用本机真实 IP 直连。请在「系统设置 → 网络 → 详细信息 → 代理」里把它从忽略名单中删掉，或在代理软件里打开「虚拟网卡」",
-		"串 IP 风险：经系统代理 192.168.100.100:17890 出口为 澳大利亚 (2001:db8:1111:2222:3333:4444:5555:6666)，但 Furci 走的是专属 IP 阿联酋 (2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff)。Claude Duet 用不上专属 IP；想用同一个 IP，请点 Furci 的「打开 Duet」，改用网页版",
+		"串 IP 风险：经系统代理 192.168.100.100:17890 出口为 澳大利亚 (2001:db8:1111:2222:3333:4444:5555:6666)，但 Furci 走的是专属 IP 阿联酋 (2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff)。Claude Duet 用不上专属 IP；想用同一个 IP，请在 Furci 的「防护」页改用 Duet 网页版",
 	} {
 		res := &core.SelfTestResult{DirectVerified: true, DirectLeakBlocked: true, ProxyPassOK: true, RouteConsistent: true,
 			DuetStatus: core.DuetStatusUnprotected, DuetDetail: detail}

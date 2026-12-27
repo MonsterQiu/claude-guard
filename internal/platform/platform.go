@@ -85,6 +85,15 @@ type desktopGapAdapter interface {
 	DesktopGapCovered() bool
 }
 
+// kernelFirewallRefresher is an adapter whose helper with administrator rights reads the programs to keep
+// from going online directly from a list of Furci's, as on Windows. RefreshKernelFirewallPaths brings it
+// up to date after Claude has updated itself into another folder. Helpers from v1.6.6 to v1.6.8 take in
+// the new program only once the ones that are gone are off the list, and stay until an administrator lets
+// in a newer one.
+type kernelFirewallRefresher interface {
+	RefreshKernelFirewallPaths()
+}
+
 type idePassthroughExecutor interface {
 	ExecPassthroughClaudeIDE(realClaude string, args []string) int
 }
@@ -125,6 +134,7 @@ const (
 	watchdogSettlingWindow        = 6 * time.Second
 	watchdogUpstreamRxQuietWindow = 30 * time.Second
 	watchdogUpstreamRxSoftWindow  = 15 * time.Second
+	firewallRefreshInterval       = 10 * time.Second
 )
 
 func watchdogCountryProbeTimeout(port int) time.Duration {
@@ -2627,6 +2637,7 @@ func (c *Controller) RefreshStatus(ctx context.Context) core.StatusSnapshot {
 		ClaudeAppRunning:        appRunning,
 		ClaudeAppFrozen:         frozen,
 		BrowserName:             c.browserName(),
+		DuetAppInstalled:        c.DuetAppInstalled(),
 		ElevationAvailable:      cfg.Enabled && c.adapter.ElevationAvailable(),
 		LastEventSummary:        lastEvSummary,
 		EventCount:              len(events),
@@ -4150,12 +4161,18 @@ func (c *Controller) watchdogLoop(ctx context.Context) {
 	var lastObservedRouteGen uint64
 	var hasObservedRouteGen bool
 	var duetHeld bool
+	refresher, _ := c.adapter.(kernelFirewallRefresher)
+	var firewallRefreshed time.Time
 
 	checkNow := func(full bool) {
 		cfg := c.cfg.Get()
 		if !cfg.Enabled {
 			consecutiveProbeFails = 0
 			return
+		}
+		if refresher != nil && time.Since(firewallRefreshed) >= firewallRefreshInterval {
+			refresher.RefreshKernelFirewallPaths()
+			firewallRefreshed = time.Now()
 		}
 		if cfg.ChannelMode == core.ChannelUpstream && cfg.Upstream.IsValid() {
 			_, _ = c.ensureRelayRunning(cfg)

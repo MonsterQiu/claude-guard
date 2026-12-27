@@ -1117,6 +1117,11 @@ func renderPreviewFiles(outDir string) int {
 	snapNoBrowser := snapOn
 	snapNoBrowser.BrowserName = ""
 
+	snapDuet := snapOn
+	snapDuet.DuetAppInstalled = true
+	snapDuetNoBrowser := snapNoBrowser
+	snapDuetNoBrowser.DuetAppInstalled = true
+
 	snapElevate := snapOn
 	snapElevate.Platform = "windows"
 	snapElevate.ElevationAvailable = true
@@ -1279,6 +1284,8 @@ func renderPreviewFiles(outDir string) int {
 		{"profiles_dark", uiapp.Preview{Snap: snapOn, Page: "profiles", Profiles: profiles, Dark: true, Events: events}},
 		{"guard", uiapp.Preview{Snap: snapOn, Page: "guard", Events: events}},
 		{"guard_windows_elevate", uiapp.Preview{Snap: snapElevate, Page: "guard", Events: events}},
+		{"guard_duet_app", uiapp.Preview{Snap: snapDuet, Page: "guard", Events: events, Height: 860}},
+		{"guard_duet_app_no_browser", uiapp.Preview{Snap: snapDuetNoBrowser, Page: "guard", Events: events, Height: 860}},
 		{"guard_no_browser_dark", uiapp.Preview{Snap: snapNoBrowser, Page: "guard", Events: events, Dark: true}},
 		{"diagnostics", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Feedback: okMsg, Tone: 1, Test: test, Events: events, History: history}},
 		{"diagnostics_dark", uiapp.Preview{Snap: snapOn, Page: "diagnostics", Test: test, Events: events, Dark: true}},
