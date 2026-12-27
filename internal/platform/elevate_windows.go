@@ -1035,7 +1035,7 @@ func RunWFPHolder(args []string) int {
 	if err != nil || pid64 == 0 {
 		return 2
 	}
-	exePaths := presentWFPPaths(validWFPExePaths(args[1:]), claudeExeExists)
+	exePaths := validWFPExePaths(args[1:])
 	if len(exePaths) == 0 {
 		return 2
 	}
@@ -1059,6 +1059,7 @@ func RunWFPHolder(args []string) int {
 		}
 	}
 
+	exePaths = presentWFPPaths(exePaths, claudeExeExists)
 	engine, ok := openDynamicWFP(exePaths)
 	if !ok {
 		return 4
