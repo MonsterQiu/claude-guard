@@ -563,6 +563,16 @@ const (
 	wfpDaemonExitVersionMismatch
 )
 
+// wfpDaemonVersion is the version by which a daemon that runs exe decides whether to make way for
+// another Furci, "" for never. The logon task runs a copy of Furci that only an administrator can
+// replace, so it stays what it was while Furci updates itself, and nothing would take its place.
+func wfpDaemonVersion(exe, stagedExe, version string) string {
+	if strings.EqualFold(strings.TrimSpace(exe), stagedExe) {
+		return ""
+	}
+	return version
+}
+
 func decideWFPDaemonAction(homeExists, sawHomeDir bool, desired WFPDesiredState, hasDesired bool, cfgEnabled bool, daemonVersion string) wfpDaemonAction {
 	if !homeExists && sawHomeDir {
 		return wfpDaemonExitUninstall
@@ -719,6 +729,48 @@ func resolveWFPEnforcePaths(seed []string, desired WFPDesiredState, hasDesired b
 		candidates = append(candidates, discovered...)
 	}
 	return ValidateWindowsClaudeExePaths(candidates)
+}
+
+// presentWFPPaths leaves out the programs that are not there. Windows takes a filter only for one that
+// is, and openDynamicWFP puts up all of them or none, so that a Claude which has updated itself and
+// removed its last version would go without any.
+func presentWFPPaths(paths []string, exists func(string) bool) []string {
+	var present []string
+	for _, p := range paths {
+		if exists(p) {
+			present = append(present, p)
+		}
+	}
+	return present
+}
+
+// wfpMount is what the filters that are up were put up for.
+type wfpMount struct {
+	wanted string          // the signature of all programs to name
+	named  map[string]bool // those of them that were there, and are named
+}
+
+func newWFPMount(wanted, present []string) wfpMount {
+	m := wfpMount{wanted: wfpPathsSignature(wanted), named: make(map[string]bool, len(present))}
+	for _, p := range present {
+		m.named[strings.ToLower(p)] = true
+	}
+	return m
+}
+
+// outdated reports whether the filters have to be put up anew: other programs are to be named, or one
+// has come to be there that was not. One that is gone is no reason. A filter goes by the path, so it
+// still holds for what an update puts there next.
+func (m wfpMount) outdated(wanted, present []string) bool {
+	if wfpPathsSignature(wanted) != m.wanted {
+		return true
+	}
+	for _, p := range present {
+		if !m.named[strings.ToLower(p)] {
+			return true
+		}
+	}
+	return false
 }
 
 func wfpPathsSignature(paths []string) string {

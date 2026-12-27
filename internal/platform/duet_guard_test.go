@@ -17,6 +17,7 @@ type duetMockAdapter struct {
 	duetRunning bool
 	duetFreezes int
 	duetThaws   int
+	duetOpens   int
 	route       *duetRoute // what DuetRoute returns, if not by the settings of setSysProxies
 }
 
@@ -39,6 +40,13 @@ func (a *duetMockAdapter) IsClaudeDuetRunning() bool {
 	a.duetMu.Lock()
 	defer a.duetMu.Unlock()
 	return a.duetRunning
+}
+
+func (a *duetMockAdapter) OpenClaudeDuetApp() error {
+	a.duetMu.Lock()
+	defer a.duetMu.Unlock()
+	a.duetOpens++
+	return nil
 }
 
 func (a *duetMockAdapter) FreezeClaudeDuet() bool {

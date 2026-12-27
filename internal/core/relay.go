@@ -2366,7 +2366,7 @@ func (r *RelayServer) isDirectOSPenalized(key string) bool {
 
 // dialSingleNode connects to node u using RouteRacer:
 //   - RouteChain (healthy local proxies from LocalProxyRegistry) stays primary in DialAuto
-//     unless currently in exponential backoff.
+//     unless currently in exponential backoff, when the direct routes go first.
 //   - Staggered concurrent fallback (1.8s default per critic #9, or test chainAttemptTimeout)
 //     launches RouteDirectOS / RouteDirectBypass if RouteChain stalls, or immediately on fast error.
 //   - An answer of the node itself, about the account or the site, short-circuits all routes.
@@ -2428,48 +2428,181 @@ func (r *RelayServer) dialSingleNode(ctx context.Context, u UpstreamConfig, isBa
 		return r.wrapHealthConn(conn, targetAddr, routeKey, isBackup, false, ""), nil
 	}
 
-	primaryChainPort := profiles[0].Port
 	if r.isChainBackedOff(isBackup) {
-		// RouteChain is in exponential backoff: try direct first, fall back to RouteChain if direct fails.
-		dConn, dSummary, dKey, dErr := r.dialDirectRoutes(ctx, u, isBackup, false, targetAddr)
-		if dErr == nil {
-			r.lastChainPort.Store(0)
-			if isBackup {
-				dSummary = "备用节点 · " + dSummary
-			}
-			r.noteActiveRoute(dKey, dSummary, "", 0)
-			return r.wrapHealthConn(dConn, targetAddr, dKey, isBackup, false, ""), nil
-		}
-		if nodeAnswered(dErr) || ctx.Err() != nil {
-			r.lastChainPort.Store(0)
-			return nil, dErr
-		}
-
-		cConn, prof, cErr := r.dialChainProfiles(ctx, u, isBackup, profiles, targetAddr)
-		if cErr == nil {
-			rKey := fmt.Sprintf("chain:%s:%s", u.Key(), prof.Addr())
-			r.noteChainDialSuccess(rKey, isBackup)
-			r.lastChainPort.Store(int32(prof.Port))
-			summary := fmt.Sprintf("借道 :%d", prof.Port)
-			if isBackup {
-				summary = "备用节点 · " + summary
-			}
-			r.noteActiveRoute(rKey, summary, prof.Host, prof.Port)
-			return r.wrapHealthConn(cConn, targetAddr, rKey, isBackup, true, prof.Addr()), nil
-		}
-		if nodeAnswered(cErr) {
-			r.lastChainPort.Store(int32(primaryChainPort))
-			return nil, cErr
-		}
-		if !isCallerCanceled(ctx) {
-			r.noteChainRoute(isBackup, false)
-		}
-		r.lastChainPort.Store(int32(primaryChainPort))
-		return nil, fmt.Errorf("借道本地代理 :%d 与直连均无法连接专属 IP（借道：%w；直连：%w）", primaryChainPort, cErr, dErr)
+		return r.raceDirectPrimaryAuto(ctx, u, isBackup, profiles, targetAddr)
 	}
 
 	// RouteChain is primary: race against direct fallback using staggered delay.
 	return r.raceChainPrimaryAuto(ctx, u, isBackup, profiles, targetAddr)
+}
+
+type chainOutcome struct {
+	conn net.Conn
+	prof ProxyProfile
+	err  error
+}
+
+type directOutcome struct {
+	conn     net.Conn
+	summary  string
+	routeKey string
+	err      error
+}
+
+// startChainDial dials the node through the local proxies. That is bounded by deadline and detached from
+// ctx, so even if a short-timeout probe gives up, the relay still learns whether the local proxy route
+// can reach the node.
+func (r *RelayServer) startChainDial(
+	ctx context.Context,
+	deadline time.Time,
+	u UpstreamConfig,
+	isBackup bool,
+	profiles []ProxyProfile,
+	targetAddr string,
+) <-chan chainOutcome {
+	done := make(chan chainOutcome, 1)
+	go func() {
+		attemptCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+		defer cancel()
+		conn, prof, err := r.dialChainProfiles(attemptCtx, u, isBackup, profiles, targetAddr)
+		if err == nil {
+			r.noteChainDialSuccess(fmt.Sprintf("chain:%s:%s", u.Key(), prof.Addr()), isBackup)
+		} else if !nodeAnswered(err) {
+			r.noteChainRoute(isBackup, false)
+		}
+		done <- chainOutcome{conn: conn, prof: prof, err: err}
+	}()
+	return done
+}
+
+// raceDirectPrimaryAuto dials the node while the way through the local proxy rests after failures:
+// directly first, and through the local proxy as well once that fails or takes longer than the stagger.
+// A direct dial may hang until the caller has given up, as it does behind a VPN interface. Were the
+// local proxy to wait for its end, one that works again would go unnoticed until its rest is over.
+func (r *RelayServer) raceDirectPrimaryAuto(
+	ctx context.Context,
+	u UpstreamConfig,
+	isBackup bool,
+	profiles []ProxyProfile,
+	targetAddr string,
+) (net.Conn, error) {
+	primaryChainPort := profiles[0].Port
+	named := func(summary string) string {
+		if isBackup {
+			return "备用节点 · " + summary
+		}
+		return summary
+	}
+
+	directCtx, cancelDirect := context.WithCancel(ctx)
+	defer cancelDirect()
+	directDone := make(chan directOutcome, 1)
+	go func() {
+		conn, summary, rKey, err := r.dialDirectRoutes(directCtx, u, isBackup, false, targetAddr)
+		directDone <- directOutcome{conn: conn, summary: summary, routeKey: rKey, err: err}
+	}()
+
+	var chainDone <-chan chainOutcome // nil until that dial begins
+	startChain := func() {
+		if chainDone != nil {
+			return
+		}
+		// It has the caller's time, and in any case what the race it leads otherwise gives it.
+		deadline := time.Now().Add(r.autoChainAttemptTimeout())
+		if d, ok := ctx.Deadline(); ok && d.After(deadline) {
+			deadline = d
+		}
+		chainDone = r.startChainDial(ctx, deadline, u, isBackup, profiles, targetAddr)
+	}
+
+	var directErr, chainErr error
+	// leave closes what the dials that are still under way open.
+	leave := func(direct, chain bool) {
+		cancelDirect()
+		if direct {
+			go func() {
+				if d := <-directDone; d.conn != nil {
+					_ = d.conn.Close()
+				}
+			}()
+		}
+		if chain && chainDone != nil {
+			go func() {
+				if c := <-chainDone; c.conn != nil {
+					_ = c.conn.Close()
+				}
+			}()
+		}
+	}
+
+	stagger := time.NewTimer(r.autoChainStagger())
+	defer stagger.Stop()
+
+	for directErr == nil || chainErr == nil {
+		pendingDirect, pendingChain := directDone, chainDone
+		if directErr != nil {
+			pendingDirect = nil
+		}
+		if chainErr != nil {
+			pendingChain = nil
+		}
+		select {
+		case <-ctx.Done():
+			leave(directErr == nil, chainErr == nil)
+			if chainDone == nil {
+				r.lastChainPort.Store(0)
+			}
+			return nil, ctx.Err()
+
+		case <-stagger.C:
+			startChain()
+
+		case d := <-pendingDirect:
+			if d.err == nil {
+				leave(false, chainErr == nil)
+				if ctx.Err() != nil {
+					_ = d.conn.Close()
+					return nil, ctx.Err()
+				}
+				r.lastChainPort.Store(0)
+				r.noteActiveRoute(d.routeKey, named(d.summary), "", 0)
+				return r.wrapHealthConn(d.conn, targetAddr, d.routeKey, isBackup, false, ""), nil
+			}
+			if nodeAnswered(d.err) || ctx.Err() != nil {
+				leave(false, chainErr == nil)
+				r.lastChainPort.Store(0)
+				return nil, d.err
+			}
+			directErr = d.err
+			startChain()
+
+		case c := <-pendingChain:
+			if c.err == nil {
+				leave(directErr == nil, false)
+				if ctx.Err() != nil {
+					_ = c.conn.Close()
+					return nil, ctx.Err()
+				}
+				r.lastChainPort.Store(int32(c.prof.Port))
+				summary := fmt.Sprintf("借道 :%d", c.prof.Port)
+				if !c.prof.IsLoopback() {
+					summary = fmt.Sprintf("借道 %s", c.prof.Addr())
+				}
+				rKey := fmt.Sprintf("chain:%s:%s", u.Key(), c.prof.Addr())
+				r.noteActiveRoute(rKey, named(summary), c.prof.Host, c.prof.Port)
+				return r.wrapHealthConn(c.conn, targetAddr, rKey, isBackup, true, c.prof.Addr()), nil
+			}
+			if nodeAnswered(c.err) {
+				leave(directErr == nil, false)
+				r.lastChainPort.Store(int32(primaryChainPort))
+				return nil, c.err
+			}
+			chainErr = c.err
+		}
+	}
+
+	r.lastChainPort.Store(int32(primaryChainPort))
+	return nil, fmt.Errorf("借道本地代理 :%d 与直连均无法连接专属 IP（借道：%w；直连：%w）", primaryChainPort, chainErr, directErr)
 }
 
 func (r *RelayServer) raceChainPrimaryAuto(
@@ -2480,33 +2613,7 @@ func (r *RelayServer) raceChainPrimaryAuto(
 	targetAddr string,
 ) (net.Conn, error) {
 	primaryChainPort := profiles[0].Port
-
-	type chainOutcome struct {
-		conn net.Conn
-		prof ProxyProfile
-		err  error
-	}
-	type directOutcome struct {
-		conn     net.Conn
-		summary  string
-		routeKey string
-		err      error
-	}
-
-	chainDone := make(chan chainOutcome, 1)
-	go func() {
-		// Bounded and detached from caller ctx so even if a short-timeout probe gives up,
-		// the relay still learns whether the local proxy route can reach the node.
-		attemptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.autoChainAttemptTimeout())
-		defer cancel()
-		conn, prof, err := r.dialChainProfiles(attemptCtx, u, isBackup, profiles, targetAddr)
-		if err == nil {
-			r.noteChainDialSuccess(fmt.Sprintf("chain:%s:%s", u.Key(), prof.Addr()), isBackup)
-		} else if !nodeAnswered(err) {
-			r.noteChainRoute(isBackup, false)
-		}
-		chainDone <- chainOutcome{conn: conn, prof: prof, err: err}
-	}()
+	chainDone := r.startChainDial(ctx, time.Now().Add(r.autoChainAttemptTimeout()), u, isBackup, profiles, targetAddr)
 
 	stagger := r.autoChainStagger()
 	staggerTimer := time.NewTimer(stagger)

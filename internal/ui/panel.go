@@ -1233,8 +1233,11 @@ func (d *DesktopUI) buildTrayMenu() *mygo.Menu {
 		{Label: "登录 / 网页版", Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.runTrayAction(d.triggerOpenBrowser)
 		}},
-		{Label: "打开 Duet（网页版）", Click: func(*mygo.MenuItem, *mygo.Window) {
+		{Label: "打开 Duet", Hidden: !d.snap.DuetAppInstalled, Click: func(*mygo.MenuItem, *mygo.Window) {
 			d.runTrayAction(d.triggerOpenDuet)
+		}},
+		{Label: "打开 Duet（网页版）", Click: func(*mygo.MenuItem, *mygo.Window) {
+			d.runTrayAction(d.triggerOpenDuetWeb)
 		}},
 		profilesMenu(d.profiles, d.busy, func(id string) {
 			d.runTrayAction(func() {
@@ -1703,7 +1706,7 @@ func (d *DesktopUI) headerBrowserButtons(c *ui.Context, p palette) {
 	if clicked(GlobeSVG, "登录 / 网页版", browserTip) {
 		d.triggerOpenBrowser()
 	}
-	if clicked(ChatSVG, "打开 Duet", duetTip) {
+	if clicked(ChatSVG, "打开 Duet", d.duetTip()) {
 		d.triggerOpenDuet()
 	}
 }
@@ -2561,10 +2564,24 @@ func (d *DesktopUI) handleOpenClaudeResult(outcome platform.OpenClaudeOutcome, e
 
 const browserTip = "在单独的浏览器窗口里打开 claude.ai，和 Claude 走同一个出口。先复制 Claude 的登录链接再点，会直接打开那个链接"
 
-const duetTip = "在单独的浏览器窗口里打开网页版 Claude Duet，和 Claude 走同一个出口"
+const (
+	duetAppTip = "打开 Claude Duet 桌面版。它跟着系统代理走，打开前会先核对它的出口"
+	duetWebTip = "在单独的浏览器窗口里打开网页版 Claude Duet，和 Claude 走同一个出口"
+)
+
+// duetTip is what the button for Claude Duet does on this computer.
+func (d *DesktopUI) duetTip() string {
+	if d.snap.DuetAppInstalled {
+		return duetAppTip
+	}
+	return duetWebTip
+}
 
 // openBrowser is what the buttons for the protected browser do. Tests replace it.
 var openBrowser = (*platform.Controller).OpenBrowser
+
+// openDuetApp is what the button for Claude Duet does where its app is installed. Tests replace it.
+var openDuetApp = (*platform.Controller).OpenClaudeDuet
 
 // triggerOpenBrowser opens claude.ai in the protected browser, or the link to Claude that the user has
 // copied, as the one Claude Code shows to sign in. Each is opened once: the next click is for claude.ai.
@@ -2580,8 +2597,37 @@ func (d *DesktopUI) triggerOpenBrowser() {
 	d.openInBrowser(link, "打开你复制的链接", func() { d.openedLink = link })
 }
 
-// triggerOpenDuet opens Claude Duet in the protected browser, whatever the user has copied.
+// triggerOpenDuet opens Claude Duet's app, or its web version where there is no app.
 func (d *DesktopUI) triggerOpenDuet() {
+	if d.busy {
+		return
+	}
+	if !d.snap.DuetAppInstalled {
+		d.triggerOpenDuetWeb()
+		return
+	}
+	d.busy = true
+	d.progress("正在核对 Claude Duet 的出口…")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		installed, err := openDuetApp(d.ctrl, ctx)
+		d.dispatchUI(func() {
+			d.busy = false
+			switch {
+			case !installed: // it has been removed just now
+				d.triggerOpenDuetWeb()
+			case err != nil:
+				d.report(toneBad, err.Error())
+			default:
+				d.report(toneGood, "已打开 Claude Duet")
+			}
+		})
+	}()
+}
+
+// triggerOpenDuetWeb opens Claude Duet in the protected browser, whatever the user has copied.
+func (d *DesktopUI) triggerOpenDuetWeb() {
 	if d.busy {
 		return
 	}

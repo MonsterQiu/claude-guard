@@ -925,21 +925,29 @@ func (d *DesktopUI) guardPage(c *ui.Context, p palette) {
 			descRow(c, p, "受保护的浏览器", "需要 Chrome 或 Edge，Safari 和火狐不支持", func() {
 				badge(c, p, toneNeutral, "未安装")
 			})
+		} else {
+			desc := "用单独的 " + d.snap.BrowserName + " 窗口登录或使用网页版，和 Claude 走同一个出口"
+			descRow(c, p, "受保护的浏览器", desc, func() {
+				if button(c, p, buttonPlain, GlobeSVG, "打开", d.busy).Tooltip(browserTip).Clicked() {
+					d.triggerOpenBrowser()
+				}
+			})
+		}
+		if d.snap.BrowserName == "" && !d.snap.DuetAppInstalled {
 			return
 		}
-		desc := "用单独的 " + d.snap.BrowserName + " 窗口登录或使用网页版，和 Claude 走同一个出口"
-		descRow(c, p, "受保护的浏览器", desc, func() {
-			if button(c, p, buttonPlain, GlobeSVG, "打开", d.busy).Tooltip(browserTip).Clicked() {
-				d.triggerOpenBrowser()
-			}
-		})
 		rowSeparator(c, p)
-		desc = "在这个窗口里打开网页版，和 Claude 走同一个出口"
-		if d.snap.Platform == "darwin" {
-			desc = "在这个窗口里打开网页版。它的 App 不经过 Furci，只认系统代理"
+		desc := "在这个窗口里打开网页版，和 Claude 走同一个出口"
+		if d.snap.DuetAppInstalled {
+			desc = "桌面版跟着系统代理走，打开前会先核对出口"
 		}
 		descRow(c, p, "Claude Duet", desc, func() {
-			if button(c, p, buttonPlain, ChatSVG, "打开 Duet", d.busy).Tooltip(duetTip).Clicked() {
+			if d.snap.DuetAppInstalled && d.snap.BrowserName != "" {
+				if button(c, p, buttonGhost, GlobeSVG, "网页版", d.busy).Tooltip(duetWebTip).Clicked() {
+					d.triggerOpenDuetWeb()
+				}
+			}
+			if button(c, p, buttonPlain, ChatSVG, "打开 Duet", d.busy).Tooltip(d.duetTip()).Clicked() {
 				d.triggerOpenDuet()
 			}
 		})

@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -20,6 +21,8 @@ type duetGuardAdapter interface {
 	IsClaudeDuetRunning() bool
 	FreezeClaudeDuet() bool
 	ThawClaudeDuet() bool
+	// OpenClaudeDuetApp starts Duet, or brings its window to the front.
+	OpenClaudeDuetApp() error
 	// DuetRoute looks up the way Duet goes online now. If fresh, it relies on nothing it remembers.
 	DuetRoute(ctx context.Context, fresh bool) duetRoute
 }
@@ -78,7 +81,7 @@ func duetNoProxyAlert(route duetRoute) duetAlert {
 		title:  "Claude Duet 无代理触发急停",
 		detail: route.problem(),
 		notice: "Claude Duet 防直连急停已触发",
-		body:   "检测到系统代理与虚拟网卡均已关闭，已暂停 Claude Duet 防止本机真实 IP 直连。可以点 Furci 的「打开 Duet」，改用网页版。",
+		body:   "检测到系统代理与虚拟网卡均已关闭，已暂停 Claude Duet 防止本机真实 IP 直连。也可以在 Furci 的「防护」页改用 Duet 网页版。",
 	}
 	if route.Cause != duetNoProxySet {
 		a.body = "已暂停 Claude Duet。" + a.detail + "。"
@@ -600,7 +603,7 @@ func compareDuetExit(cfg core.Config, route duetRoute, exit, mainExit core.ExitI
 		check.detail = fmt.Sprintf("%s（合规），Furci 主出口是 %s；一个是 IPv6、一个是 IPv4，无法比对是否同一个节点", from, mainExit.DisplayIP())
 	case cfg.ChannelMode == core.ChannelUpstream:
 		check.status = core.DuetStatusMismatch
-		check.detail = fmt.Sprintf("串 IP 风险：经%s出口为 %s (%s)，但 Furci 走的是专属 IP %s (%s)。Claude Duet 用不上专属 IP；想用同一个 IP，请点 Furci 的「打开 Duet」，改用网页版",
+		check.detail = fmt.Sprintf("串 IP 风险：经%s出口为 %s (%s)，但 Furci 走的是专属 IP %s (%s)。Claude Duet 用不上专属 IP；想用同一个 IP，请在 Furci 的「防护」页改用 Duet 网页版",
 			route.via(), exit.CountryName, exit.DisplayIP(), mainExit.CountryName, mainExit.DisplayIP())
 	default:
 		check.status = core.DuetStatusMismatch
@@ -627,6 +630,55 @@ func (c *Controller) checkClaudeDuetExit(ctx context.Context, cfg core.Config, m
 		check.detail += "（Furci 已把它暂停）"
 	}
 	return check.status, check.detail, check.exit
+}
+
+// DuetAppInstalled reports whether this computer has Claude Duet's app.
+func (c *Controller) DuetAppInstalled() bool {
+	duet, ok := c.duetAdapter()
+	return ok && duet.FindClaudeDuetApp() != ""
+}
+
+// OpenClaudeDuet opens Claude Duet's app, and reports whether there is one. Since the app goes online
+// past Furci's gateway, its way is looked at first: it is not started to go online directly, in a region
+// Claude does not serve, or in a way that is not known to lead anywhere.
+func (c *Controller) OpenClaudeDuet(ctx context.Context) (installed bool, err error) {
+	duet, ok := c.duetAdapter()
+	if !ok || duet.FindClaudeDuetApp() == "" {
+		return false, nil
+	}
+	cfg := core.LoadConfig()
+	if !cfg.Enabled {
+		return true, errors.New("请先开启防直连保护，再打开 Claude Duet")
+	}
+	if c.DuetStopped() { // it could not even show its window
+		reason, _ := core.DuetFrozenMark()
+		if reason = strings.TrimSpace(reason); reason != "" {
+			reason = "：" + reason
+		}
+		return true, fmt.Errorf("Claude Duet 正被 Furci 暂停%s。恢复后再打开", reason)
+	}
+	if _, held := c.duetHold(); held {
+		return true, errors.New("Claude 正处于急停，恢复后再打开 Claude Duet")
+	}
+	if duet.IsClaudeDuetRunning() { // duetLoop looks after it
+		return true, duet.OpenClaudeDuetApp()
+	}
+	check := c.checkDuet(ctx, cfg, duet.DuetRoute(ctx, true), c.currentMainExitForDuet(cfg))
+	switch {
+	case ctx.Err() != nil:
+		return true, errors.New("核对 Claude Duet 的出口超时，请重试")
+	case check.status == core.DuetStatusUnprotected,
+		check.region.Restricted && cfg.BlockRestrictedRegions,
+		check.status != core.DuetStatusMatched && !check.region.Reachable:
+		core.AppendEvent("warn", "没有打开 Claude Duet", check.detail)
+		return true, errors.New("没有打开 Claude Duet：" + check.detail)
+	}
+	if err := duet.OpenClaudeDuetApp(); err != nil {
+		return true, err
+	}
+	core.AppendEvent("info", "打开 Claude Duet", check.detail)
+	c.kickDuet()
+	return true, nil
 }
 
 // askMainClaudeExit asks where the rest of Claude goes out now.

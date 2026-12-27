@@ -39,7 +39,8 @@ const (
 type windowsAdapter struct {
 	mu            sync.Mutex
 	wfpEngine     uintptr
-	wfpPathsSig   string
+	wfpMounted    wfpMount
+	desiredMu     sync.Mutex // held while wfp_desired.json is written
 	wfpRescanStop chan struct{}
 	protectedAt   time.Time
 	lastPort      int
@@ -895,16 +896,17 @@ const (
 func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool {
 	merged := append([]string{}, claudePaths...)
 	merged = append(merged, w.discoverClaudePaths()...)
-	exePaths := validWFPExePaths(merged)
+	exePaths := presentWFPPaths(validWFPExePaths(merged), claudeExeExists)
 
+	takeover := w.wfpTakeover()
 	prev, hasPrev := LoadWFPDesiredState()
-	versionChanged := hasPrev && prev.BinaryVersion != "" && prev.BinaryVersion != core.Version
+	versionChanged := takeover != "" && hasPrev && prev.BinaryVersion != "" && prev.BinaryVersion != takeover
 
-	_ = SaveWFPDesiredState(WFPDesiredState{
+	w.saveWFPDesired(WFPDesiredState{
 		Enabled:       true,
 		ClaudePaths:   exePaths,
 		UninstallTask: false,
-		BinaryVersion: core.Version,
+		BinaryVersion: takeover,
 	})
 	signalWFPDesiredEvent()
 
@@ -912,7 +914,7 @@ func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool 
 	prevEngine := w.wfpEngine
 	if engine, ok := openDynamicWFP(exePaths); ok {
 		w.wfpEngine = engine
-		w.wfpPathsSig = wfpPathsSignature(exePaths)
+		w.wfpMounted = newWFPMount(exePaths, exePaths)
 		if prevEngine != 0 {
 			procFwpmEngineClose0.Call(prevEngine)
 		}
@@ -941,13 +943,10 @@ func (w *windowsAdapter) EnableKernelFirewall(claudePaths []string, _ int) bool 
 	if alive {
 		return true
 	}
-	// If an older __wfp-daemon was running before auto-update, wait until it actually
-	// closes its kernel handles and exits (not merely resets WFPActiveEventName), then
-	// retry Task Scheduler startup so IgnoreNew never drops the restart.
+	// If a __wfp-daemon of an older Furci was running before auto-update, and not from the
+	// staged copy, wait until it actually closes its kernel handles and exits (not merely
+	// resets WFPActiveEventName).
 	if versionChanged {
-		if w.IsKernelAutoTaskInstalled() {
-			return restartWFPDaemonWithRetry()
-		}
 		waitForWFPDaemonExited(1000 * time.Millisecond)
 		return false
 	}
@@ -981,25 +980,25 @@ func (w *windowsAdapter) startInProcessWFPRescanLocked(basePaths []string) {
 			case <-ticker.C:
 				desired, hasDesired := desiredCache.Get()
 				exePaths := resolveWFPEnforcePaths(seed, desired, hasDesired, w.discoverClaudePaths())
-				if len(exePaths) == 0 {
+				present := presentWFPPaths(exePaths, claudeExeExists)
+				if len(present) == 0 {
 					continue
 				}
-				sig := wfpPathsSignature(exePaths)
 				w.mu.Lock()
 				if w.wfpRescanStop != stopCh || w.wfpEngine == 0 {
 					w.mu.Unlock()
 					return
 				}
-				if sig == w.wfpPathsSig {
+				if !w.wfpMounted.outdated(exePaths, present) {
 					w.mu.Unlock()
 					continue
 				}
 				// Open replacement WFP engine BEFORE closing the previous handle so
 				// there is zero unprotected gap and a transient failure keeps the old filters live.
 				prevEngine := w.wfpEngine
-				if eng, ok := openDynamicWFP(exePaths); ok {
+				if eng, ok := openDynamicWFP(present); ok {
 					w.wfpEngine = eng
-					w.wfpPathsSig = sig
+					w.wfpMounted = newWFPMount(exePaths, present)
 					procFwpmEngineClose0.Call(prevEngine)
 				}
 				w.mu.Unlock()
@@ -1248,15 +1247,13 @@ func (w *windowsAdapter) DisableKernelFirewall() {
 	if prev, ok := LoadWFPDesiredState(); ok {
 		if !prev.UninstallTask {
 			prev.Enabled = false
-			if prev.BinaryVersion == "" {
-				prev.BinaryVersion = core.Version
-			}
-			_ = SaveWFPDesiredState(prev)
+			prev.BinaryVersion = w.wfpTakeover()
+			w.saveWFPDesired(prev)
 		}
 	} else {
-		_ = SaveWFPDesiredState(WFPDesiredState{
+		w.saveWFPDesired(WFPDesiredState{
 			Enabled:       false,
-			BinaryVersion: core.Version,
+			BinaryVersion: w.wfpTakeover(),
 		})
 	}
 	signalWFPDesiredEvent()
@@ -1274,7 +1271,7 @@ func (w *windowsAdapter) closeWfpLocked() {
 		close(w.wfpRescanStop)
 		w.wfpRescanStop = nil
 	}
-	w.wfpPathsSig = ""
+	w.wfpMounted = wfpMount{}
 	if w.wfpEngine != 0 {
 		procFwpmEngineClose0.Call(w.wfpEngine)
 		w.wfpEngine = 0

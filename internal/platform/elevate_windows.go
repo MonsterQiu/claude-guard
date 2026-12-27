@@ -167,6 +167,22 @@ func validWFPExePaths(paths []string) []string {
 	return ValidateWindowsClaudeExePaths(paths)
 }
 
+// claudeExeExists reports whether there is a program at path, as far as can be told.
+func claudeExeExists(path string) bool {
+	_, err := os.Stat(path)
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+// wfpTakeover is the version that a running __wfp-daemon must have to go on, "" for any. See
+// wfpDaemonVersion: the one of the logon task may be older than Furci. A task from before v1.6.6 runs
+// Furci itself, out of a folder that any program can write to, and has to go.
+func (w *windowsAdapter) wfpTakeover() string {
+	if w.IsKernelAutoTaskInstalled() {
+		return ""
+	}
+	return core.Version
+}
+
 func (w *windowsAdapter) setSelfExe(selfExe string) {
 	w.mu.Lock()
 	w.selfExe = strings.TrimSpace(selfExe)
@@ -731,7 +747,7 @@ func (w *windowsAdapter) SetKernelAutoTask(enabled bool) error {
 			return fmt.Errorf("无法识别当前登录的 Windows 用户标识")
 		}
 		cfg := core.LoadConfig()
-		_ = SaveWFPDesiredState(WFPDesiredState{
+		w.saveWFPDesired(WFPDesiredState{
 			Enabled:       cfg.Enabled,
 			ClaudePaths:   w.discoverClaudePaths(),
 			UninstallTask: false,
@@ -758,7 +774,7 @@ func (w *windowsAdapter) SetKernelAutoTask(enabled bool) error {
 
 	// Ask any running elevated __wfp-daemon to remove its own scheduled task and exit first
 	// so disabling/uninstalling requires zero UAC prompt whenever the daemon is running.
-	_ = SaveWFPDesiredState(WFPDesiredState{Enabled: false, UninstallTask: true})
+	w.saveWFPDesired(WFPDesiredState{Enabled: false, UninstallTask: true})
 	signalWFPDesiredEvent()
 
 	deadline := time.Now().Add(1500 * time.Millisecond)
@@ -792,6 +808,30 @@ func (w *windowsAdapter) ElevationAvailable() bool {
 	return !isWFPDaemonActive()
 }
 
+// RefreshKernelFirewallPaths implements kernelFirewallRefresher.
+func (w *windowsAdapter) RefreshKernelFirewallPaths() {
+	w.desiredMu.Lock()
+	defer w.desiredMu.Unlock()
+	st, ok := LoadWFPDesiredState()
+	if !ok || !st.Enabled || st.UninstallTask {
+		return
+	}
+	paths := presentWFPPaths(resolveWFPEnforcePaths(nil, st, true, w.discoverClaudePaths()), claudeExeExists)
+	if len(paths) == 0 || wfpPathsSignature(paths) == wfpPathsSignature(st.ClaudePaths) {
+		return
+	}
+	st.ClaudePaths = paths
+	_ = SaveWFPDesiredState(st)
+	signalWFPDesiredEvent()
+}
+
+// saveWFPDesired is SaveWFPDesiredState, but not while RefreshKernelFirewallPaths is at it.
+func (w *windowsAdapter) saveWFPDesired(st WFPDesiredState) {
+	w.desiredMu.Lock()
+	defer w.desiredMu.Unlock()
+	_ = SaveWFPDesiredState(st)
+}
+
 // StartElevatedFirewall asks Windows for administrator rights to start the
 // helper that holds the WFP filters for claudePaths (and registers the logon
 // scheduled task in the same single UAC elevation if AutoStart or KernelAutoTask
@@ -805,7 +845,7 @@ func (w *windowsAdapter) StartElevatedFirewall(selfExe string, claudePaths []str
 	}
 	merged := append([]string{}, claudePaths...)
 	merged = append(merged, w.discoverClaudePaths()...)
-	exePaths := validWFPExePaths(merged)
+	exePaths := presentWFPPaths(validWFPExePaths(merged), claudeExeExists)
 	if len(exePaths) == 0 {
 		if isWindowsScript(w.FindRealClaudeCLI(core.BinDir())) {
 			return errors.New(scriptCLINote)
@@ -818,11 +858,11 @@ func (w *windowsAdapter) StartElevatedFirewall(selfExe string, claudePaths []str
 	}
 
 	cfg := core.LoadConfig()
-	_ = SaveWFPDesiredState(WFPDesiredState{
+	w.saveWFPDesired(WFPDesiredState{
 		Enabled:       true,
 		ClaudePaths:   exePaths,
 		UninstallTask: false,
-		BinaryVersion: core.Version,
+		BinaryVersion: w.wfpTakeover(),
 	})
 	signalWFPDesiredEvent()
 
@@ -1019,6 +1059,7 @@ func RunWFPHolder(args []string) int {
 		}
 	}
 
+	exePaths = presentWFPPaths(exePaths, claudeExeExists)
 	engine, ok := openDynamicWFP(exePaths)
 	if !ok {
 		return 4
@@ -1039,7 +1080,7 @@ func RunWFPHolder(args []string) int {
 
 	adapter := &windowsAdapter{}
 	var desiredCache wfpDesiredCache
-	activeSig := wfpPathsSignature(exePaths)
+	mount := newWFPMount(exePaths, exePaths)
 	desiredEvName, _ := windows.UTF16PtrFromString(WFPDesiredEventName)
 	desiredEv, _ := windows.OpenEvent(windows.SYNCHRONIZE, false, desiredEvName)
 	if desiredEv != 0 {
@@ -1061,19 +1102,16 @@ func RunWFPHolder(args []string) int {
 		// updates and protectIDE policy updates take effect cleanly while the helper runs.
 		desired, hasDesired := desiredCache.Get()
 		curPaths := resolveWFPEnforcePaths(exePaths, desired, hasDesired, adapter.discoverClaudePaths())
-		if len(curPaths) == 0 {
-			continue
-		}
-		sig := wfpPathsSignature(curPaths)
-		if sig == activeSig {
+		present := presentWFPPaths(curPaths, claudeExeExists)
+		if len(present) == 0 || !mount.outdated(curPaths, present) {
 			continue
 		}
 		// Open new dynamic WFP engine BEFORE closing the old handle so there is zero
 		// unprotected gap and any transient error keeps the existing filters live.
-		if newEng, ok := openDynamicWFP(curPaths); ok {
+		if newEng, ok := openDynamicWFP(present); ok {
 			oldEng := engine
 			engine = newEng
-			activeSig = sig
+			mount = newWFPMount(curPaths, present)
 			if oldEng != 0 {
 				procFwpmEngineClose0.Call(oldEng)
 			}
@@ -1180,15 +1218,17 @@ func RunWFPDaemon(args []string) int {
 	var desiredCache wfpDesiredCache
 
 	var engine uintptr
-	var activeSig string
+	var mount wfpMount
 	sawHomeDir := false
+	self, _ := os.Executable()
+	ownVersion := wfpDaemonVersion(self, stagedWFPHelperExePath(), core.Version)
 
 	dropFilters := func() {
 		if engine != 0 {
 			procFwpmEngineClose0.Call(engine)
 			engine = 0
 		}
-		activeSig = ""
+		mount = wfpMount{}
 		_ = windows.ResetEvent(activeEv)
 	}
 	defer dropFilters()
@@ -1202,7 +1242,7 @@ func RunWFPDaemon(args []string) int {
 
 		desired, hasDesired := desiredCache.Get()
 		cfg := cfgCache.Get()
-		action := decideWFPDaemonAction(homeExists, sawHomeDir, desired, hasDesired, cfg.Enabled, core.Version)
+		action := decideWFPDaemonAction(homeExists, sawHomeDir, desired, hasDesired, cfg.Enabled, ownVersion)
 
 		switch action {
 		case wfpDaemonExitUninstall:
@@ -1214,22 +1254,23 @@ func RunWFPDaemon(args []string) int {
 		case wfpDaemonExitVersionMismatch:
 			// Newer Furci binary requested takeover after auto-update: drop filters and
 			// exit cleanly so the updated executable can start its daemon and unlock old binaries.
+			// The staged helper of the logon task never gets here, see wfpDaemonVersion.
 			dropFilters()
 			return 0
 		case wfpDaemonDrop:
 			dropFilters()
 		case wfpDaemonEnforce:
 			exePaths := resolveWFPEnforcePaths(nil, desired, hasDesired, adapter.discoverClaudePaths())
-			sig := wfpPathsSignature(exePaths)
+			present := presentWFPPaths(exePaths, claudeExeExists)
 			if len(exePaths) == 0 {
 				dropFilters()
-			} else if engine == 0 || sig != activeSig {
+			} else if len(present) != 0 && (engine == 0 || mount.outdated(exePaths, present)) {
 				// Open new dynamic WFP engine BEFORE closing the old handle so updates never
 				// expose an unprotected gap and a transient failure preserves existing filters.
-				if eng, ok := openDynamicWFP(exePaths); ok {
+				if eng, ok := openDynamicWFP(present); ok {
 					oldEng := engine
 					engine = eng
-					activeSig = sig
+					mount = newWFPMount(exePaths, present)
 					if oldEng != 0 {
 						procFwpmEngineClose0.Call(oldEng)
 					}
